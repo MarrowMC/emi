@@ -1,0 +1,118 @@
+// Unofficial Marrow port of emilyploszaj/emi (1.1.24, MIT).
+// Not made by, endorsed by, or affiliated with Emi or upstream contributors.
+Mod {
+    id: "emi"
+    name: "EMI (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Featureful and accessible item and recipe viewer with four configurable sidebars, syntax-highlighted search, recipe filling, and an interactive recipe tree (Bill of Materials). Unofficial Marrow port of emilyploszaj/emi."
+    icon: "assets/emi/icon.png"
+    side: .Both
+    sdk: "^0.3.8"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["MarrowMC", "Emi (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/emi" },
+        Credit { name: "Emi (emilyploszaj, upstream)", role: "Author", homepage: "https://github.com/emilyploszaj/emi" }
+    ]
+    repo: "https://github.com/MarrowMC/emi"
+    homepage: "https://github.com/MarrowMC/emi"
+    issues: "https://github.com/MarrowMC/emi/issues"
+    links: [
+        Link { key: "Upstream", url: "https://github.com/emilyploszaj/emi" }
+    ]
+    namespaces: ["emi"]
+    has_config_screen: true
+    has_services: true
+    provides: ["emi.api.v1"]
+    exports: [
+        "emi.API_SERVICE_ID",
+        "emi.API_VERSION"
+    ]
+    caps: [.WorldRead, .WorldWrite, .Input, .Hud, .MenuWrite, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .ServerTick,
+        .Hud2d,
+        .HudPhase,
+        .Input,
+        .ItemTooltip,
+        .PlayerJoin,
+        .PlayerLeave,
+        .NetC2s,
+        .NetS2c,
+        .WorldLoad,
+        .WorldSave,
+        .ConfigReload,
+        .CommandExec,
+        .ClientCommand,
+        .ScreenMouse,
+        .ScreenLifecycle
+    ]
+    commands: [
+        Command {
+            name: "emi"
+            side: .Server
+            perm_level: 0
+            executable: true
+            children: [
+                Literal { name: "config", perm_level: 0, executable: true },
+                Literal { name: "reload", perm_level: 2, executable: true },
+                Literal {
+                    name: "view"
+                    perm_level: 2
+                    children: [
+                        Literal {
+                            name: "recipe"
+                            children: [
+                                Arg { name: "id", kind: .Ident, executable: true }
+                            ]
+                        },
+                        Literal { name: "tree", executable: true }
+                    ]
+                },
+                Literal {
+                    name: "tree"
+                    perm_level: 2
+                    children: [
+                        Literal {
+                            name: "goal"
+                            children: [
+                                Arg { name: "id", kind: .Ident, executable: true }
+                            ]
+                        },
+                        Literal {
+                            name: "resolution"
+                            children: [
+                                Arg { name: "id", kind: .Ident, executable: true }
+                            ]
+                        },
+                        Literal {
+                            name: "batch"
+                            children: [
+                                Arg { name: "count", kind: .Int, min: 1, max: 1000000, executable: true }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "give"
+                    perm_level: 2
+                    children: [
+                        Arg {
+                            name: "id"
+                            kind: .Ident
+                            executable: true
+                            children: [
+                                Arg { name: "count", kind: .Int, min: 1, max: 64, executable: true }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+    deps: []
+}

@@ -1,0 +1,1111 @@
+namespace emi
+
+// EMI's signature Bill of Materials (Recipe Tree) solver and zero-alloc 2D layout engine.
+// - Strictly bounded (`MAX_BOM_DEPTH = 16`, `MAX_BOM_NODES = 256`) with ancestor-stack
+//   cycle detection (never hangs on `iron_block <-> 9 iron_ingot` or N-cycles).
+// - Computes raw `Total Cost`, `Leftovers`/remainders, chanced costs/outputs,
+//   `ideal_batch` (LCM), and inventory-subtracted Craft-mode progress.
+// - `bom_layout_into` runs with `@budget(max_heap_allocs: 0)` on preallocated buffers.
+
+/// Per-node crafting progress state (used in Craft mode).
+@derive(Copy, Eq)
+pub enum BomProgress {
+    /// None of the required quantity is in inventory yet.
+    Unstarted
+    /// Some (but not all) of the required quantity is in inventory.
+    Partial
+    /// Fully satisfied by inventory (or earlier leftover).
+    Completed
+    /// Missing this node, but all its immediate children are satisfied (ready to craft!).
+    Craftable
+}
+
+/// One node in the flat `MaterialTree` arena.
+@derive(Copy, Eq)
+pub struct BomNode {
+    /// Primary catalog `entry_idx` displayed for this node.
+    pub entry_idx: u32
+    /// Tag hash when this node represents an unresolved tag ingredient (`0` otherwise).
+    pub tag_hash: u64
+    /// Recipe index expanding this node (`NONE_U32` for leaf/raw material).
+    pub recipe_idx: u32
+    /// Parent node index (`NONE_U32` for root).
+    pub parent: u32
+    /// First child index in `MaterialTree.children`.
+    pub child_off: u32
+    /// Number of children.
+    pub child_len: u16
+    /// Depth from root (`0` = goal).
+    pub depth: u8
+    /// Amount required per single execution of parent (or output count for root).
+    pub amount: i64
+    /// Output amount produced per single execution of `recipe_idx` (`>= 1`).
+    pub divisor: i64
+    /// Remainder `entry_idx` returned per consumed unit (`NONE_U32` if none).
+    pub remainder_entry: u32
+    /// Probability in basis points (`10000` = guaranteed).
+    pub chance_bps: u16
+    /// `true` when this node is a non-consumed catalyst.
+    pub catalyst: bool
+    /// `true` when folded/collapsed by the user.
+    pub folded: bool
+    /// `true` when this node was truncated due to a recipe cycle.
+    pub cycle_cut: bool
+    /// `true` when alternate recipes or tag members exist for this node.
+    pub has_alts: bool
+    /// Total quantity needed for the current `batches` (before inventory subtraction).
+    pub total_needed: i64
+    /// Remaining quantity still needed after inventory subtraction (Craft mode).
+    pub still_needed: i64
+    /// Progress state in Craft mode.
+    pub progress: BomProgress
+}
+
+/// One aggregated cost or leftover row in `TreeCost`.
+@derive(Copy, Eq)
+pub struct BomCostEntry {
+    /// Catalog `entry_idx`.
+    pub entry_idx: u32
+    /// Tag hash when unresolved tag (`0` otherwise).
+    pub tag_hash: u64
+    /// Total amount required (or leftover amount).
+    pub amount: i64
+    /// Amount currently present in the player's inventory (for Craft-mode display).
+    pub have: i64
+    /// Remaining amount still needed (`max(0, amount - have)` in Craft mode).
+    pub missing: i64
+    /// Chance in basis points (`10000` = flat/guaranteed, `< 10000` = chanced).
+    pub chance_bps: u16
+    /// `true` when this entry is a leftover/remainder (not a cost).
+    pub is_remainder: bool
+    /// `true` when this entry is a non-consumed catalyst.
+    pub catalyst: bool
+}
+
+/// Built `MaterialTree` plus solved `costs` and `remainders`.
+pub struct MaterialTree {
+    /// Goal recipe index.
+    pub goal_recipe: u32
+    /// Goal recipe ID string.
+    pub goal_id: str
+    /// Batch multiplier (`1..=MAX_BOM_BATCHES`).
+    pub batches: i64
+    /// Ideal batch multiplier that eliminates fractional recipe remainders (bounded).
+    pub ideal_batch: i64
+    /// Flat node arena (root is `0`).
+    pub nodes: Vec<BomNode>
+    /// Flat child-index pool.
+    pub children: Vec<u32>
+    /// Raw material costs (flat + chanced).
+    pub costs: Vec<BomCostEntry>
+    /// Leftover/remainder outputs (flat + chanced).
+    pub remainders: Vec<BomCostEntry>
+    /// Maximum depth actually present.
+    pub max_depth: u32
+    /// `true` if a cycle was detected and safely cut.
+    pub had_cycle: bool
+}
+
+/// Positioned node in tree-local GUI coordinates (origin = root center).
+@derive(Copy, Eq)
+pub struct BomLayoutNode {
+    /// Index into `MaterialTree.nodes`.
+    pub node_idx: u32
+    /// Center X in tree-local pixels.
+    pub cx: i32
+    /// Center Y in tree-local pixels.
+    pub cy: i32
+    /// Subtree width in tree-local pixels.
+    pub sub_w: i32
+}
+
+/// Positioned orthogonal connector segment (parent -> child) in tree-local pixels.
+@derive(Copy, Eq)
+pub struct BomLayoutEdge {
+    /// Parent center X.
+    pub px: i32
+    /// Parent bottom Y.
+    pub py: i32
+    /// Horizontal bus Y.
+    pub mid_y: i32
+    /// Child center X.
+    pub cx: i32
+    /// Child top Y.
+    pub cy: i32
+    /// Child node index (for progress coloring).
+    pub child_idx: u32
+}
+
+/// Positioned cost/leftover cell in tree-local pixels.
+@derive(Copy, Eq)
+pub struct BomLayoutCost {
+    /// Index into `tree.costs` (if `!is_rem`) or `tree.remainders` (if `is_rem`).
+    pub idx: u32
+    /// `true` for remainder cell.
+    pub is_rem: bool
+    /// Top-left X in tree-local pixels.
+    pub x: i32
+    /// Top-left Y in tree-local pixels.
+    pub y: i32
+}
+
+/// Preallocated zero-alloc layout scratch for `BoMScreen`.
+pub struct BomLayout {
+    /// Positioned nodes.
+    pub nodes: Vec<BomLayoutNode>
+    /// Positioned orthogonal edges.
+    pub edges: Vec<BomLayoutEdge>
+    /// Positioned cost and remainder cells.
+    pub costs: Vec<BomLayoutCost>
+    /// Per-node subtree width scratch (capacity `>= MAX_BOM_NODES`).
+    pub widths: Vec<i32>
+    /// Per-node center X scratch (capacity `>= MAX_BOM_NODES`).
+    pub xs: Vec<i32>
+    /// Per-node center Y scratch (capacity `>= MAX_BOM_NODES`).
+    pub ys: Vec<i32>
+    /// Total tree width in tree-local pixels.
+    pub tree_w: i32
+    /// Total tree height in tree-local pixels.
+    pub tree_h: i32
+    /// Y coordinate of the `"Total Cost"` header in tree-local pixels.
+    pub cost_y: i32
+    /// Y coordinate of the `"Leftovers"` header in tree-local pixels (`0` if none).
+    pub rem_y: i32
+    /// Batch badge rect in tree-local pixels.
+    pub batch_rect: IRect
+    /// Mode toggle button rect in tree-local pixels.
+    pub mode_rect: IRect
+}
+
+/// Creates a preallocated `BomLayout` (so `bom_layout_into` performs 0 heap allocations).
+pub fn bom_layout_new() -> BomLayout {
+    BomLayout {
+        nodes: Vec.with_capacity<BomLayoutNode>(MAX_BOM_NODES)
+        edges: Vec.with_capacity<BomLayoutEdge>(MAX_BOM_NODES)
+        costs: Vec.with_capacity<BomLayoutCost>(256u64)
+        widths: Vec.filled<i32>(MAX_BOM_NODES, 0i32)
+        xs: Vec.filled<i32>(MAX_BOM_NODES, 0i32)
+        ys: Vec.filled<i32>(MAX_BOM_NODES, 0i32)
+        tree_w: 0i32
+        tree_h: 0i32
+        cost_y: 0i32
+        rem_y: 0i32
+        batch_rect: irect_empty()
+        mode_rect: irect_empty()
+    }
+}
+
+/// Complete client-side BoM state (defaults, overrides, active tree, camera pan/zoom).
+pub struct BoMState {
+    /// Built-in default recipes (`entry_hash -> recipe_hash`) from `assets/emi/recipe/defaults`.
+    pub defaults: Map<u64, u64>
+    /// User-added default recipes (`entry_hash -> recipe_hash`).
+    pub added: Map<u64, u64>
+    /// User-disabled default recipe hashes.
+    pub disabled: Set<u64>
+    /// Tag/ingredient resolutions (`tag_hash -> entry_hash`).
+    pub tag_res: Map<u64, u64>
+    /// Folded node keys (`entry_hash` or `tag_hash`).
+    pub folded: Set<u64>
+    /// Active tree, if any.
+    pub tree: Option<MaterialTree>
+    /// `true` for Craft mode (inventory-subtracted progress + synthetic favorites), `false` for View mode.
+    pub crafting_mode: bool
+    /// Zoom step (`-3..=4`; scale = `0.5, 0.65, 0.8, 1.0, 1.25, 1.5, 1.75, 2.0`).
+    pub zoom: i32
+    /// Camera pan offset X in tree-local pixels.
+    pub off_x: f32
+    /// Camera pan offset Y in tree-local pixels.
+    pub off_y: f32
+    /// `true` while dragging the canvas.
+    pub dragging: bool
+    /// Whether the pointer moved enough during drag to suppress a click.
+    pub drag_moved: bool
+    /// Last drag mouse X.
+    pub drag_x: f32
+    /// Last drag mouse Y.
+    pub drag_y: f32
+    /// Preallocated layout output.
+    pub layout: BomLayout
+    /// Synthetic craftable favorites generated when `crafting_mode` is true.
+    pub synth_favs: Vec<FavoriteEntry>
+}
+
+/// Creates an empty `BoMState`.
+pub fn bom_state_new() -> BoMState {
+    BoMState {
+        defaults: Map.new<u64, u64>()
+        added: Map.new<u64, u64>()
+        disabled: Set.new<u64>()
+        tag_res: Map.new<u64, u64>()
+        folded: Set.new<u64>()
+        tree: .None
+        crafting_mode: false
+        zoom: 0i32
+        off_x: 0.0f32
+        off_y: -40.0f32
+        dragging: false
+        drag_moved: false
+        drag_x: 0.0f32
+        drag_y: 0.0f32
+        layout: bom_layout_new()
+        synth_favs: Vec.new<FavoriteEntry>()
+    }
+}
+
+/// Converts zoom step (`-3..=4`) into a render scale factor.
+@budget(max_heap_allocs: 0)
+pub fn bom_zoom_scale(zoom: i32) -> f32 {
+    if zoom <= -3i32 { 0.5f32 }
+    else if zoom == -2i32 { 0.65f32 }
+    else if zoom == -1i32 { 0.8f32 }
+    else if zoom == 0i32 { 1.0f32 }
+    else if zoom == 1i32 { 1.25f32 }
+    else if zoom == 2i32 { 1.5f32 }
+    else if zoom == 3i32 { 1.75f32 }
+    else { 2.0f32 }
+}
+
+/// Rebuilds `bom.defaults`, `added`, `disabled`, and `tag_res` from catalog defaults and persisted data.
+pub fn bom_reload_defaults(mut bom: BoMState, cat: EmiCatalog, rx: EmiRecipeIndex, persist: EmiPersistentData) {
+    bom.defaults = Map.new<u64, u64>()
+    bom.added = Map.new<u64, u64>()
+    bom.disabled = Set.new<u64>()
+    bom.tag_res = Map.new<u64, u64>()
+    for i in 0u64..persist.removed_defaults.len() {
+        let _ = bom.disabled.insert(prim.id_hash_full(persist.removed_defaults[i]))
+    }
+    for i in 0u64..cat.default_recipe_ids.len() {
+        let rh: u64 = prim.id_hash_full(cat.default_recipe_ids[i])
+        if bom.disabled.contains(rh) { continue }
+        if rx.by_id.lookup(rh) is .Some(ri) {
+            let ru: u64 = ri.to_u64()
+            if rx.recipes[ru].supports_tree && rx.recipes[ru].out_len > 0u16 {
+                let oe: u32 = rx.out_pool[rx.recipes[ru].out_off.to_u64()].entry_idx
+                if oe.to_u64() < cat.entries.len() {
+                    bom.defaults.insert(cat.entries[oe.to_u64()].hash, rh)
+                }
+            }
+        }
+    }
+    for i in 0u64..persist.added_defaults.len() {
+        let rh: u64 = prim.id_hash_full(persist.added_defaults[i])
+        if rx.by_id.lookup(rh) is .Some(ri) {
+            let ru: u64 = ri.to_u64()
+            if rx.recipes[ru].supports_tree && rx.recipes[ru].out_len > 0u16 {
+                let oe: u32 = rx.out_pool[rx.recipes[ru].out_off.to_u64()].entry_idx
+                if oe.to_u64() < cat.entries.len() {
+                    bom.added.insert(cat.entries[oe.to_u64()].hash, rh)
+                }
+            }
+        }
+    }
+    for i in 0u64..persist.resolutions.len() {
+        let k: str = persist.resolutions[i].0.clone()
+        let v: str = persist.resolutions[i].1.clone()
+        let kh: u64 = if k.starts_with("#") { prim.id_hash_full(k[1u64..k.len()]) } else { prim.id_hash_full(k) }
+        bom.tag_res.insert(kh, prim.id_hash_full(v))
+    }
+}
+
+/// Returns the default/chosen `recipe_idx` for `entry_idx`, or `NONE_U32`.
+pub fn bom_get_recipe_for(bom: BoMState, cat: EmiCatalog, rx: EmiRecipeIndex, entry_idx: u32) -> u32 {
+    if entry_idx.to_u64() >= cat.entries.len() { return NONE_U32 }
+    let eh: u64 = cat.entries[entry_idx.to_u64()].hash
+    if bom.added.lookup(eh) is .Some(rh) {
+        if rx.by_id.lookup(rh) is .Some(ri) {
+            if rx.recipes[ri.to_u64()].supports_tree { return ri }
+        }
+    }
+    if bom.defaults.lookup(eh) is .Some(rh) {
+        if !bom.disabled.contains(rh) {
+            if rx.by_id.lookup(rh) is .Some(ri) {
+                if rx.recipes[ri.to_u64()].supports_tree { return ri }
+            }
+        }
+    }
+    // If an entry has exactly one non-disabled tree-supporting crafting/cooking recipe, auto-pick it.
+    if rx.by_output.get_view(entry_idx) is .Some(list) {
+        let pick: u32 = NONE_U32
+        let count: u32 = 0u32
+        for i in 0u64..list.len() {
+            let ri: u32 = list[i]
+            let ru: u64 = ri.to_u64()
+            if !rx.recipes[ru].supports_tree || bom.disabled.contains(rx.recipes[ru].id_hash) { continue }
+            let k: RecipeKind = rx.recipes[ru].kind
+            if k == .CraftingShaped || k == .CraftingShapeless || k == .Smelting || k == .SmithingTransform || k == .Brewing || k == .Custom {
+                // Skip block-unpacking recipes (e.g. iron_ingot_from_iron_block, hay_block -> 9 wheat) unless explicitly defaulted.
+                if k == .CraftingShapeless {
+                    if rx.recipes[ru].id.contains("_from_") { continue }
+                    if rx.recipes[ru].in_len == 1u16 && rx.recipes[ru].out_len == 1u16 {
+                        let oc: i64 = rx.out_pool[rx.recipes[ru].out_off.to_u64()].amount
+                        if oc == 9i64 { continue }
+                    }
+                }
+                pick = ri
+                count += 1u32
+                if count > 1u32 { break }
+            }
+        }
+        if count == 1u32 { return pick }
+    }
+    NONE_U32
+}
+
+/// Returns `true` if `recipe_idx` is the active default recipe for its primary output.
+pub fn bom_is_default_recipe(bom: BoMState, cat: EmiCatalog, rx: EmiRecipeIndex, recipe_idx: u32) -> bool {
+    if recipe_idx.to_u64() >= rx.recipes.len() { return false }
+    let ru: u64 = recipe_idx.to_u64()
+    if rx.recipes[ru].out_len == 0u16 { return false }
+    let oe: u32 = rx.out_pool[rx.recipes[ru].out_off.to_u64()].entry_idx
+    if oe.to_u64() >= cat.entries.len() { return false }
+    let eh: u64 = cat.entries[oe.to_u64()].hash
+    let rh: u64 = rx.recipes[ru].id_hash
+    if bom.added.lookup(eh) is .Some(ar) { return ar == rh }
+    if bom.disabled.contains(rh) { return false }
+    if bom.defaults.lookup(eh) is .Some(dr) { return dr == rh }
+    false
+}
+
+/// Toggles `recipe_idx` as the user's default recipe for its primary output, updating `persist`.
+pub fn bom_toggle_default(mut bom: BoMState, mut persist: EmiPersistentData, cat: EmiCatalog, rx: EmiRecipeIndex, recipe_idx: u32) -> bool {
+    if recipe_idx.to_u64() >= rx.recipes.len() { return false }
+    let ru: u64 = recipe_idx.to_u64()
+    if !rx.recipes[ru].supports_tree || rx.recipes[ru].out_len == 0u16 { return false }
+    let rid: str = rx.recipes[ru].id.clone()
+    let rh: u64 = rx.recipes[ru].id_hash
+    let oe: u32 = rx.out_pool[rx.recipes[ru].out_off.to_u64()].entry_idx
+    if oe.to_u64() >= cat.entries.len() { return false }
+    let eh: u64 = cat.entries[oe.to_u64()].hash
+    let was: bool = bom_is_default_recipe(bom, cat, rx, recipe_idx)
+    if was {
+        let _ = bom.added.remove(eh)
+        let _ = bom.disabled.insert(rh)
+        bom_vec_remove_str(mut persist.added_defaults, rid)
+        if !persist.removed_defaults.contains(rid) { persist.removed_defaults.push(rid) }
+        false
+    } else {
+        bom.added.insert(eh, rh)
+        let _ = bom.disabled.remove(rh)
+        bom_vec_remove_str(mut persist.removed_defaults, rid)
+        // Remove any prior added default producing the same output.
+        let kept: Vec<str> = Vec.new<str>()
+        for i in 0u64..persist.added_defaults.len() {
+            let pid: str = persist.added_defaults[i].clone()
+            let same_out: bool = if rx.by_id.lookup(prim.id_hash_full(pid)) is .Some(pri) {
+                let pru: u64 = pri.to_u64()
+                rx.recipes[pru].out_len > 0u16 && rx.out_pool[rx.recipes[pru].out_off.to_u64()].entry_idx == oe
+            } else { false }
+            if !same_out { kept.push(move pid) }
+        }
+        kept.push(rid)
+        persist.added_defaults = move kept
+        true
+    }
+}
+
+/// Sets a tag resolution (`tag_hash -> entry_id`) and persists it.
+pub fn bom_set_tag_resolution(mut bom: BoMState, mut persist: EmiPersistentData, cat: EmiCatalog, tag_hash: u64, entry_idx: u32) {
+    if tag_hash == 0u64 || entry_idx.to_u64() >= cat.entries.len() { return }
+    let tlabel: str = catalog_tag_label(cat, tag_hash)
+    if tlabel.is_empty() { return }
+    let eid: str = cat.entries[entry_idx.to_u64()].id.clone()
+    bom.tag_res.insert(tag_hash, cat.entries[entry_idx.to_u64()].hash)
+    let kept: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0u64..persist.resolutions.len() {
+        if persist.resolutions[i].0 != tlabel {
+            kept.push((persist.resolutions[i].0.clone(), persist.resolutions[i].1.clone()))
+        }
+    }
+    kept.push((move tlabel, move eid))
+    persist.resolutions = move kept
+}
+
+priv fn bom_vec_remove_str(mut v: Vec<str>, target: str) {
+    let out: Vec<str> = Vec.with_capacity<str>(v.len())
+    for i in 0u64..v.len() {
+        if v[i] != target { out.push(v[i].clone()) }
+    }
+    v = move out
+}
+
+/// Sets the active BoM goal recipe and builds + solves + lays out the tree.
+pub fn bom_set_goal(
+    mut bom: BoMState,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    recipe_idx: u32,
+    batches: i64,
+    inv_counts: Map<u64, i64>,
+) -> bool {
+    if recipe_idx.to_u64() >= rx.recipes.len() { return false }
+    let ru: u64 = recipe_idx.to_u64()
+    if rx.recipes[ru].out_len == 0u16 { return false }
+    let b: i64 = clamp_i64(batches, 1i64, MAX_BOM_BATCHES)
+    let tree: MaterialTree = bom_build_tree(bom, cat, rx, recipe_idx, b)
+    bom_solve_costs(mut tree, cat, inv_counts, bom.crafting_mode)
+    bom_layout_into(tree, mut bom.layout)
+    bom_rebuild_synth_favs(mut bom.synth_favs, tree, cat, rx, bom.crafting_mode)
+    bom.off_x = 0.0f32
+    bom.off_y = clamp_f32(-((bom.layout.tree_h / 2i32).to_f32()) + 14.0f32, -130.0f32, -20.0f32)
+    bom.tree = .Some(move tree)
+    true
+}
+
+/// Rebuilds and re-solves the currently active BoM tree (preserving pan/zoom).
+pub fn bom_recalculate(mut bom: BoMState, cat: EmiCatalog, rx: EmiRecipeIndex, inv_counts: Map<u64, i64>) {
+    let (has, gid, batches): (bool, str, i64) = match bom.tree {
+        .Some(t) => (true, t.goal_id.clone(), t.batches)
+        .None => (false, "", 1i64)
+    }
+    if !has {
+        bom.synth_favs.clear()
+        return
+    }
+    let .Some(ri) = rx.by_id.lookup(prim.id_hash_full(gid)) else {
+        bom.tree = .None
+        bom.synth_favs.clear()
+        return
+    }
+    let tree: MaterialTree = bom_build_tree(bom, cat, rx, ri, batches)
+    bom_solve_costs(mut tree, cat, inv_counts, bom.crafting_mode)
+    bom_layout_into(tree, mut bom.layout)
+    bom_rebuild_synth_favs(mut bom.synth_favs, tree, cat, rx, bom.crafting_mode)
+    bom.tree = .Some(move tree)
+}
+
+/// Builds a bounded, cycle-safe `MaterialTree` rooted at `goal_recipe`.
+pub fn bom_build_tree(
+    bom: BoMState,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    goal_recipe: u32,
+    batches: i64,
+) -> MaterialTree {
+    let ru: u64 = goal_recipe.to_u64()
+    let out0: OutputSlot = rx.out_pool[rx.recipes[ru].out_off.to_u64()]
+    let tree: MaterialTree = MaterialTree {
+        goal_recipe: goal_recipe
+        goal_id: rx.recipes[ru].id.clone()
+        batches: clamp_i64(batches, 1i64, MAX_BOM_BATCHES)
+        ideal_batch: 1i64
+        nodes: Vec.new<BomNode>()
+        children: Vec.new<u32>()
+        costs: Vec.new<BomCostEntry>()
+        remainders: Vec.new<BomCostEntry>()
+        max_depth: 0u32
+        had_cycle: false
+    }
+    let ancestors: Vec<u32> = Vec.new<u32>()
+    let div: i64 = if out0.amount > 0i64 { out0.amount } else { 1i64 }
+    let root: BomNode = BomNode {
+        entry_idx: out0.entry_idx
+        tag_hash: 0u64
+        recipe_idx: goal_recipe
+        parent: NONE_U32
+        child_off: 0u32
+        child_len: 0u16
+        depth: 0u8
+        amount: div
+        divisor: div
+        remainder_entry: NONE_U32
+        chance_bps: out0.chance_bps
+        catalyst: false
+        folded: false
+        cycle_cut: false
+        has_alts: bom_entry_has_alts(rx, out0.entry_idx)
+        total_needed: 0i64
+        still_needed: 0i64
+        progress: .Unstarted
+    }
+    tree.nodes.push(root)
+    ancestors.push(out0.entry_idx)
+    bom_expand_node(bom, cat, rx, mut tree, 0u32, goal_recipe, 0u32, mut ancestors)
+    // Compute ideal_batch (LCM of required divisors along tree, capped at 1024).
+    let ideal: i64 = 1i64
+    for i in 1u64..tree.nodes.len() {
+        let nd: BomNode = tree.nodes[i]
+        if nd.recipe_idx != NONE_U32 && !nd.folded && nd.divisor > 1i64 && nd.amount > 0i64 {
+            let g: i64 = gcd_i64(nd.amount, nd.divisor)
+            let need_mul: i64 = nd.divisor / g
+            ideal = lcm_bounded(ideal, need_mul, 1024i64)
+        }
+    }
+    tree.ideal_batch = ideal
+    tree
+}
+
+priv fn bom_entry_has_alts(rx: EmiRecipeIndex, entry_idx: u32) -> bool {
+    if rx.by_output.get_view(entry_idx) is .Some(list) {
+        let cnt: u32 = 0u32
+        for i in 0u64..list.len() {
+            if rx.recipes[list[i].to_u64()].supports_tree {
+                cnt += 1u32
+                if cnt >= 2u32 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn bom_expand_node(
+    bom: BoMState,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    mut tree: MaterialTree,
+    node_idx: u32,
+    recipe_idx: u32,
+    depth: u32,
+    mut ancestors: Vec<u32>,
+) {
+    if depth >= MAX_BOM_DEPTH || tree.nodes.len() >= MAX_BOM_NODES { return }
+    let ru: u64 = recipe_idx.to_u64()
+    let io: u64 = rx.recipes[ru].in_off.to_u64()
+    let il: u64 = rx.recipes[ru].in_len.to_u64()
+    // Merge identical ingredient slots within this recipe (e.g. 3 planks + 4 cobble in Piston).
+    let m_entry: Vec<u32> = Vec.new<u32>()
+    let m_tag: Vec<u64> = Vec.new<u64>()
+    let m_amt: Vec<i64> = Vec.new<i64>()
+    let m_rem: Vec<u32> = Vec.new<u32>()
+    let m_cat: Vec<bool> = Vec.new<bool>()
+    let m_ch: Vec<u16> = Vec.new<u16>()
+    let m_alt: Vec<bool> = Vec.new<bool>()
+    for ii in 0u64..il {
+        let sl: IngredientSlot = rx.in_pool[io + ii]
+        if sl.atom_len == 0u32 || sl.amount <= 0i64 { continue }
+        let th: u64 = sl.tag_hash
+        let ei: u32 = rx.atom_pool[sl.atom_off.to_u64()]
+        let resolved_tag: bool = false
+        if th != 0u64 {
+            if bom.tag_res.lookup(th) is .Some(rh) {
+                let re: u32 = catalog_find(cat, rh)
+                if re != NONE_U32 && ridx_slot_matches(rx, sl, re) {
+                    ei = re
+                    resolved_tag = true
+                }
+            }
+        }
+        let eff_tag: u64 = if resolved_tag { 0u64 } else { th }
+        // Merge with existing bucket of same (ei, eff_tag, catalyst).
+        let merged: bool = false
+        for k in 0u64..m_entry.len() {
+            if m_entry[k] == ei && m_tag[k] == eff_tag && m_cat[k] == sl.catalyst {
+                if !sl.catalyst { m_amt[k] += sl.amount }
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            m_entry.push(ei)
+            m_tag.push(eff_tag)
+            m_amt.push(sl.amount)
+            m_rem.push(if resolved_tag { catalog_remainder_of(cat, ei) } else { sl.remainder_entry })
+            m_cat.push(sl.catalyst)
+            m_ch.push(if sl.chance_bps == 0u16 && !sl.catalyst { 10000u16 } else { sl.chance_bps })
+            m_alt.push(sl.atom_len > 1u32 || th != 0u64 || bom_entry_has_alts(rx, ei))
+        }
+    }
+    let child_ids: Vec<u32> = Vec.new<u32>()
+    for k in 0u64..m_entry.len() {
+        if tree.nodes.len() >= MAX_BOM_NODES { break }
+        let ei: u32 = m_entry[k]
+        let th: u64 = m_tag[k]
+        let key_h: u64 = if th != 0u64 { th } else if ei.to_u64() < cat.entries.len() { cat.entries[ei.to_u64()].hash } else { 0u64 }
+        let is_folded: bool = key_h != 0u64 && bom.folded.contains(key_h)
+        let is_cycle: bool = ancestors.contains(ei)
+        if is_cycle { tree.had_cycle = true }
+        let sub_ri: u32 = if is_cycle || m_cat[k] || th != 0u64 {
+            NONE_U32
+        } else {
+            bom_get_recipe_for(bom, cat, rx, ei)
+        }
+        // Also guard against a sub-recipe that is the exact same recipe or produces a cycle.
+        if sub_ri == recipe_idx {
+            sub_ri = NONE_U32
+            tree.had_cycle = true
+        }
+        let div: i64 = 1i64
+        let out_ch: u16 = m_ch[k]
+        if sub_ri != NONE_U32 {
+            let sru: u64 = sub_ri.to_u64()
+            let soo: u64 = rx.recipes[sru].out_off.to_u64()
+            let sol: u64 = rx.recipes[sru].out_len.to_u64()
+            for oi in 0u64..sol {
+                let os: OutputSlot = rx.out_pool[soo + oi]
+                if os.entry_idx == ei && os.amount > 0i64 {
+                    div = os.amount
+                    if os.chance_bps < 10000u16 { out_ch = os.chance_bps }
+                    break
+                }
+            }
+        }
+        let nd_depth: u32 = depth + 1u32
+        if nd_depth > tree.max_depth { tree.max_depth = nd_depth }
+        let cid: u32 = tree.nodes.len().to_u32()
+        tree.nodes.push(BomNode {
+            entry_idx: ei
+            tag_hash: th
+            recipe_idx: sub_ri
+            parent: node_idx
+            child_off: 0u32
+            child_len: 0u16
+            depth: nd_depth.to_u8()
+            amount: m_amt[k]
+            divisor: div
+            remainder_entry: m_rem[k]
+            chance_bps: out_ch
+            catalyst: m_cat[k]
+            folded: is_folded
+            cycle_cut: is_cycle
+            has_alts: m_alt[k]
+            total_needed: 0i64
+            still_needed: 0i64
+            progress: .Unstarted
+        })
+        child_ids.push(cid)
+    }
+    let coff: u32 = tree.children.len().to_u32()
+    for i in 0u64..child_ids.len() { tree.children.push(child_ids[i]) }
+    tree.nodes[node_idx.to_u64()].child_off = coff
+    tree.nodes[node_idx.to_u64()].child_len = child_ids.len().to_u16()
+    for i in 0u64..child_ids.len() {
+        let cid: u32 = child_ids[i]
+        let cn: BomNode = tree.nodes[cid.to_u64()]
+        if cn.recipe_idx != NONE_U32 && !cn.folded && !cn.cycle_cut {
+            ancestors.push(cn.entry_idx)
+            bom_expand_node(bom, cat, rx, mut tree, cid, cn.recipe_idx, depth + 1u32, mut ancestors)
+            let _ = ancestors.pop() ?? 0u32
+        }
+    }
+}
+
+/// Solves total raw costs, leftovers/remainders, and (when `crafting_mode`) inventory-subtracted progress.
+pub fn bom_solve_costs(mut tree: MaterialTree, cat: EmiCatalog, inv_counts: Map<u64, i64>, crafting_mode: bool) {
+    tree.costs.clear()
+    tree.remainders.clear()
+    if tree.nodes.is_empty() { return }
+    let root_amt: i64 = clamp_i64(tree.batches * tree.nodes[0u64].amount, 1i64, 1_000_000_000i64)
+    // Pass 1: exact total_needed without inventory (also builds View-mode costs & remainders).
+    let rem_pool: Map<u32, i64> = Map.new<u32, i64>()
+    let raw_costs: Vec<BomCostEntry> = Vec.new<BomCostEntry>()
+    let raw_rems: Vec<BomCostEntry> = Vec.new<BomCostEntry>()
+    bom_accum(mut tree, 0u32, root_amt, 10000u16, false, mut rem_pool, mut raw_costs, mut raw_rems)
+    if !crafting_mode {
+        // Annotate `have` for helpful coloring even in View mode, while keeping `amount` = full raw cost.
+        for i in 0u64..raw_costs.len() {
+            let have: i64 = bom_inv_have(cat, inv_counts, raw_costs[i].entry_idx, raw_costs[i].tag_hash)
+            raw_costs[i].have = have
+            raw_costs[i].missing = if raw_costs[i].amount > have { raw_costs[i].amount - have } else { 0i64 }
+        }
+        tree.costs = move raw_costs
+        tree.remainders = move raw_rems
+        return
+    }
+    // Pass 2 (Craft mode): seed `inv_pool` from player's inventory and subtract intermediates + leaves.
+    let inv_pool: Map<u32, i64> = Map.new<u32, i64>()
+    for ei in 0u64..cat.entries.len() {
+        let h: u64 = cat.entries[ei].hash
+        if inv_counts.lookup(h) is .Some(cnt) {
+            if cnt > 0i64 { inv_pool.insert(ei.to_u32(), cnt) }
+        }
+    }
+    // Also map tag-matched inventory items via `bom_take_inv`.
+    let c_costs: Vec<BomCostEntry> = Vec.new<BomCostEntry>()
+    let c_rems: Vec<BomCostEntry> = Vec.new<BomCostEntry>()
+    bom_accum_craft(mut tree, cat, 0u32, root_amt, 10000u16, mut inv_pool, mut c_costs, mut c_rems)
+    // Mark `Craftable` for unfinished nodes whose children are all `Completed`.
+    let ni: u64 = tree.nodes.len()
+    while ni > 0u64 {
+        ni -= 1u64
+        let nd: BomNode = tree.nodes[ni]
+        if nd.progress != .Completed && nd.child_len > 0u16 && !nd.folded {
+            let all_ok: bool = true
+            let co: u64 = nd.child_off.to_u64()
+            for k in 0u64..nd.child_len.to_u64() {
+                let cid: u64 = tree.children[co + k].to_u64()
+                if tree.nodes[cid].progress != .Completed {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok { tree.nodes[ni].progress = .Craftable }
+        }
+    }
+    // Keep full `raw_costs` annotated with `have` and `missing` (from `c_costs`) so players see both!
+    for i in 0u64..raw_costs.len() {
+        let ei: u32 = raw_costs[i].entry_idx
+        let th: u64 = raw_costs[i].tag_hash
+        let miss: i64 = 0i64
+        for j in 0u64..c_costs.len() {
+            if c_costs[j].entry_idx == ei && c_costs[j].tag_hash == th {
+                miss += c_costs[j].amount
+            }
+        }
+        let have: i64 = bom_inv_have(cat, inv_counts, ei, th)
+        raw_costs[i].have = have
+        raw_costs[i].missing = miss
+    }
+    tree.costs = move raw_costs
+    tree.remainders = move c_rems
+}
+
+priv fn bom_inv_have(cat: EmiCatalog, inv: Map<u64, i64>, entry_idx: u32, tag_hash: u64) -> i64 {
+    if tag_hash != 0u64 {
+        if cat.tag_by_hash.lookup(tag_hash) is .Some(ti) {
+            let sum: i64 = 0i64
+            for i in 0u64..cat.tags[ti.to_u64()].members.len() {
+                let me: u64 = cat.tags[ti.to_u64()].members[i].to_u64()
+                if me < cat.entries.len() {
+                    sum += inv.lookup(cat.entries[me].hash) ?? 0i64
+                }
+            }
+            return sum
+        }
+    }
+    if entry_idx.to_u64() >= cat.entries.len() { return 0i64 }
+    inv.lookup(cat.entries[entry_idx.to_u64()].hash) ?? 0i64
+}
+
+priv fn bom_add_cost(mut list: Vec<BomCostEntry>, ei: u32, th: u64, amt: i64, ch: u16, is_rem: bool, catalyst: bool) {
+    if amt <= 0i64 || ei == NONE_U32 { return }
+    for i in 0u64..list.len() {
+        if list[i].entry_idx == ei && list[i].tag_hash == th && list[i].is_remainder == is_rem && list[i].catalyst == catalyst {
+            if catalyst {
+                if amt > list[i].amount { list[i].amount = amt }
+            } else {
+                list[i].amount = clamp_i64(list[i].amount + amt, 0i64, 1_000_000_000i64)
+            }
+            if ch < list[i].chance_bps { list[i].chance_bps = ch }
+            return
+        }
+    }
+    if list.len() < 128u64 {
+        list.push(BomCostEntry {
+            entry_idx: ei, tag_hash: th, amount: amt, have: 0i64, missing: amt,
+            chance_bps: ch, is_remainder: is_rem, catalyst: catalyst,
+        })
+    }
+}
+
+priv fn bom_accum(
+    mut tree: MaterialTree,
+    ni: u32,
+    desired: i64,
+    parent_ch: u16,
+    _unused: bool,
+    mut rem_pool: Map<u32, i64>,
+    mut costs: Vec<BomCostEntry>,
+    mut rems: Vec<BomCostEntry>,
+) {
+    let nd: BomNode = tree.nodes[ni.to_u64()]
+    tree.nodes[ni.to_u64()].total_needed = desired
+    tree.nodes[ni.to_u64()].still_needed = desired
+    let ch: u16 = ((parent_ch.to_u32() * (if nd.chance_bps == 0u16 { 10000u32 } else { nd.chance_bps.to_u32() })) / 10000u32).to_u16()
+    if nd.catalyst {
+        bom_add_cost(mut costs, nd.entry_idx, nd.tag_hash, 1i64, 10000u16, false, true)
+        return
+    }
+    let need: i64 = desired
+    // Reuse leftover excess from earlier sibling branches (never for root).
+    if ni != 0u32 && nd.tag_hash == 0u64 {
+        let avail: i64 = rem_pool.lookup(nd.entry_idx) ?? 0i64
+        if avail > 0i64 {
+            let take: i64 = if avail >= need { need } else { avail }
+            rem_pool.insert(nd.entry_idx, avail - take)
+            // Also decrement from `rems` list.
+            for ri in 0u64..rems.len() {
+                if rems[ri].entry_idx == nd.entry_idx && rems[ri].amount >= take {
+                    rems[ri].amount -= take
+                    break
+                }
+            }
+            need -= take
+        }
+    }
+    if need <= 0i64 { return }
+    if nd.remainder_entry != NONE_U32 && nd.remainder_entry != nd.entry_idx {
+        let prev: i64 = rem_pool.lookup(nd.remainder_entry) ?? 0i64
+        rem_pool.insert(nd.remainder_entry, prev + need)
+        bom_add_cost(mut rems, nd.remainder_entry, 0u64, need, ch, true, false)
+    }
+    if nd.recipe_idx == NONE_U32 || nd.folded || nd.child_len == 0u16 {
+        bom_add_cost(mut costs, nd.entry_idx, nd.tag_hash, need, ch, false, false)
+        return
+    }
+    let div: i64 = if nd.divisor > 0i64 { nd.divisor } else { 1i64 }
+    let crafts: i64 = (need + div - 1i64) / div
+    let produced: i64 = crafts * div
+    let leftover: i64 = produced - need
+    if leftover > 0i64 {
+        let prev: i64 = rem_pool.lookup(nd.entry_idx) ?? 0i64
+        rem_pool.insert(nd.entry_idx, prev + leftover)
+        bom_add_cost(mut rems, nd.entry_idx, 0u64, leftover, ch, true, false)
+    }
+    let co: u64 = nd.child_off.to_u64()
+    for k in 0u64..nd.child_len.to_u64() {
+        let cid: u32 = tree.children[co + k]
+        let camt: i64 = tree.nodes[cid.to_u64()].amount
+        let cneed: i64 = if tree.nodes[cid.to_u64()].catalyst { 1i64 } else { clamp_i64(crafts * camt, 0i64, 1_000_000_000i64) }
+        bom_accum(mut tree, cid, cneed, ch, false, mut rem_pool, mut costs, mut rems)
+    }
+}
+
+priv fn bom_take_pool(cat: EmiCatalog, mut pool: Map<u32, i64>, ei: u32, th: u64, want: i64, consume: bool) -> i64 {
+    if want <= 0i64 { return 0i64 }
+    let taken: i64 = 0i64
+    if th != 0u64 {
+        if cat.tag_by_hash.lookup(th) is .Some(ti) {
+            for i in 0u64..cat.tags[ti.to_u64()].members.len() {
+                if taken >= want { break }
+                let me: u32 = cat.tags[ti.to_u64()].members[i]
+                let av: i64 = pool.lookup(me) ?? 0i64
+                if av > 0i64 {
+                    let t: i64 = if av >= want - taken { want - taken } else { av }
+                    if consume { pool.insert(me, av - t) }
+                    taken += t
+                }
+            }
+            return taken
+        }
+    }
+    let av: i64 = pool.lookup(ei) ?? 0i64
+    if av > 0i64 {
+        let t: i64 = if av >= want { want } else { av }
+        if consume { pool.insert(ei, av - t) }
+        taken = t
+    }
+    taken
+}
+
+priv fn bom_accum_craft(
+    mut tree: MaterialTree,
+    cat: EmiCatalog,
+    ni: u32,
+    desired: i64,
+    parent_ch: u16,
+    mut inv_pool: Map<u32, i64>,
+    mut costs: Vec<BomCostEntry>,
+    mut rems: Vec<BomCostEntry>,
+) {
+    let nd: BomNode = tree.nodes[ni.to_u64()]
+    let ch: u16 = ((parent_ch.to_u32() * (if nd.chance_bps == 0u16 { 10000u32 } else { nd.chance_bps.to_u32() })) / 10000u32).to_u16()
+    if nd.catalyst {
+        let got: i64 = bom_take_pool(cat, mut inv_pool, nd.entry_idx, nd.tag_hash, 1i64, false)
+        if got >= 1i64 {
+            tree.nodes[ni.to_u64()].still_needed = 0i64
+            tree.nodes[ni.to_u64()].progress = .Completed
+        } else {
+            tree.nodes[ni.to_u64()].still_needed = 1i64
+            tree.nodes[ni.to_u64()].progress = .Unstarted
+            bom_add_cost(mut costs, nd.entry_idx, nd.tag_hash, 1i64, 10000u16, false, true)
+        }
+        return
+    }
+    let got: i64 = if ni == 0u32 { 0i64 } else { bom_take_pool(cat, mut inv_pool, nd.entry_idx, nd.tag_hash, desired, true) }
+    let need: i64 = desired - got
+    tree.nodes[ni.to_u64()].still_needed = need
+    if need <= 0i64 {
+        tree.nodes[ni.to_u64()].progress = .Completed
+        bom_mark_subtree_done(mut tree, ni)
+        return
+    }
+    tree.nodes[ni.to_u64()].progress = if got > 0i64 { .Partial } else { .Unstarted }
+    if nd.remainder_entry != NONE_U32 && nd.remainder_entry != nd.entry_idx {
+        let prev: i64 = inv_pool.lookup(nd.remainder_entry) ?? 0i64
+        inv_pool.insert(nd.remainder_entry, prev + need)
+        bom_add_cost(mut rems, nd.remainder_entry, 0u64, need, ch, true, false)
+    }
+    if nd.recipe_idx == NONE_U32 || nd.folded || nd.child_len == 0u16 {
+        bom_add_cost(mut costs, nd.entry_idx, nd.tag_hash, need, ch, false, false)
+        return
+    }
+    let div: i64 = if nd.divisor > 0i64 { nd.divisor } else { 1i64 }
+    let crafts: i64 = (need + div - 1i64) / div
+    let leftover: i64 = crafts * div - need
+    if leftover > 0i64 {
+        let prev: i64 = inv_pool.lookup(nd.entry_idx) ?? 0i64
+        inv_pool.insert(nd.entry_idx, prev + leftover)
+        bom_add_cost(mut rems, nd.entry_idx, 0u64, leftover, ch, true, false)
+    }
+    let co: u64 = nd.child_off.to_u64()
+    for k in 0u64..nd.child_len.to_u64() {
+        let cid: u32 = tree.children[co + k]
+        let camt: i64 = tree.nodes[cid.to_u64()].amount
+        let cneed: i64 = if tree.nodes[cid.to_u64()].catalyst { 1i64 } else { clamp_i64(crafts * camt, 0i64, 1_000_000_000i64) }
+        bom_accum_craft(mut tree, cat, cid, cneed, ch, mut inv_pool, mut costs, mut rems)
+    }
+}
+
+priv fn bom_mark_subtree_done(mut tree: MaterialTree, ni: u32) {
+    let nd: BomNode = tree.nodes[ni.to_u64()]
+    let co: u64 = nd.child_off.to_u64()
+    for k in 0u64..nd.child_len.to_u64() {
+        let cid: u32 = tree.children[co + k]
+        tree.nodes[cid.to_u64()].still_needed = 0i64
+        tree.nodes[cid.to_u64()].progress = .Completed
+        bom_mark_subtree_done(mut tree, cid)
+    }
+}
+
+priv fn bom_rebuild_synth_favs(mut out: Vec<FavoriteEntry>, tree: MaterialTree, cat: EmiCatalog, rx: EmiRecipeIndex, crafting_mode: bool) {
+    out.clear()
+    if !crafting_mode { return }
+    for i in 0u64..tree.nodes.len() {
+        let nd: BomNode = tree.nodes[i]
+        if nd.recipe_idx == NONE_U32 || nd.still_needed <= 0i64 { continue }
+        if nd.entry_idx.to_u64() >= cat.entries.len() || nd.recipe_idx.to_u64() >= rx.recipes.len() { continue }
+        let sid: str = cat.entries[nd.entry_idx.to_u64()].id.clone()
+        let rid: str = rx.recipes[nd.recipe_idx.to_u64()].id.clone()
+        let rh: u64 = rx.recipes[nd.recipe_idx.to_u64()].id_hash
+        let dup: bool = false
+        for j in 0u64..out.len() {
+            if out[j].recipe_hash == rh {
+                out[j].amount += nd.still_needed
+                dup = true
+                break
+            }
+        }
+        if !dup && out.len() < 32u64 {
+            out.push(FavoriteEntry {
+                stack_id: sid
+                stack_hash: cat.entries[nd.entry_idx.to_u64()].hash
+                recipe_id: rid
+                recipe_hash: rh
+                amount: nd.still_needed
+                synthetic: true
+            })
+        }
+    }
+}
+
+/// Computes a tidy, centered top-down 2D layout for `tree` into preallocated `lay` (zero heap allocs!).
+@budget(max_heap_allocs: 0)
+pub fn bom_layout_into(tree: MaterialTree, mut lay: BomLayout) {
+    lay.nodes.clear()
+    lay.edges.clear()
+    lay.costs.clear()
+    lay.tree_w = 0i32
+    lay.tree_h = 0i32
+    lay.cost_y = 0i32
+    lay.rem_y = 0i32
+    lay.batch_rect = irect_empty()
+    lay.mode_rect = irect_empty()
+    let n: u64 = tree.nodes.len()
+    if n == 0u64 || n > MAX_BOM_NODES { return }
+    let node_w: i32 = 34i32
+    let h_gap: i32 = 8i32
+    let row_h: i32 = 46i32
+    // Bottom-up subtree widths (parents always precede children in `tree.nodes`).
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let nd: BomNode = tree.nodes[i]
+        if nd.child_len == 0u16 || nd.folded {
+            lay.widths[i] = node_w
+        } else {
+            let sum: i32 = 0i32
+            let co: u64 = nd.child_off.to_u64()
+            let cl: u64 = nd.child_len.to_u64()
+            let k: u64 = 0u64
+            while k < cl {
+                let cid: u64 = tree.children[co + k].to_u64()
+                if k > 0u64 { sum += h_gap }
+                sum += lay.widths[cid]
+                k += 1u64
+            }
+            lay.widths[i] = if sum > node_w { sum } else { node_w }
+        }
+    }
+    // Top-down placement centered at (0, 0).
+    lay.xs[0u64] = 0i32
+    lay.ys[0u64] = 0i32
+    let max_y: i32 = 0i32
+    let j: u64 = 0u64
+    while j < n {
+        let nd: BomNode = tree.nodes[j]
+        let cx: i32 = lay.xs[j]
+        let cy: i32 = lay.ys[j]
+        if cy > max_y { max_y = cy }
+        if lay.nodes.len() < MAX_BOM_NODES {
+            lay.nodes.push(BomLayoutNode { node_idx: j.to_u32(), cx: cx, cy: cy, sub_w: lay.widths[j] })
+        }
+        if nd.child_len > 0u16 && !nd.folded {
+            let co: u64 = nd.child_off.to_u64()
+            let cl: u64 = nd.child_len.to_u64()
+            let sum: i32 = 0i32
+            let k: u64 = 0u64
+            while k < cl {
+                if k > 0u64 { sum += h_gap }
+                sum += lay.widths[tree.children[co + k].to_u64()]
+                k += 1u64
+            }
+            let cur_x: i32 = cx - sum / 2i32
+            let child_y: i32 = cy + row_h
+            let mid_y: i32 = cy + 26i32
+            k = 0u64
+            while k < cl {
+                let cid: u32 = tree.children[co + k]
+                let cw: i32 = lay.widths[cid.to_u64()]
+                let ccx: i32 = cur_x + cw / 2i32
+                lay.xs[cid.to_u64()] = ccx
+                lay.ys[cid.to_u64()] = child_y
+                if lay.edges.len() < MAX_BOM_NODES {
+                    lay.edges.push(BomLayoutEdge {
+                        px: cx, py: cy + 21i32, mid_y: mid_y, cx: ccx, cy: child_y - 12i32, child_idx: cid
+                    })
+                }
+                cur_x += cw + h_gap
+                k += 1u64
+            }
+        }
+        j += 1u64
+    }
+    lay.batch_rect = irect(20i32, -9i32, 40i32, 18i32)
+    lay.cost_y = max_y + 38i32
+    lay.mode_rect = irect(38i32, lay.cost_y - 4i32, 44i32, 14i32)
+    // Cost grid (up to 10 columns, 28px pitch).
+    let pitch: i32 = 28i32
+    let cols_max: i32 = 10i32
+    let cn: u64 = tree.costs.len()
+    let c_rows: i32 = if cn == 0u64 { 0i32 } else { ((cn.to_i32() + cols_max - 1i32) / cols_max) }
+    let ci: u64 = 0u64
+    while ci < cn && lay.costs.len() < 256u64 {
+        let row: i32 = ci.to_i32() / cols_max
+        let col: i32 = ci.to_i32() % cols_max
+        let row_cnt: i32 = if (row + 1i32) * cols_max <= cn.to_i32() { cols_max } else { cn.to_i32() - row * cols_max }
+        let rx0: i32 = -(row_cnt * pitch) / 2i32 + col * pitch + 5i32
+        let ry0: i32 = lay.cost_y + 14i32 + row * 28i32
+        lay.costs.push(BomLayoutCost { idx: ci.to_u32(), is_rem: false, x: rx0, y: ry0 })
+        ci += 1u64
+    }
+    // Count non-zero remainders.
+    let rn_nz: i32 = 0i32
+    let ri: u64 = 0u64
+    while ri < tree.remainders.len() {
+        if tree.remainders[ri].amount > 0i64 { rn_nz += 1i32 }
+        ri += 1u64
+    }
+    let after_cost_y: i32 = lay.cost_y + 18i32 + c_rows * 28i32
+    let r_rows: i32 = 0i32
+    if rn_nz > 0i32 {
+        lay.rem_y = after_cost_y + 8i32
+        r_rows = (rn_nz + cols_max - 1i32) / cols_max
+        let placed: i32 = 0i32
+        ri = 0u64
+        while ri < tree.remainders.len() && lay.costs.len() < 256u64 {
+            if tree.remainders[ri].amount > 0i64 {
+                let row: i32 = placed / cols_max
+                let col: i32 = placed % cols_max
+                let row_cnt: i32 = if (row + 1i32) * cols_max <= rn_nz { cols_max } else { rn_nz - row * cols_max }
+                let rx0: i32 = -(row_cnt * pitch) / 2i32 + col * pitch + 5i32
+                let ry0: i32 = lay.rem_y + 14i32 + row * 28i32
+                lay.costs.push(BomLayoutCost { idx: ri.to_u32(), is_rem: true, x: rx0, y: ry0 })
+                placed += 1i32
+            }
+            ri += 1u64
+        }
+    }
+    let cost_w: i32 = (if cn.to_i32() < cols_max { cn.to_i32() } else { cols_max }) * pitch
+    lay.tree_w = if lay.widths[0u64] > cost_w { lay.widths[0u64] } else { cost_w }
+    lay.tree_h = (if rn_nz > 0i32 { lay.rem_y + 18i32 + r_rows * 28i32 } else { after_cost_y }) + 16i32
+}

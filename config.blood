@@ -1,0 +1,1092 @@
+namespace emi
+
+// Default `EmiConfig`, all 7 upstream `ConfigPresets`, `EmiBind` matching/formatting,
+// enum name/cycle helpers, and bounded JSON persistence for `EmiConfig` and `EmiPersistentData`.
+
+/// Returns the default `EmiBind` array matching upstream `EmiConfig` (26 bindings).
+pub fn default_binds() -> [EmiBind; 26] {
+    let b: [EmiBind; 26] = [bind_empty(); 26]
+    b[BIND_TOGGLE_VISIBILITY] = bind_one(mkey_kb(marrow.KEY_O, marrow.MOD_CTRL))
+    b[BIND_FOCUS_SEARCH] = bind_one(mkey_kb(marrow.KEY_F, marrow.MOD_CTRL))
+    b[BIND_CLEAR_SEARCH] = bind_empty()
+    b[BIND_DISPLAY_ALL_RECIPES] = bind_one(mkey_kb(marrow.KEY_Y, marrow.MOD_CTRL))
+    b[BIND_VIEW_RECIPES] = bind_two(mkey_kb(marrow.KEY_R, 0u8), mkey_mouse(0i32, 0u8))
+    b[BIND_VIEW_USES] = bind_two(mkey_kb(marrow.KEY_U, 0u8), mkey_mouse(1i32, 0u8))
+    b[BIND_FAVORITE] = bind_one(mkey_kb(marrow.KEY_A, 0u8))
+    b[BIND_DEFAULT_STACK] = bind_one(mkey_mouse(0i32, marrow.MOD_CTRL))
+    b[BIND_VIEW_STACK_TREE] = bind_empty()
+    b[BIND_VIEW_TREE] = bind_empty()
+    b[BIND_BACK] = bind_one(mkey_kb(marrow.KEY_BACKSPACE, 0u8))
+    b[BIND_FORWARD] = bind_empty()
+    b[BIND_CRAFT_ONE] = bind_one(mkey_mouse(0i32, 0u8))
+    b[BIND_CRAFT_ALL] = bind_one(mkey_mouse(0i32, marrow.MOD_SHIFT))
+    b[BIND_CRAFT_ONE_TO_INV] = bind_empty()
+    b[BIND_CRAFT_ALL_TO_INV] = bind_empty()
+    b[BIND_CRAFT_ONE_TO_CURSOR] = bind_one(mkey_mouse(0i32, marrow.MOD_CTRL))
+    b[BIND_SHOW_CRAFT] = bind_one(mkey_kb(marrow.KEY_LEFT_SHIFT, 0u8))
+    b[BIND_CHEAT_ONE_TO_INV] = bind_one(mkey_mouse(1i32, marrow.MOD_CTRL))
+    b[BIND_CHEAT_STACK_TO_INV] = bind_one(mkey_mouse(0i32, marrow.MOD_CTRL))
+    b[BIND_CHEAT_ONE_TO_CURSOR] = bind_one(mkey_mouse(2i32, marrow.MOD_CTRL))
+    b[BIND_CHEAT_STACK_TO_CURSOR] = bind_empty()
+    b[BIND_DELETE_CURSOR_STACK] = bind_one(mkey_mouse(0i32, 0u8))
+    b[BIND_COPY_RECIPE_ID] = bind_empty()
+    b[BIND_HIDE_STACK] = bind_one(mkey_mouse(0i32, marrow.MOD_CTRL))
+    b[BIND_HIDE_STACK_BY_ID] = bind_one(mkey_mouse(0i32, marrow.MOD_CTRL | marrow.MOD_SHIFT))
+    b
+}
+
+/// Returns the default `EmiConfig` matching upstream EMI 1.1.24.
+pub fn config_default() -> EmiConfig {
+    let m2: Margins = Margins { top: 2i32, right: 2i32, bottom: 2i32, left: 2i32 }
+    EmiConfig {
+        enabled: true
+        cheat_mode: .Creative
+        help_level: .Normal
+        index_source: .Creative
+        search_sidebar: .Right
+        search_tooltip_default: true
+        search_mod_default: false
+        search_tags_default: false
+        recipe_book_action: .ToggleCraftables
+        effect_location: .Top
+        show_hover_overlay: true
+        append_mod_id: true
+        append_item_mod_id: true
+        miscraft_prevention: true
+        fluid_unit: .Millibuckets
+        use_batched_renderer: true
+        center_search_bar: true
+        search_sidebar_focus: .Index
+        empty_search_sidebar_focus: .None
+        config_btn_vis: .Shown
+        tree_btn_vis: .Auto
+        max_recipe_height: 256i32
+        min_recipe_width: 176i32
+        vertical_margin: 20i32
+        workstation_location: .Bottom
+        show_cost_per_batch: true
+        recipe_default_btn: true
+        recipe_tree_btn: true
+        recipe_fill_btn: true
+        recipe_screenshot_btn: false
+        recipe_screenshot_scale: 0i32
+        left: SidebarCfg {
+            pages: [.Favorites]
+            subpanels: Vec.new<SubpanelSpec>()
+            max_cols: 12i32
+            max_rows: 100i32
+            margins: m2
+            align: ScreenAlign { h: .Left, v: .Top }
+            header: .Visible
+            theme: .Transparent
+        }
+        right: SidebarCfg {
+            pages: [.Index, .Craftables]
+            subpanels: Vec.new<SubpanelSpec>()
+            max_cols: 12i32
+            max_rows: 100i32
+            margins: m2
+            align: ScreenAlign { h: .Right, v: .Top }
+            header: .Visible
+            theme: .Transparent
+        }
+        top: SidebarCfg {
+            pages: Vec.new<SidebarType>()
+            subpanels: Vec.new<SubpanelSpec>()
+            max_cols: 9i32
+            max_rows: 9i32
+            margins: m2
+            align: ScreenAlign { h: .Center, v: .Center }
+            header: .Visible
+            theme: .Transparent
+        }
+        bottom: SidebarCfg {
+            pages: Vec.new<SidebarType>()
+            subpanels: Vec.new<SubpanelSpec>()
+            max_cols: 9i32
+            max_rows: 9i32
+            margins: m2
+            align: ScreenAlign { h: .Center, v: .Center }
+            header: .Visible
+            theme: .Transparent
+        }
+        binds: default_binds()
+        dev_mode: false
+        edit_mode: false
+        log_untranslated_tags: false
+        log_non_tag_ingredients: false
+        show_recipe_ids: false
+        show_recipe_decorators: false
+        highlight_defaulted: false
+        highlight_exclusion_areas: false
+    }
+}
+
+/// Deep-clones an `EmiConfig`.
+pub fn config_clone(c: EmiConfig) -> EmiConfig {
+    EmiConfig {
+        enabled: c.enabled
+        cheat_mode: c.cheat_mode
+        help_level: c.help_level
+        index_source: c.index_source
+        search_sidebar: c.search_sidebar
+        search_tooltip_default: c.search_tooltip_default
+        search_mod_default: c.search_mod_default
+        search_tags_default: c.search_tags_default
+        recipe_book_action: c.recipe_book_action
+        effect_location: c.effect_location
+        show_hover_overlay: c.show_hover_overlay
+        append_mod_id: c.append_mod_id
+        append_item_mod_id: c.append_item_mod_id
+        miscraft_prevention: c.miscraft_prevention
+        fluid_unit: c.fluid_unit
+        use_batched_renderer: c.use_batched_renderer
+        center_search_bar: c.center_search_bar
+        search_sidebar_focus: c.search_sidebar_focus
+        empty_search_sidebar_focus: c.empty_search_sidebar_focus
+        config_btn_vis: c.config_btn_vis
+        tree_btn_vis: c.tree_btn_vis
+        max_recipe_height: c.max_recipe_height
+        min_recipe_width: c.min_recipe_width
+        vertical_margin: c.vertical_margin
+        workstation_location: c.workstation_location
+        show_cost_per_batch: c.show_cost_per_batch
+        recipe_default_btn: c.recipe_default_btn
+        recipe_tree_btn: c.recipe_tree_btn
+        recipe_fill_btn: c.recipe_fill_btn
+        recipe_screenshot_btn: c.recipe_screenshot_btn
+        recipe_screenshot_scale: c.recipe_screenshot_scale
+        left: sidebar_cfg_clone(c.left)
+        right: sidebar_cfg_clone(c.right)
+        top: sidebar_cfg_clone(c.top)
+        bottom: sidebar_cfg_clone(c.bottom)
+        binds: c.binds
+        dev_mode: c.dev_mode
+        edit_mode: c.edit_mode
+        log_untranslated_tags: c.log_untranslated_tags
+        log_non_tag_ingredients: c.log_non_tag_ingredients
+        show_recipe_ids: c.show_recipe_ids
+        show_recipe_decorators: c.show_recipe_decorators
+        highlight_defaulted: c.highlight_defaulted
+        highlight_exclusion_areas: c.highlight_exclusion_areas
+    }
+}
+
+/// Applies one of the 7 upstream `ConfigPresets` (`0..=6`).
+pub fn apply_preset(mut cfg: EmiConfig, preset_idx: u32, scaled_h: i32, startup_json: str) {
+    if preset_idx == 0u32 {
+        // Productive
+        cfg.right.pages = [.Index]
+        cfg.left.pages = [.Craftables]
+        cfg.top.pages = [.Favorites]
+        cfg.bottom.pages = Vec.new<SidebarType>()
+        cfg.left.theme = .Modern
+        cfg.left.header = .Visible
+        cfg.left.max_cols = 10i32
+        cfg.left.max_rows = if scaled_h < 260i32 { 8i32 } else { 10i32 }
+        cfg.left.align = ScreenAlign { h: .Right, v: .Center }
+        cfg.right.theme = .Modern
+        cfg.right.header = .Visible
+        cfg.right.max_cols = 12i32
+        cfg.right.max_rows = 100i32
+        cfg.right.align = ScreenAlign { h: .Right, v: .Top }
+        cfg.top.theme = .Transparent
+        cfg.top.header = .Invisible
+        cfg.top.max_cols = 12i32
+        cfg.top.max_rows = 4i32
+        cfg.top.align = ScreenAlign { h: .Left, v: .Top }
+    } else if preset_idx == 1u32 {
+        // Recipe Book Plus
+        cfg.right.pages = [.Index]
+        cfg.left.pages = [.Craftables, .Favorites]
+        cfg.top.pages = Vec.new<SidebarType>()
+        cfg.bottom.pages = Vec.new<SidebarType>()
+        cfg.left.theme = .Vanilla
+        cfg.left.header = .Visible
+        cfg.left.max_cols = 8i32
+        cfg.left.max_rows = 7i32
+        cfg.left.align = ScreenAlign { h: .Right, v: .Center }
+        cfg.right.theme = .Modern
+        cfg.right.header = .Visible
+        cfg.right.max_cols = 12i32
+        cfg.right.max_rows = 100i32
+        cfg.right.align = ScreenAlign { h: .Right, v: .Top }
+    } else if preset_idx == 2u32 {
+        // Low Distraction
+        cfg.search_sidebar_focus = .Index
+        cfg.empty_search_sidebar_focus = .Empty
+        cfg.right.pages = [.Index, .Empty]
+    } else if preset_idx == 3u32 {
+        // Empty Search Craftable
+        cfg.search_sidebar_focus = .Index
+        cfg.empty_search_sidebar_focus = .Craftables
+        cfg.right.pages = [.Index, .Craftables]
+        cfg.left.pages = [.Favorites]
+        cfg.top.pages = Vec.new<SidebarType>()
+        cfg.bottom.pages = Vec.new<SidebarType>()
+    } else if preset_idx == 4u32 {
+        // Author Binds
+        let d: [EmiBind; 26] = default_binds()
+        cfg.binds = d
+        cfg.binds[BIND_CLEAR_SEARCH] = bind_one(mkey_kb(marrow.KEY_D, marrow.MOD_CTRL))
+        cfg.binds[BIND_VIEW_TREE] = bind_one(mkey_kb(marrow.KEY_C, 0u8))
+        cfg.binds[BIND_CRAFT_ALL] = bind_empty()
+        cfg.binds[BIND_CRAFT_ONE_TO_INV] = bind_one(mkey_mouse(1i32, marrow.MOD_SHIFT))
+        cfg.binds[BIND_CRAFT_ALL_TO_INV] = bind_one(mkey_mouse(0i32, marrow.MOD_SHIFT))
+    } else if preset_idx == 5u32 {
+        // Restore Startup Backup
+        if !startup_json.is_empty() {
+            cfg = config_decode(startup_json)
+        }
+    } else if preset_idx == 6u32 {
+        // Restore Defaults
+        cfg = config_default()
+    }
+}
+
+/// Returns `(name, description)` for preset `0..=6`.
+pub fn preset_info(idx: u32) -> (str, str) {
+    if idx == 0u32 { ("Productive", "Index right, craftables left, favorites top.") }
+    else if idx == 1u32 { ("Recipe Book Plus", "Vanilla craftables & favorites left, index right.") }
+    else if idx == 2u32 { ("Low Distraction", "Show the right index only while searching.") }
+    else if idx == 3u32 { ("Empty Search Craftable", "Craftables when empty, index while searching.") }
+    else if idx == 4u32 { ("Author Binds", "Ctrl+D clear, C tree, Shift+click quick craft.") }
+    else if idx == 5u32 { ("Restore Backup", "Restore settings from session start.") }
+    else { ("Restore Defaults", "Reset all settings and keybinds to defaults.") }
+}
+
+/// Returns `true` when `bind` matches a keyboard event `(glfw_key, mods)`.
+@budget(max_heap_allocs: 0)
+pub fn bind_matches_key(bind: EmiBind, key: i32, mods: u8) -> bool {
+    if key < 0i32 { return false }
+    let m: u8 = mods & 0x0Fu8
+    let n: u64 = bind.len.to_u64()
+    let i: u64 = 0u64
+    while i < n && i < 4u64 {
+        let k: ModifiedKey = bind.keys[i]
+        if !k.is_mouse && k.code == key && (k.mods & 0x0Fu8) == m {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `bind` matches a mouse event `(glfw_button, mods)`.
+@budget(max_heap_allocs: 0)
+pub fn bind_matches_mouse(bind: EmiBind, button: i32, mods: u8) -> bool {
+    if button < 0i32 { return false }
+    let m: u8 = mods & 0x0Fu8
+    let n: u64 = bind.len.to_u64()
+    let i: u64 = 0u64
+    while i < n && i < 4u64 {
+        let k: ModifiedKey = bind.keys[i]
+        if k.is_mouse && k.code == button && (k.mods & 0x0Fu8) == m {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `bind` is a modifier-only or held key currently satisfied by `mods` / `key_down`.
+@budget(max_heap_allocs: 0)
+pub fn bind_is_held(bind: EmiBind, mods: u8) -> bool needs { marrow.Input } {
+    let n: u64 = bind.len.to_u64()
+    let i: u64 = 0u64
+    while i < n && i < 4u64 {
+        let k: ModifiedKey = bind.keys[i]
+        if !k.is_mouse && k.code > 0i32 {
+            let ku: u32 = k.code.to_u32()
+            if ku == marrow.KEY_LEFT_SHIFT || ku == marrow.KEY_RIGHT_SHIFT {
+                if (mods & marrow.MOD_SHIFT) != 0u8 || marrow.Input.key_down(ku) { return true }
+            } else if ku == marrow.KEY_LEFT_CONTROL || ku == marrow.KEY_RIGHT_CONTROL {
+                if (mods & marrow.MOD_CTRL) != 0u8 || marrow.Input.key_down(ku) { return true }
+            } else if ku == marrow.KEY_LEFT_ALT {
+                if (mods & marrow.MOD_ALT) != 0u8 || marrow.Input.key_down(ku) { return true }
+            } else if marrow.Input.key_down(ku) && (mods & k.mods) == k.mods {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the human-readable label for `BIND_*` index `idx`.
+pub fn bind_label(idx: u64) -> str {
+    if idx == BIND_TOGGLE_VISIBILITY { "Toggle Visibility" }
+    else if idx == BIND_FOCUS_SEARCH { "Focus Search" }
+    else if idx == BIND_CLEAR_SEARCH { "Clear Search" }
+    else if idx == BIND_DISPLAY_ALL_RECIPES { "Display All Recipes" }
+    else if idx == BIND_VIEW_RECIPES { "View Recipes" }
+    else if idx == BIND_VIEW_USES { "View Uses" }
+    else if idx == BIND_FAVORITE { "Favorite" }
+    else if idx == BIND_DEFAULT_STACK { "Set Default Recipe" }
+    else if idx == BIND_VIEW_STACK_TREE { "View Stack Tree" }
+    else if idx == BIND_VIEW_TREE { "View Recipe Tree" }
+    else if idx == BIND_BACK { "Back" }
+    else if idx == BIND_FORWARD { "Forward" }
+    else if idx == BIND_CRAFT_ONE { "Craft One (Fill)" }
+    else if idx == BIND_CRAFT_ALL { "Craft All (Fill)" }
+    else if idx == BIND_CRAFT_ONE_TO_INV { "Craft One to Inventory" }
+    else if idx == BIND_CRAFT_ALL_TO_INV { "Craft All to Inventory" }
+    else if idx == BIND_CRAFT_ONE_TO_CURSOR { "Craft One to Cursor" }
+    else if idx == BIND_SHOW_CRAFT { "Show Craft Preview" }
+    else if idx == BIND_CHEAT_ONE_TO_INV { "Cheat One to Inventory" }
+    else if idx == BIND_CHEAT_STACK_TO_INV { "Cheat Stack to Inventory" }
+    else if idx == BIND_CHEAT_ONE_TO_CURSOR { "Cheat One to Cursor" }
+    else if idx == BIND_CHEAT_STACK_TO_CURSOR { "Cheat Stack to Cursor" }
+    else if idx == BIND_DELETE_CURSOR_STACK { "Delete Cursor Stack" }
+    else if idx == BIND_COPY_RECIPE_ID { "Copy Recipe ID" }
+    else if idx == BIND_HIDE_STACK { "Hide Stack (Edit)" }
+    else { "Hide Stack by ID (Edit)" }
+}
+
+/// Formats a `ModifiedKey` into short display text (e.g. `"Ctrl+O"`, `"LMB"`, `"Unbound"`).
+pub fn format_mkey(k: ModifiedKey) -> str {
+    if k.code < 0i32 { return "Unbound" }
+    let s: str = ""
+    if (k.mods & marrow.MOD_CTRL) != 0u8 { s.push("Ctrl+") }
+    if (k.mods & marrow.MOD_SHIFT) != 0u8 { s.push("Shift+") }
+    if (k.mods & marrow.MOD_ALT) != 0u8 { s.push("Alt+") }
+    if (k.mods & marrow.MOD_SUPER) != 0u8 { s.push("Super+") }
+    if k.is_mouse {
+        if k.code == 0i32 { s.push("LMB") }
+        else if k.code == 1i32 { s.push("RMB") }
+        else if k.code == 2i32 { s.push("MMB") }
+        else { s.push("M${k.code + 1i32}") }
+        return s
+    }
+    let c: i32 = k.code
+    if c >= 65i32 && c <= 90i32 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(c.to_u8())
+        s.push(b.to_str() ?? "?")
+    } else if c >= 48i32 && c <= 57i32 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        b.push_byte(c.to_u8())
+        s.push(b.to_str() ?? "?")
+    } else if c == 32i32 { s.push("Space") }
+    else if c == 256i32 { s.push("Esc") }
+    else if c == 257i32 { s.push("Enter") }
+    else if c == 258i32 { s.push("Tab") }
+    else if c == 259i32 { s.push("Backspace") }
+    else if c == 261i32 { s.push("Del") }
+    else if c == 262i32 { s.push("Right") }
+    else if c == 263i32 { s.push("Left") }
+    else if c == 264i32 { s.push("Down") }
+    else if c == 265i32 { s.push("Up") }
+    else if c == 266i32 { s.push("PgUp") }
+    else if c == 267i32 { s.push("PgDn") }
+    else if c >= 290i32 && c <= 301i32 { s.push("F${c - 289i32}") }
+    else if c == 340i32 { s.push("LShift") }
+    else if c == 341i32 { s.push("LCtrl") }
+    else if c == 342i32 { s.push("LAlt") }
+    else if c == 344i32 { s.push("RShift") }
+    else if c == 345i32 { s.push("RCtrl") }
+    else { s.push("K$c") }
+    s
+}
+
+/// Formats an `EmiBind` (joining multiple keys with `", "`).
+pub fn format_bind(b: EmiBind) -> str {
+    if b.len == 0u8 { return "Unbound" }
+    let s: str = ""
+    let n: u64 = b.len.to_u64()
+    for i in 0u64..n {
+        if i >= 4u64 { break }
+        if i > 0u64 { s.push(", ") }
+        s.push(format_mkey(b.keys[i]))
+    }
+    s
+}
+
+/// Returns display label for a `SidebarType`.
+pub fn sidebar_type_label(t: SidebarType) -> str {
+    match t {
+        .None => "None"
+        .Index => "Index"
+        .Craftables => "Craftables"
+        .Favorites => "Favorites"
+        .LookupHistory => "Lookup History"
+        .CraftHistory => "Craft History"
+        .Empty => "Empty"
+        .Chess => "Chess"
+    }
+}
+
+/// Returns wire string for a `SidebarType`.
+pub fn sidebar_type_key(t: SidebarType) -> str {
+    match t {
+        .None => "none"
+        .Index => "index"
+        .Craftables => "craftables"
+        .Favorites => "favorites"
+        .LookupHistory => "lookup-history"
+        .CraftHistory => "craft-history"
+        .Empty => "empty"
+        .Chess => "chess"
+    }
+}
+
+/// Parses a `SidebarType` from its wire string.
+pub fn sidebar_type_parse(s: str) -> SidebarType {
+    if s == "index" { .Index }
+    else if s == "craftables" { .Craftables }
+    else if s == "favorites" { .Favorites }
+    else if s == "lookup-history" { .LookupHistory }
+    else if s == "craft-history" { .CraftHistory }
+    else if s == "empty" { .Empty }
+    else if s == "chess" { .Chess }
+    else { .None }
+}
+
+/// Cycles a `SidebarType` through active page types (or including `None` if `allow_none`).
+pub fn sidebar_type_next(t: SidebarType, allow_none: bool) -> SidebarType {
+    match t {
+        .None => .Index
+        .Index => .Craftables
+        .Craftables => .Favorites
+        .Favorites => .LookupHistory
+        .LookupHistory => .CraftHistory
+        .CraftHistory => .Chess
+        .Chess => .Empty
+        .Empty => if allow_none { .None } else { .Index }
+    }
+}
+
+/// Returns display label for `SidebarSide`.
+pub fn sidebar_side_label(s: SidebarSide) -> str {
+    match s {
+        .None => "None"
+        .Left => "Left"
+        .Right => "Right"
+        .Top => "Top"
+        .Bottom => "Bottom"
+    }
+}
+
+/// Returns display label for `SidebarTheme`.
+pub fn sidebar_theme_label(t: SidebarTheme) -> str {
+    match t {
+        .Transparent => "Transparent"
+        .Vanilla => "Vanilla"
+        .Modern => "Modern"
+    }
+}
+
+/// Returns display label for `CheatMode`.
+pub fn cheat_mode_label(m: CheatMode) -> str {
+    match m {
+        .True => "True"
+        .False => "False"
+        .Creative => "Creative"
+    }
+}
+
+/// Returns display label for `HelpLevel`.
+pub fn help_level_label(h: HelpLevel) -> str {
+    match h {
+        .Verbose => "Verbose"
+        .Normal => "Normal"
+        .None => "None"
+    }
+}
+
+/// Returns display label for `IndexSource`.
+pub fn index_source_label(s: IndexSource) -> str {
+    match s {
+        .Creative => "Creative"
+        .Registered => "Registered"
+        .CreativePlusRegistered => "Creative+Reg"
+    }
+}
+
+/// Returns display label for `RecipeBookAction`.
+pub fn rb_action_label(a: RecipeBookAction) -> str {
+    match a {
+        .Default => "Default"
+        .ToggleCraftables => "Craftables"
+        .ToggleVisibility => "Visibility"
+    }
+}
+
+/// Returns display label for `EffectLocation`.
+pub fn effect_loc_label(e: EffectLocation) -> str {
+    match e {
+        .Top => "Top"
+        .LeftCompressed => "Left (Compact)"
+        .RightCompressed => "Right (Compact)"
+        .Left => "Left"
+        .Right => "Right"
+        .Hidden => "Hidden"
+    }
+}
+
+/// Returns display label for `FluidUnit`.
+pub fn fluid_unit_label(u: FluidUnit) -> str {
+    match u {
+        .Liters => "Liters (L)"
+        .Millibuckets => "Millibuckets (mB)"
+        .Droplets => "Droplets (d)"
+    }
+}
+
+/// Returns display label for `ButtonVisibility`.
+pub fn btn_vis_label(v: ButtonVisibility) -> str {
+    match v {
+        .Auto => "Auto"
+        .Shown => "Shown"
+        .Hidden => "Hidden"
+    }
+}
+
+/// Returns display label for `ScreenAlign`.
+pub fn align_label(a: ScreenAlign) -> str {
+    let hs: str = match a.h { .Left => "L", .Center => "C", .Right => "R" }
+    let vs: str = match a.v { .Top => "Top", .Center => "Mid", .Bottom => "Bot" }
+    "$hs-$vs"
+}
+
+/// Cycles `ScreenAlign` through the 9 `(h, v)` combinations.
+pub fn align_next(a: ScreenAlign) -> ScreenAlign {
+    let hi: i32 = match a.h { .Left => 0i32, .Center => 1i32, .Right => 2i32 }
+    let vi: i32 = match a.v { .Top => 0i32, .Center => 1i32, .Bottom => 2i32 }
+    let nxt: i32 = (vi * 3i32 + hi + 1i32) % 9i32
+    let nh: HAlign = if nxt % 3i32 == 0i32 { .Left } else if nxt % 3i32 == 1i32 { .Center } else { .Right }
+    let nv: VAlign = if nxt / 3i32 == 0i32 { .Top } else if nxt / 3i32 == 1i32 { .Center } else { .Bottom }
+    ScreenAlign { h: nh, v: nv }
+}
+
+/// Returns whether cheat mode is currently allowed on the client (server still enforces independently).
+@budget(max_heap_allocs: 0)
+pub fn is_cheat_active(cfg: EmiConfig, is_creative: bool, server_can_cheat: bool) -> bool {
+    if !server_can_cheat && !is_creative { return false }
+    match cfg.cheat_mode {
+        .True => server_can_cheat || is_creative
+        .Creative => is_creative
+        .False => false
+    }
+}
+
+priv fn cfg_push_bool(mut b: std.bytes.Bytes, k: str, v: bool) {
+    b.push_byte(44u8)
+    json_push_str(mut b, k)
+    b.push_byte(58u8)
+    b.push_str(if v { "true" } else { "false" })
+}
+
+priv fn cfg_push_int(mut b: std.bytes.Bytes, k: str, v: i64) {
+    b.push_byte(44u8)
+    json_push_str(mut b, k)
+    b.push_byte(58u8)
+    b.push_i64(v)
+}
+
+priv fn cfg_push_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    b.push_byte(44u8)
+    json_push_str(mut b, k)
+    b.push_byte(58u8)
+    json_push_str(mut b, v)
+}
+
+priv fn cfg_side_i(s: SidebarSide) -> i64 {
+    match s { .None => 0i64, .Left => 1i64, .Right => 2i64, .Top => 3i64, .Bottom => 4i64 }
+}
+
+priv fn cfg_i_side(v: i64, fb: SidebarSide) -> SidebarSide {
+    if v == 0i64 { .None } else if v == 1i64 { .Left } else if v == 2i64 { .Right }
+    else if v == 3i64 { .Top } else if v == 4i64 { .Bottom } else { fb }
+}
+
+priv fn cfg_push_sidebar(mut b: std.bytes.Bytes, k: str, s: SidebarCfg) {
+    b.push_byte(44u8)
+    json_push_str(mut b, k)
+    b.push_str(":{\"pages\":[")
+    for i in 0u64..s.pages.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        json_push_str(mut b, sidebar_type_key(s.pages[i]))
+    }
+    b.push_str("],\"subs\":[")
+    for i in 0u64..s.subpanels.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("{\"k\":")
+        json_push_str(mut b, sidebar_type_key(s.subpanels[i].kind))
+        b.push_str(",\"r\":")
+        b.push_i64(s.subpanels[i].rows.to_i64())
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+    cfg_push_int(mut b, "cols", s.max_cols.to_i64())
+    cfg_push_int(mut b, "rows", s.max_rows.to_i64())
+    cfg_push_int(mut b, "mt", s.margins.top.to_i64())
+    cfg_push_int(mut b, "mr", s.margins.right.to_i64())
+    cfg_push_int(mut b, "mb", s.margins.bottom.to_i64())
+    cfg_push_int(mut b, "ml", s.margins.left.to_i64())
+    cfg_push_int(mut b, "ah", match s.align.h { .Left => 0i64, .Center => 1i64, .Right => 2i64 })
+    cfg_push_int(mut b, "av", match s.align.v { .Top => 0i64, .Center => 1i64, .Bottom => 2i64 })
+    cfg_push_int(mut b, "hdr", match s.header { .Visible => 0i64, .Invisible => 1i64 })
+    cfg_push_int(mut b, "thm", match s.theme { .Transparent => 0i64, .Vanilla => 1i64, .Modern => 2i64 })
+    b.push_byte(125u8)
+}
+
+priv fn cfg_read_sidebar(doc: JDoc, node: u32, mut out: SidebarCfg) {
+    if j_kind(doc, node) != .Obj { return }
+    let pn: u32 = j_get(doc, node, "pages")
+    if j_kind(doc, pn) == .Arr {
+        out.pages.clear()
+        let pl: u32 = j_len(doc, pn)
+        for i in 0u32..pl {
+            if i >= 16u32 { break }
+            let t: SidebarType = sidebar_type_parse(j_str(doc, j_at(doc, pn, i)))
+            if t != .None { out.pages.push(t) }
+        }
+    }
+    let sn: u32 = j_get(doc, node, "subs")
+    if j_kind(doc, sn) == .Arr {
+        out.subpanels.clear()
+        let sl: u32 = j_len(doc, sn)
+        for i in 0u32..sl {
+            if i >= 8u32 { break }
+            let el: u32 = j_at(doc, sn, i)
+            let t: SidebarType = sidebar_type_parse(j_get_str(doc, el, "k"))
+            let r: i32 = clamp_i32(j_get_i64(doc, el, "r", 2i64).to_i32(), 1i32, 16i32)
+            if t != .None { out.subpanels.push(SubpanelSpec { kind: t, rows: r }) }
+        }
+    }
+    out.max_cols = clamp_i32(j_get_i64(doc, node, "cols", out.max_cols.to_i64()).to_i32(), 1i32, 64i32)
+    out.max_rows = clamp_i32(j_get_i64(doc, node, "rows", out.max_rows.to_i64()).to_i32(), 1i32, 100i32)
+    out.margins.top = clamp_i32(j_get_i64(doc, node, "mt", out.margins.top.to_i64()).to_i32(), 0i32, 200i32)
+    out.margins.right = clamp_i32(j_get_i64(doc, node, "mr", out.margins.right.to_i64()).to_i32(), 0i32, 200i32)
+    out.margins.bottom = clamp_i32(j_get_i64(doc, node, "mb", out.margins.bottom.to_i64()).to_i32(), 0i32, 200i32)
+    out.margins.left = clamp_i32(j_get_i64(doc, node, "ml", out.margins.left.to_i64()).to_i32(), 0i32, 200i32)
+    let ah: i64 = j_get_i64(doc, node, "ah", -1i64)
+    if ah == 0i64 { out.align.h = .Left } else if ah == 1i64 { out.align.h = .Center } else if ah == 2i64 { out.align.h = .Right }
+    let av: i64 = j_get_i64(doc, node, "av", -1i64)
+    if av == 0i64 { out.align.v = .Top } else if av == 1i64 { out.align.v = .Center } else if av == 2i64 { out.align.v = .Bottom }
+    let hdr: i64 = j_get_i64(doc, node, "hdr", -1i64)
+    if hdr == 0i64 { out.header = .Visible } else if hdr == 1i64 { out.header = .Invisible }
+    let thm: i64 = j_get_i64(doc, node, "thm", -1i64)
+    if thm == 0i64 { out.theme = .Transparent } else if thm == 1i64 { out.theme = .Vanilla } else if thm == 2i64 { out.theme = .Modern }
+}
+
+/// Encodes `EmiConfig` into compact JSON.
+pub fn config_encode(c: EmiConfig) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"v\":1")
+    cfg_push_bool(mut b, "en", c.enabled)
+    cfg_push_int(mut b, "cm", match c.cheat_mode { .True => 0i64, .False => 1i64, .Creative => 2i64 })
+    cfg_push_int(mut b, "hl", match c.help_level { .Verbose => 0i64, .Normal => 1i64, .None => 2i64 })
+    cfg_push_int(mut b, "is", match c.index_source { .Creative => 0i64, .Registered => 1i64, .CreativePlusRegistered => 2i64 })
+    cfg_push_int(mut b, "ss", cfg_side_i(c.search_sidebar))
+    cfg_push_bool(mut b, "st", c.search_tooltip_default)
+    cfg_push_bool(mut b, "sm", c.search_mod_default)
+    cfg_push_bool(mut b, "sg", c.search_tags_default)
+    cfg_push_int(mut b, "rb", match c.recipe_book_action { .Default => 0i64, .ToggleCraftables => 1i64, .ToggleVisibility => 2i64 })
+    cfg_push_int(mut b, "el", match c.effect_location { .Top => 0i64, .LeftCompressed => 1i64, .RightCompressed => 2i64, .Left => 3i64, .Right => 4i64, .Hidden => 5i64 })
+    cfg_push_bool(mut b, "ho", c.show_hover_overlay)
+    cfg_push_bool(mut b, "am", c.append_mod_id)
+    cfg_push_bool(mut b, "ai", c.append_item_mod_id)
+    cfg_push_bool(mut b, "mp", c.miscraft_prevention)
+    cfg_push_int(mut b, "fu", match c.fluid_unit { .Liters => 0i64, .Millibuckets => 1i64, .Droplets => 2i64 })
+    cfg_push_bool(mut b, "br", c.use_batched_renderer)
+    cfg_push_bool(mut b, "cs", c.center_search_bar)
+    cfg_push_str(mut b, "sf", sidebar_type_key(c.search_sidebar_focus))
+    cfg_push_str(mut b, "ef", sidebar_type_key(c.empty_search_sidebar_focus))
+    cfg_push_int(mut b, "cb", match c.config_btn_vis { .Auto => 0i64, .Shown => 1i64, .Hidden => 2i64 })
+    cfg_push_int(mut b, "tb", match c.tree_btn_vis { .Auto => 0i64, .Shown => 1i64, .Hidden => 2i64 })
+    cfg_push_int(mut b, "rh", c.max_recipe_height.to_i64())
+    cfg_push_int(mut b, "rw", c.min_recipe_width.to_i64())
+    cfg_push_int(mut b, "vm", c.vertical_margin.to_i64())
+    cfg_push_int(mut b, "wl", cfg_side_i(c.workstation_location))
+    cfg_push_bool(mut b, "cp", c.show_cost_per_batch)
+    cfg_push_bool(mut b, "bd", c.recipe_default_btn)
+    cfg_push_bool(mut b, "bt", c.recipe_tree_btn)
+    cfg_push_bool(mut b, "bf", c.recipe_fill_btn)
+    cfg_push_bool(mut b, "bs", c.recipe_screenshot_btn)
+    cfg_push_int(mut b, "sc", c.recipe_screenshot_scale.to_i64())
+    cfg_push_sidebar(mut b, "left", c.left)
+    cfg_push_sidebar(mut b, "right", c.right)
+    cfg_push_sidebar(mut b, "top", c.top)
+    cfg_push_sidebar(mut b, "bottom", c.bottom)
+    b.push_str(",\"binds\":[")
+    for i in 0u64..BIND_COUNT {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(91u8)
+        let bd: EmiBind = c.binds[i]
+        for k in 0u64..bd.len.to_u64() {
+            if k >= 4u64 { break }
+            if k > 0u64 { b.push_byte(44u8) }
+            let mk: ModifiedKey = bd.keys[k]
+            b.push_byte(91u8)
+            b.push_i64(if mk.is_mouse { 1i64 } else { 0i64 })
+            b.push_byte(44u8)
+            b.push_i64(mk.code.to_i64())
+            b.push_byte(44u8)
+            b.push_i64(mk.mods.to_i64())
+            b.push_byte(93u8)
+        }
+        b.push_byte(93u8)
+    }
+    b.push_byte(93u8)
+    cfg_push_bool(mut b, "dm", c.dev_mode)
+    cfg_push_bool(mut b, "em", c.edit_mode)
+    cfg_push_bool(mut b, "lu", c.log_untranslated_tags)
+    cfg_push_bool(mut b, "ln", c.log_non_tag_ingredients)
+    cfg_push_bool(mut b, "sr", c.show_recipe_ids)
+    cfg_push_bool(mut b, "sd", c.show_recipe_decorators)
+    cfg_push_bool(mut b, "hd", c.highlight_defaulted)
+    cfg_push_bool(mut b, "he", c.highlight_exclusion_areas)
+    b.push_byte(125u8)
+    b.to_str() ?? ""
+}
+
+/// Decodes `EmiConfig` from JSON, safely falling back to defaults on corrupt or missing fields.
+pub fn config_decode(raw: str) -> EmiConfig {
+    let c: EmiConfig = config_default()
+    if raw.is_empty() { return c }
+    let .Some(doc) = json_parse_str(raw) else { return c }
+    if j_kind(doc, 0u32) != .Obj { return c }
+    c.enabled = j_get_bool(doc, 0u32, "en", c.enabled)
+    let cm: i64 = j_get_i64(doc, 0u32, "cm", 2i64)
+    c.cheat_mode = if cm == 0i64 { .True } else if cm == 1i64 { .False } else { .Creative }
+    let hl: i64 = j_get_i64(doc, 0u32, "hl", 1i64)
+    c.help_level = if hl == 0i64 { .Verbose } else if hl == 2i64 { .None } else { .Normal }
+    let isrc: i64 = j_get_i64(doc, 0u32, "is", 0i64)
+    c.index_source = if isrc == 1i64 { .Registered } else if isrc == 2i64 { .CreativePlusRegistered } else { .Creative }
+    c.search_sidebar = cfg_i_side(j_get_i64(doc, 0u32, "ss", 2i64), .Right)
+    c.search_tooltip_default = j_get_bool(doc, 0u32, "st", c.search_tooltip_default)
+    c.search_mod_default = j_get_bool(doc, 0u32, "sm", c.search_mod_default)
+    c.search_tags_default = j_get_bool(doc, 0u32, "sg", c.search_tags_default)
+    let rb: i64 = j_get_i64(doc, 0u32, "rb", 1i64)
+    c.recipe_book_action = if rb == 0i64 { .Default } else if rb == 2i64 { .ToggleVisibility } else { .ToggleCraftables }
+    let el: i64 = j_get_i64(doc, 0u32, "el", 0i64)
+    c.effect_location = if el == 1i64 { .LeftCompressed } else if el == 2i64 { .RightCompressed }
+        else if el == 3i64 { .Left } else if el == 4i64 { .Right } else if el == 5i64 { .Hidden } else { .Top }
+    c.show_hover_overlay = j_get_bool(doc, 0u32, "ho", c.show_hover_overlay)
+    c.append_mod_id = j_get_bool(doc, 0u32, "am", c.append_mod_id)
+    c.append_item_mod_id = j_get_bool(doc, 0u32, "ai", c.append_item_mod_id)
+    c.miscraft_prevention = j_get_bool(doc, 0u32, "mp", c.miscraft_prevention)
+    let fu: i64 = j_get_i64(doc, 0u32, "fu", 1i64)
+    c.fluid_unit = if fu == 0i64 { .Liters } else if fu == 2i64 { .Droplets } else { .Millibuckets }
+    c.use_batched_renderer = j_get_bool(doc, 0u32, "br", c.use_batched_renderer)
+    c.center_search_bar = j_get_bool(doc, 0u32, "cs", c.center_search_bar)
+    let sf: str = j_get_str(doc, 0u32, "sf")
+    if !sf.is_empty() { c.search_sidebar_focus = sidebar_type_parse(sf) }
+    let ef: str = j_get_str(doc, 0u32, "ef")
+    if !ef.is_empty() { c.empty_search_sidebar_focus = sidebar_type_parse(ef) }
+    let cb: i64 = j_get_i64(doc, 0u32, "cb", 1i64)
+    c.config_btn_vis = if cb == 0i64 { .Auto } else if cb == 2i64 { .Hidden } else { .Shown }
+    let tb: i64 = j_get_i64(doc, 0u32, "tb", 0i64)
+    c.tree_btn_vis = if tb == 1i64 { .Shown } else if tb == 2i64 { .Hidden } else { .Auto }
+    c.max_recipe_height = clamp_i32(j_get_i64(doc, 0u32, "rh", 256i64).to_i32(), 120i32, 1024i32)
+    c.min_recipe_width = clamp_i32(j_get_i64(doc, 0u32, "rw", 176i64).to_i32(), 160i32, 600i32)
+    c.vertical_margin = clamp_i32(j_get_i64(doc, 0u32, "vm", 20i64).to_i32(), 0i32, 200i32)
+    c.workstation_location = cfg_i_side(j_get_i64(doc, 0u32, "wl", 4i64), .Bottom)
+    c.show_cost_per_batch = j_get_bool(doc, 0u32, "cp", c.show_cost_per_batch)
+    c.recipe_default_btn = j_get_bool(doc, 0u32, "bd", c.recipe_default_btn)
+    c.recipe_tree_btn = j_get_bool(doc, 0u32, "bt", c.recipe_tree_btn)
+    c.recipe_fill_btn = j_get_bool(doc, 0u32, "bf", c.recipe_fill_btn)
+    c.recipe_screenshot_btn = j_get_bool(doc, 0u32, "bs", c.recipe_screenshot_btn)
+    c.recipe_screenshot_scale = clamp_i32(j_get_i64(doc, 0u32, "sc", 0i64).to_i32(), 0i32, 8i32)
+    cfg_read_sidebar(doc, j_get(doc, 0u32, "left"), mut c.left)
+    cfg_read_sidebar(doc, j_get(doc, 0u32, "right"), mut c.right)
+    cfg_read_sidebar(doc, j_get(doc, 0u32, "top"), mut c.top)
+    cfg_read_sidebar(doc, j_get(doc, 0u32, "bottom"), mut c.bottom)
+    let bn: u32 = j_get(doc, 0u32, "binds")
+    if j_kind(doc, bn) == .Arr {
+        let bl: u32 = j_len(doc, bn)
+        for i in 0u32..bl {
+            if i.to_u64() >= BIND_COUNT { break }
+            let arr: u32 = j_at(doc, bn, i)
+            if j_kind(doc, arr) != .Arr { continue }
+            let bd: EmiBind = bind_empty()
+            let kl: u32 = j_len(doc, arr)
+            for k in 0u32..kl {
+                if bd.len >= 4u8 { break }
+                let tup: u32 = j_at(doc, arr, k)
+                if j_kind(doc, tup) == .Arr && j_len(doc, tup) >= 3u32 {
+                    let is_m: bool = j_i64(doc, j_at(doc, tup, 0u32), 0i64) != 0i64
+                    let code: i32 = clamp_i32(j_i64(doc, j_at(doc, tup, 1u32), -1i64).to_i32(), -1i32, 512i32)
+                    let mods: u8 = (j_i64(doc, j_at(doc, tup, 2u32), 0i64) & 0x0Fi64).to_u8()
+                    if code >= 0i32 {
+                        bd.keys[bd.len.to_u64()] = ModifiedKey { is_mouse: is_m, code: code, mods: mods }
+                        bd.len += 1u8
+                    }
+                }
+            }
+            c.binds[i.to_u64()] = bd
+        }
+    }
+    c.dev_mode = j_get_bool(doc, 0u32, "dm", c.dev_mode)
+    c.edit_mode = j_get_bool(doc, 0u32, "em", c.edit_mode)
+    c.log_untranslated_tags = j_get_bool(doc, 0u32, "lu", c.log_untranslated_tags)
+    c.log_non_tag_ingredients = j_get_bool(doc, 0u32, "ln", c.log_non_tag_ingredients)
+    c.show_recipe_ids = j_get_bool(doc, 0u32, "sr", c.show_recipe_ids)
+    c.show_recipe_decorators = j_get_bool(doc, 0u32, "sd", c.show_recipe_decorators)
+    c.highlight_defaulted = j_get_bool(doc, 0u32, "hd", c.highlight_defaulted)
+    c.highlight_exclusion_areas = j_get_bool(doc, 0u32, "he", c.highlight_exclusion_areas)
+    c
+}
+
+/// Encodes `EmiPersistentData` (favorites, histories, defaults, hidden stacks, search, BoM goal) to JSON.
+pub fn persist_encode(d: EmiPersistentData) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"v\":1,\"favorites\":[")
+    let first: bool = true
+    for i in 0u64..d.favorites.len() {
+        if d.favorites[i].synthetic { continue }
+        if !first { b.push_byte(44u8) }
+        first = false
+        b.push_str("{\"s\":")
+        json_push_str(mut b, d.favorites[i].stack_id)
+        if !d.favorites[i].recipe_id.is_empty() {
+            b.push_str(",\"r\":")
+            json_push_str(mut b, d.favorites[i].recipe_id)
+        }
+        b.push_str(",\"a\":")
+        b.push_i64(clamp_i64(d.favorites[i].amount, 1i64, MAX_BOM_BATCHES))
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"lookup_history\":[")
+    for i in 0u64..d.lookup_history.len() {
+        if i >= MAX_HISTORY_ITEMS { break }
+        if i > 0u64 { b.push_byte(44u8) }
+        json_push_str(mut b, d.lookup_history[i])
+    }
+    b.push_str("],\"craft_history\":[")
+    for i in 0u64..d.craft_history.len() {
+        if i >= MAX_HISTORY_ITEMS { break }
+        if i > 0u64 { b.push_byte(44u8) }
+        let (sid, rid): (str, str) = (d.craft_history[i].0.clone(), d.craft_history[i].1.clone())
+        b.push_byte(91u8)
+        json_push_str(mut b, sid)
+        b.push_byte(44u8)
+        json_push_str(mut b, rid)
+        b.push_byte(93u8)
+    }
+    b.push_str("],\"recipe_defaults\":{\"added\":[")
+    for i in 0u64..d.added_defaults.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        json_push_str(mut b, d.added_defaults[i])
+    }
+    b.push_str("],\"removed\":[")
+    for i in 0u64..d.removed_defaults.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        json_push_str(mut b, d.removed_defaults[i])
+    }
+    b.push_str("],\"resolutions\":[")
+    for i in 0u64..d.resolutions.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_byte(91u8)
+        json_push_str(mut b, d.resolutions[i].0)
+        b.push_byte(44u8)
+        json_push_str(mut b, d.resolutions[i].1)
+        b.push_byte(93u8)
+    }
+    b.push_str("]},\"hidden_stacks\":[")
+    for i in 0u64..d.hidden_stacks.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        json_push_str(mut b, d.hidden_stacks[i])
+    }
+    b.push_str("],\"hidden_ids\":[")
+    for i in 0u64..d.hidden_ids.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        json_push_str(mut b, d.hidden_ids[i])
+    }
+    b.push_byte(93u8)
+    cfg_push_str(mut b, "search", d.last_search)
+    cfg_push_str(mut b, "bom_goal", d.bom_goal)
+    cfg_push_int(mut b, "bom_batches", clamp_i64(d.bom_batches, 1i64, MAX_BOM_BATCHES))
+    cfg_push_bool(mut b, "bom_craft", d.bom_crafting_mode)
+    b.push_byte(125u8)
+    b.to_str() ?? ""
+}
+
+/// Decodes `EmiPersistentData` from JSON, failing safely to empty data on corruption.
+pub fn persist_decode(raw: str) -> EmiPersistentData {
+    let d: EmiPersistentData = persistent_data_new()
+    if raw.is_empty() { return d }
+    let .Some(doc) = json_parse_str(raw) else { return d }
+    if j_kind(doc, 0u32) != .Obj { return d }
+    let fn_: u32 = j_get(doc, 0u32, "favorites")
+    if j_kind(doc, fn_) == .Arr {
+        let fl: u32 = j_len(doc, fn_)
+        for i in 0u32..fl {
+            if d.favorites.len() >= MAX_FAVORITES { break }
+            let el: u32 = j_at(doc, fn_, i)
+            let sid: str = j_get_str(doc, el, "s")
+            if sid.is_empty() || sid.len() > 256u64 { continue }
+            let rid: str = j_get_str(doc, el, "r")
+            let amt: i64 = clamp_i64(j_get_i64(doc, el, "a", 1i64), 1i64, MAX_BOM_BATCHES)
+            let sh: u64 = prim.id_hash_full(sid)
+            let rh: u64 = if rid.is_empty() { 0u64 } else { prim.id_hash_full(rid) }
+            d.favorites.push(FavoriteEntry {
+                stack_id: move sid
+                stack_hash: sh
+                recipe_id: move rid
+                recipe_hash: rh
+                amount: amt
+                synthetic: false
+            })
+        }
+    }
+    let lh: u32 = j_get(doc, 0u32, "lookup_history")
+    if j_kind(doc, lh) == .Arr {
+        for i in 0u32..j_len(doc, lh) {
+            if d.lookup_history.len() >= MAX_HISTORY_ITEMS { break }
+            let s: str = j_str(doc, j_at(doc, lh, i))
+            if !s.is_empty() && s.len() <= 256u64 { d.lookup_history.push(move s) }
+        }
+    }
+    let ch: u32 = j_get(doc, 0u32, "craft_history")
+    if j_kind(doc, ch) == .Arr {
+        for i in 0u32..j_len(doc, ch) {
+            if d.craft_history.len() >= MAX_HISTORY_ITEMS { break }
+            let el: u32 = j_at(doc, ch, i)
+            if j_kind(doc, el) == .Arr && j_len(doc, el) >= 2u32 {
+                let s: str = j_str(doc, j_at(doc, el, 0u32))
+                let r: str = j_str(doc, j_at(doc, el, 1u32))
+                if !s.is_empty() && s.len() <= 256u64 { d.craft_history.push((move s, move r)) }
+            }
+        }
+    }
+    let rd: u32 = j_get(doc, 0u32, "recipe_defaults")
+    if j_kind(doc, rd) == .Obj {
+        let ad: u32 = j_get(doc, rd, "added")
+        if j_kind(doc, ad) == .Arr {
+            for i in 0u32..j_len(doc, ad) {
+                if d.added_defaults.len() >= 4096u64 { break }
+                let s: str = j_str(doc, j_at(doc, ad, i))
+                if !s.is_empty() && s.len() <= 256u64 { d.added_defaults.push(move s) }
+            }
+        }
+        let rm: u32 = j_get(doc, rd, "removed")
+        if j_kind(doc, rm) == .Arr {
+            for i in 0u32..j_len(doc, rm) {
+                if d.removed_defaults.len() >= 4096u64 { break }
+                let s: str = j_str(doc, j_at(doc, rm, i))
+                if !s.is_empty() && s.len() <= 256u64 { d.removed_defaults.push(move s) }
+            }
+        }
+        let rs: u32 = j_get(doc, rd, "resolutions")
+        if j_kind(doc, rs) == .Arr {
+            for i in 0u32..j_len(doc, rs) {
+                if d.resolutions.len() >= 2048u64 { break }
+                let el: u32 = j_at(doc, rs, i)
+                if j_kind(doc, el) == .Arr && j_len(doc, el) >= 2u32 {
+                    let k: str = j_str(doc, j_at(doc, el, 0u32))
+                    let v: str = j_str(doc, j_at(doc, el, 1u32))
+                    if !k.is_empty() && !v.is_empty() { d.resolutions.push((move k, move v)) }
+                }
+            }
+        }
+    }
+    let hs: u32 = j_get(doc, 0u32, "hidden_stacks")
+    if j_kind(doc, hs) == .Arr {
+        for i in 0u32..j_len(doc, hs) {
+            if d.hidden_stacks.len() >= 4096u64 { break }
+            let s: str = j_str(doc, j_at(doc, hs, i))
+            if !s.is_empty() && s.len() <= 256u64 { d.hidden_stacks.push(move s) }
+        }
+    }
+    let hi: u32 = j_get(doc, 0u32, "hidden_ids")
+    if j_kind(doc, hi) == .Arr {
+        for i in 0u32..j_len(doc, hi) {
+            if d.hidden_ids.len() >= 4096u64 { break }
+            let s: str = j_str(doc, j_at(doc, hi, i))
+            if !s.is_empty() && s.len() <= 256u64 { d.hidden_ids.push(move s) }
+        }
+    }
+    let sr: str = j_get_str(doc, 0u32, "search")
+    if sr.len() <= 256u64 { d.last_search = move sr }
+    let bg: str = j_get_str(doc, 0u32, "bom_goal")
+    if bg.len() <= 256u64 { d.bom_goal = move bg }
+    d.bom_batches = clamp_i64(j_get_i64(doc, 0u32, "bom_batches", 1i64), 1i64, MAX_BOM_BATCHES)
+    d.bom_crafting_mode = j_get_bool(doc, 0u32, "bom_craft", false)
+    d
+}
+
+/// Toggles a favorite stack (or pinned recipe when `recipe_id` is non-empty); returns `true` if added.
+pub fn toggle_favorite(mut d: EmiPersistentData, stack_id: str, recipe_id: str, amount: i64) -> bool {
+    if stack_id.is_empty() { return false }
+    let sh: u64 = prim.id_hash_full(stack_id)
+    let rh: u64 = if recipe_id.is_empty() { 0u64 } else { prim.id_hash_full(recipe_id) }
+    let found: u64 = d.favorites.len()
+    for i in 0u64..d.favorites.len() {
+        if d.favorites[i].stack_hash == sh && d.favorites[i].recipe_hash == rh {
+            found = i
+            break
+        }
+    }
+    if found < d.favorites.len() {
+        let kept: Vec<FavoriteEntry> = Vec.with_capacity<FavoriteEntry>(d.favorites.len() - 1u64)
+        for i in 0u64..d.favorites.len() {
+            if i != found { kept.push(favorite_clone(d.favorites[i])) }
+        }
+        d.favorites = move kept
+        return false
+    }
+    if d.favorites.len() >= MAX_FAVORITES { return false }
+    d.favorites.push(FavoriteEntry {
+        stack_id: stack_id.clone()
+        stack_hash: sh
+        recipe_id: recipe_id.clone()
+        recipe_hash: rh
+        amount: clamp_i64(amount, 1i64, MAX_BOM_BATCHES)
+        synthetic: false
+    })
+    true
+}
+
+/// Reorders a favorite from index `from_idx` to `to_idx`.
+pub fn reorder_favorite(mut d: EmiPersistentData, from_idx: u64, to_idx: u64) -> bool {
+    let n: u64 = d.favorites.len()
+    if from_idx >= n || to_idx >= n || from_idx == to_idx { return false }
+    let moved: FavoriteEntry = favorite_clone(d.favorites[from_idx])
+    let rest: Vec<FavoriteEntry> = Vec.with_capacity<FavoriteEntry>(n)
+    for i in 0u64..n {
+        if i != from_idx { rest.push(favorite_clone(d.favorites[i])) }
+    }
+    let out: Vec<FavoriteEntry> = Vec.with_capacity<FavoriteEntry>(n)
+    let inserted: bool = false
+    for i in 0u64..rest.len() {
+        if i == to_idx {
+            out.push(favorite_clone(moved))
+            inserted = true
+        }
+        out.push(favorite_clone(rest[i]))
+    }
+    if !inserted { out.push(move moved) }
+    d.favorites = move out
+    true
+}
+
+/// Pushes `stack_id` to the front of `lookup_history` (deduplicated, bounded).
+pub fn record_lookup_history(mut d: EmiPersistentData, stack_id: str) {
+    if stack_id.is_empty() { return }
+    let out: Vec<str> = Vec.with_capacity<str>(d.lookup_history.len() + 1u64)
+    out.push(stack_id.clone())
+    for i in 0u64..d.lookup_history.len() {
+        if out.len() >= MAX_HISTORY_ITEMS { break }
+        if d.lookup_history[i] != stack_id {
+            out.push(d.lookup_history[i].clone())
+        }
+    }
+    d.lookup_history = move out
+}
+
+/// Pushes `(stack_id, recipe_id)` to the front of `craft_history` (deduplicated, bounded).
+pub fn record_craft_history(mut d: EmiPersistentData, stack_id: str, recipe_id: str) {
+    if stack_id.is_empty() { return }
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(d.craft_history.len() + 1u64)
+    out.push((stack_id.clone(), recipe_id.clone()))
+    for i in 0u64..d.craft_history.len() {
+        if out.len() >= MAX_HISTORY_ITEMS { break }
+        if d.craft_history[i].0 != stack_id || d.craft_history[i].1 != recipe_id {
+            out.push((d.craft_history[i].0.clone(), d.craft_history[i].1.clone()))
+        }
+    }
+    d.craft_history = move out
+}

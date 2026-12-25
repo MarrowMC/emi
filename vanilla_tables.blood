@@ -1,0 +1,196 @@
+namespace emi
+
+// Verified Minecraft 26.4.1 vanilla baseline item property tables (fuel provider IDs,
+// compostable provider IDs, crafting remainders, and tool/armor repair tags).
+// Numeric burn ticks and compost chances are resolved against live
+// data/minecraft/context_int_provider/*.json when synced from the server, and modded
+// Marrow items are read live from MCNT MITX. Once GAP-EMI-04 / GAP-MA-04 lands,
+// runtime DataComponents queries replace these static vanilla baselines.
+
+/// Number of vanilla 26.4.1 cooking-fuel context_int_provider buckets.
+pub const FUEL_BUCKET_COUNT: u64 = 18u64
+/// Number of vanilla 26.4.1 compostable context_int_provider buckets.
+pub const COMPOST_BUCKET_COUNT: u64 = 5u64
+
+/// Default burn ticks (in a standard furnace) for each vanilla fuel bucket.
+pub fn default_fuel_bucket_ticks() -> [u32; 18] {
+    [
+        50u32, 50u32, 67u32, 100u32, 100u32, 100u32, 150u32, 200u32, 300u32,
+        300u32, 300u32, 800u32, 1200u32, 1600u32, 2400u32, 4001u32, 16000u32, 20000u32,
+    ]
+}
+
+/// Default compost chance in basis points (0..=10000) for each vanilla compost bucket.
+pub fn default_compost_bucket_bps() -> [u16; 5] {
+    [3000u16, 5000u16, 6500u16, 8500u16, 10000u16]
+}
+
+/// Maps a context_int_provider filename (without .json) to a fuel bucket index.
+pub fn fuel_bucket_for_provider(name: str) -> Option<u8> {
+    if name == "time_bamboo" { return .Some(0u8) }
+    if name == "time_wool_slabs" { return .Some(1u8) }
+    if name == "time_wool_carpets" { return .Some(2u8) }
+    if name == "time_dry_plants" { return .Some(3u8) }
+    if name == "time_wood_items_extra_small" { return .Some(4u8) }
+    if name == "time_wool" { return .Some(5u8) }
+    if name == "time_wood_slabs" { return .Some(6u8) }
+    if name == "time_wood_items_large" { return .Some(7u8) }
+    if name == "time_roots" { return .Some(8u8) }
+    if name == "time_wood_blocks" { return .Some(9u8) }
+    if name == "time_wood_items_small" { return .Some(10u8) }
+    if name == "time_hanging_signs" { return .Some(11u8) }
+    if name == "time_boats" { return .Some(12u8) }
+    if name == "time_coal" { return .Some(13u8) }
+    if name == "time_blaze_rod" { return .Some(14u8) }
+    if name == "time_dried_kelp_block" { return .Some(15u8) }
+    if name == "time_coal_block" { return .Some(16u8) }
+    if name == "time_lava_bucket" { return .Some(17u8) }
+    .None
+}
+
+/// Maps a context_int_provider filename (without .json) to a compost bucket index.
+pub fn compost_bucket_for_provider(name: str) -> Option<u8> {
+    if name == "low" { return .Some(0u8) }
+    if name == "low_medium" { return .Some(1u8) }
+    if name == "medium" { return .Some(2u8) }
+    if name == "medium_high" { return .Some(3u8) }
+    if name == "always_add_one" { return .Some(4u8) }
+    .None
+}
+
+/// Populates vanilla 26.4.1 item hash -> fuel bucket index into `out`.
+pub fn populate_vanilla_fuels(mut out: Map<u64, u8>) {
+    let raw: str = "5:minecraft:white_wool_stairs\n5:minecraft:orange_wool_stairs\n5:minecraft:magenta_wool_stairs\n5:minecraft:light_blue_wool_stairs\n5:minecraft:yellow_wool_stairs\n5:minecraft:lime_wool_stairs\n5:minecraft:pink_wool_stairs\n5:minecraft:gray_wool_stairs\n5:minecraft:light_gray_wool_stairs\n5:minecraft:cyan_wool_stairs\n5:minecraft:purple_wool_stairs\n5:minecraft:blue_wool_stairs\n5:minecraft:brown_wool_stairs\n5:minecraft:green_wool_stairs\n5:minecraft:red_wool_stairs\n5:minecraft:black_wool_stairs\n12:minecraft:acacia_boat\n4:minecraft:acacia_button\n12:minecraft:acacia_chest_boat\n7:minecraft:acacia_door\n9:minecraft:acacia_fence\n9:minecraft:acacia_fence_gate\n11:minecraft:acacia_hanging_sign\n9:minecraft:acacia_log\n9:minecraft:acacia_planks\n9:minecraft:acacia_pressure_plate\n3:minecraft:acacia_sapling\n9:minecraft:acacia_shelf\n7:minecraft:acacia_sign\n6:minecraft:acacia_slab\n9:minecraft:acacia_stairs\n9:minecraft:acacia_trapdoor\n9:minecraft:acacia_wood\n3:minecraft:azalea\n0:minecraft:bamboo\n9:minecraft:bamboo_block\n4:minecraft:bamboo_button\n12:minecraft:bamboo_chest_raft\n7:minecraft:bamboo_door\n9:minecraft:bamboo_fence\n9:minecraft:bamboo_fence_gate\n11:minecraft:bamboo_hanging_sign\n9:minecraft:bamboo_mosaic\n6:minecraft:bamboo_mosaic_slab\n9:minecraft:bamboo_mosaic_stairs\n9:minecraft:bamboo_planks\n9:minecraft:bamboo_pressure_plate\n12:minecraft:bamboo_raft\n9:minecraft:bamboo_shelf\n7:minecraft:bamboo_sign\n6:minecraft:bamboo_slab\n9:minecraft:bamboo_stairs\n9:minecraft:bamboo_trapdoor\n9:minecraft:barrel\n12:minecraft:birch_boat\n4:minecraft:birch_button\n12:minecraft:birch_chest_boat\n7:minecraft:birch_door\n9:minecraft:birch_fence\n9:minecraft:birch_fence_gate\n11:minecraft:birch_hanging_sign\n9:minecraft:birch_log\n9:minecraft:birch_planks\n9:minecraft:birch_pressure_plate\n3:minecraft:birch_sapling\n9:minecraft:birch_shelf\n7:minecraft:birch_sign\n6:minecraft:birch_slab\n9:minecraft:birch_stairs\n9:minecraft:birch_trapdoor\n9:minecraft:birch_wood\n9:minecraft:black_banner\n2:minecraft:black_carpet\n5:minecraft:black_wool\n1:minecraft:black_wool_slab\n14:minecraft:blaze_rod\n9:minecraft:blue_banner\n2:minecraft:blue_carpet\n5:minecraft:blue_wool\n1:minecraft:blue_wool_slab\n9:minecraft:bookshelf\n10:minecraft:bow\n4:minecraft:bowl\n9:minecraft:brown_banner\n2:minecraft:brown_carpet\n5:minecraft:brown_wool\n1:minecraft:brown_wool_slab\n9:minecraft:cartography_table\n13:minecraft:charcoal\n12:minecraft:cherry_boat\n4:minecraft:cherry_button\n12:minecraft:cherry_chest_boat\n7:minecraft:cherry_door\n9:minecraft:cherry_fence\n9:minecraft:cherry_fence_gate\n11:minecraft:cherry_hanging_sign\n9:minecraft:cherry_log\n9:minecraft:cherry_planks\n9:minecraft:cherry_pressure_plate\n3:minecraft:cherry_sapling\n9:minecraft:cherry_shelf\n7:minecraft:cherry_sign\n6:minecraft:cherry_slab\n9:minecraft:cherry_stairs\n9:minecraft:cherry_trapdoor\n9:minecraft:cherry_wood\n9:minecraft:chest\n9:minecraft:chiseled_bookshelf\n13:minecraft:coal\n16:minecraft:coal_block\n9:minecraft:composter\n9:minecraft:crafting_table\n10:minecraft:crossbow\n9:minecraft:cyan_banner\n2:minecraft:cyan_carpet\n5:minecraft:cyan_wool\n1:minecraft:cyan_wool_slab\n12:minecraft:dark_oak_boat\n4:minecraft:dark_oak_button\n12:minecraft:dark_oak_chest_boat\n7:minecraft:dark_oak_door\n9:minecraft:dark_oak_fence\n9:minecraft:dark_oak_fence_gate\n11:minecraft:dark_oak_hanging_sign\n9:minecraft:dark_oak_log\n9:minecraft:dark_oak_planks\n9:minecraft:dark_oak_pressure_plate\n3:minecraft:dark_oak_sapling\n9:minecraft:dark_oak_shelf\n7:minecraft:dark_oak_sign\n6:minecraft:dark_oak_slab\n9:minecraft:dark_oak_stairs\n9:minecraft:dark_oak_trapdoor\n9:minecraft:dark_oak_wood\n9:minecraft:daylight_detector\n3:minecraft:dead_bush\n15:minecraft:dried_kelp_block\n3:minecraft:dry_short_grass\n3:minecraft:dry_tall_grass\n10:minecraft:fishing_rod\n9:minecraft:fletching_table\n3:minecraft:flowering_azalea\n9:minecraft:gray_banner\n2:minecraft:gray_carpet\n5:minecraft:gray_wool\n1:minecraft:gray_wool_slab\n9:minecraft:green_banner\n2:minecraft:green_carpet\n5:minecraft:green_wool\n1:minecraft:green_wool_slab\n9:minecraft:jukebox\n12:minecraft:jungle_boat\n4:minecraft:jungle_button\n12:minecraft:jungle_chest_boat\n7:minecraft:jungle_door\n9:minecraft:jungle_fence\n9:minecraft:jungle_fence_gate\n11:minecraft:jungle_hanging_sign\n9:minecraft:jungle_log\n9:minecraft:jungle_planks\n9:minecraft:jungle_pressure_plate\n3:minecraft:jungle_sapling\n9:minecraft:jungle_shelf\n7:minecraft:jungle_sign\n6:minecraft:jungle_slab\n9:minecraft:jungle_stairs\n9:minecraft:jungle_trapdoor\n9:minecraft:jungle_wood\n9:minecraft:ladder\n17:minecraft:lava_bucket\n3:minecraft:leaf_litter\n9:minecraft:lectern\n9:minecraft:light_blue_banner\n2:minecraft:light_blue_carpet\n5:minecraft:light_blue_wool\n1:minecraft:light_blue_wool_slab\n9:minecraft:light_gray_banner\n2:minecraft:light_gray_carpet\n5:minecraft:light_gray_wool\n1:minecraft:light_gray_wool_slab\n9:minecraft:lime_banner\n2:minecraft:lime_carpet\n5:minecraft:lime_wool\n1:minecraft:lime_wool_slab\n9:minecraft:loom\n9:minecraft:magenta_banner\n2:minecraft:magenta_carpet\n5:minecraft:magenta_wool\n1:minecraft:magenta_wool_slab\n12:minecraft:mangrove_boat\n4:minecraft:mangrove_button\n12:minecraft:mangrove_chest_boat\n7:minecraft:mangrove_door\n9:minecraft:mangrove_fence\n9:minecraft:mangrove_fence_gate\n11:minecraft:mangrove_hanging_sign\n9:minecraft:mangrove_log\n9:minecraft:mangrove_planks\n9:minecraft:mangrove_pressure_plate\n3:minecraft:mangrove_propagule\n8:minecraft:mangrove_roots\n9:minecraft:mangrove_shelf\n7:minecraft:mangrove_sign\n6:minecraft:mangrove_slab\n9:minecraft:mangrove_stairs\n9:minecraft:mangrove_trapdoor\n9:minecraft:mangrove_wood\n9:minecraft:note_block\n12:minecraft:oak_boat\n4:minecraft:oak_button\n12:minecraft:oak_chest_boat\n7:minecraft:oak_door\n9:minecraft:oak_fence\n9:minecraft:oak_fence_gate\n11:minecraft:oak_hanging_sign\n9:minecraft:oak_log\n9:minecraft:oak_planks\n9:minecraft:oak_pressure_plate\n3:minecraft:oak_sapling\n9:minecraft:oak_shelf\n7:minecraft:oak_sign\n6:minecraft:oak_slab\n9:minecraft:oak_stairs\n9:minecraft:oak_trapdoor\n9:minecraft:oak_wood\n9:minecraft:orange_banner\n2:minecraft:orange_carpet\n5:minecraft:orange_wool\n1:minecraft:orange_wool_slab\n12:minecraft:pale_oak_boat\n4:minecraft:pale_oak_button\n12:minecraft:pale_oak_chest_boat\n7:minecraft:pale_oak_door\n9:minecraft:pale_oak_fence\n9:minecraft:pale_oak_fence_gate\n11:minecraft:pale_oak_hanging_sign\n9:minecraft:pale_oak_log\n9:minecraft:pale_oak_planks\n9:minecraft:pale_oak_pressure_plate\n3:minecraft:pale_oak_sapling\n9:minecraft:pale_oak_shelf\n7:minecraft:pale_oak_sign\n6:minecraft:pale_oak_slab\n9:minecraft:pale_oak_stairs\n9:minecraft:pale_oak_trapdoor\n9:minecraft:pale_oak_wood\n9:minecraft:pink_banner\n2:minecraft:pink_carpet\n5:minecraft:pink_wool\n1:minecraft:pink_wool_slab\n12:minecraft:poplar_boat\n4:minecraft:poplar_button\n12:minecraft:poplar_chest_boat\n7:minecraft:poplar_door\n9:minecraft:poplar_fence\n9:minecraft:poplar_fence_gate\n11:minecraft:poplar_hanging_sign\n9:minecraft:poplar_log\n9:minecraft:poplar_planks\n9:minecraft:poplar_pressure_plate\n3:minecraft:poplar_sapling\n9:minecraft:poplar_shelf\n7:minecraft:poplar_sign\n6:minecraft:poplar_slab\n9:minecraft:poplar_stairs\n9:minecraft:poplar_trapdoor\n9:minecraft:poplar_wood\n9:minecraft:purple_banner\n2:minecraft:purple_carpet\n5:minecraft:purple_wool\n1:minecraft:purple_wool_slab\n9:minecraft:red_banner\n2:minecraft:red_carpet\n5:minecraft:red_wool\n1:minecraft:red_wool_slab\n0:minecraft:scaffolding\n9:minecraft:smithing_table\n12:minecraft:spruce_boat\n4:minecraft:spruce_button\n12:minecraft:spruce_chest_boat\n7:minecraft:spruce_door\n9:minecraft:spruce_fence\n9:minecraft:spruce_fence_gate\n11:minecraft:spruce_hanging_sign\n9:minecraft:spruce_log\n9:minecraft:spruce_planks\n9:minecraft:spruce_pressure_plate\n3:minecraft:spruce_sapling\n9:minecraft:spruce_shelf\n7:minecraft:spruce_sign\n6:minecraft:spruce_slab\n9:minecraft:spruce_stairs\n9:minecraft:spruce_trapdoor\n9:minecraft:spruce_wood\n3:minecraft:stick\n9:minecraft:stripped_acacia_log\n9:minecraft:stripped_acacia_wood\n9:minecraft:stripped_bamboo_block\n9:minecraft:stripped_birch_log\n9:minecraft:stripped_birch_wood\n9:minecraft:stripped_cherry_log\n9:minecraft:stripped_cherry_wood\n9:minecraft:stripped_dark_oak_log\n9:minecraft:stripped_dark_oak_wood\n9:minecraft:stripped_jungle_log\n9:minecraft:stripped_jungle_wood\n9:minecraft:stripped_mangrove_log\n9:minecraft:stripped_mangrove_wood\n9:minecraft:stripped_oak_log\n9:minecraft:stripped_oak_wood\n9:minecraft:stripped_pale_oak_log\n9:minecraft:stripped_pale_oak_wood\n9:minecraft:stripped_poplar_log\n9:minecraft:stripped_poplar_wood\n9:minecraft:stripped_spruce_log\n9:minecraft:stripped_spruce_wood\n9:minecraft:trapped_chest\n9:minecraft:white_banner\n2:minecraft:white_carpet\n5:minecraft:white_wool\n1:minecraft:white_wool_slab\n7:minecraft:wooden_axe\n7:minecraft:wooden_hoe\n7:minecraft:wooden_pickaxe\n7:minecraft:wooden_shovel\n7:minecraft:wooden_spear\n7:minecraft:wooden_sword\n9:minecraft:yellow_banner\n2:minecraft:yellow_carpet\n5:minecraft:yellow_wool\n1:minecraft:yellow_wool_slab"
+    vt_parse_bucket_lines(raw, 18u8, mut out)
+}
+
+/// Populates vanilla 26.4.1 item hash -> compost bucket index into `out`.
+pub fn populate_vanilla_compostables(mut out: Map<u64, u8>) {
+    let raw: str = "0:minecraft:acacia_leaves\n0:minecraft:acacia_sapling\n2:minecraft:allium\n2:minecraft:apple\n2:minecraft:azalea\n0:minecraft:azalea_leaves\n2:minecraft:azure_bluet\n3:minecraft:baked_potato\n2:minecraft:beetroot\n0:minecraft:beetroot_seeds\n2:minecraft:big_dripleaf\n0:minecraft:birch_leaves\n0:minecraft:birch_sapling\n2:minecraft:blue_orchid\n3:minecraft:bread\n2:minecraft:brown_mushroom\n3:minecraft:brown_mushroom_block\n0:minecraft:bush\n1:minecraft:cactus\n0:minecraft:cactus_flower\n4:minecraft:cake\n2:minecraft:carrot\n2:minecraft:carved_pumpkin\n0:minecraft:cherry_leaves\n0:minecraft:cherry_sapling\n2:minecraft:closed_eyeblossom\n2:minecraft:cocoa_beans\n3:minecraft:cookie\n2:minecraft:cornflower\n2:minecraft:crimson_fungus\n2:minecraft:crimson_roots\n2:minecraft:dandelion\n0:minecraft:dark_oak_leaves\n0:minecraft:dark_oak_sapling\n0:minecraft:dried_kelp\n1:minecraft:dried_kelp_block\n0:minecraft:dry_short_grass\n0:minecraft:dry_tall_grass\n2:minecraft:fern\n0:minecraft:firefly_bush\n3:minecraft:flowering_azalea\n1:minecraft:flowering_azalea_leaves\n0:minecraft:glow_berries\n1:minecraft:glow_lichen\n0:minecraft:hanging_roots\n3:minecraft:hay_block\n0:minecraft:jungle_leaves\n0:minecraft:jungle_sapling\n0:minecraft:kelp\n2:minecraft:large_fern\n0:minecraft:leaf_litter\n2:minecraft:lilac\n2:minecraft:lily_of_the_valley\n2:minecraft:lily_pad\n0:minecraft:mangrove_leaves\n0:minecraft:mangrove_propagule\n0:minecraft:mangrove_roots\n2:minecraft:melon\n0:minecraft:melon_seeds\n1:minecraft:melon_slice\n2:minecraft:moss_block\n0:minecraft:moss_carpet\n2:minecraft:mushroom_stem\n1:minecraft:nether_sprouts\n2:minecraft:nether_wart\n3:minecraft:nether_wart_block\n0:minecraft:oak_leaves\n0:minecraft:oak_sapling\n2:minecraft:open_eyeblossom\n0:minecraft:orange_poplar_leaves\n2:minecraft:orange_tulip\n2:minecraft:oxeye_daisy\n0:minecraft:pale_hanging_moss\n2:minecraft:pale_moss_block\n0:minecraft:pale_moss_carpet\n0:minecraft:pale_oak_leaves\n0:minecraft:pale_oak_sapling\n2:minecraft:peony\n0:minecraft:pink_petals\n2:minecraft:pink_tulip\n3:minecraft:pitcher_plant\n0:minecraft:pitcher_pod\n0:minecraft:poplar_sapling\n2:minecraft:poppy\n2:minecraft:potato\n2:minecraft:pumpkin\n4:minecraft:pumpkin_pie\n0:minecraft:pumpkin_seeds\n2:minecraft:red_mushroom\n3:minecraft:red_mushroom_block\n0:minecraft:red_poplar_leaves\n0:minecraft:red_shrub\n2:minecraft:red_tulip\n2:minecraft:rose_bush\n2:minecraft:sea_pickle\n0:minecraft:seagrass\n2:minecraft:shelf_mushroom\n0:minecraft:short_grass\n2:minecraft:shroomlight\n0:minecraft:small_dripleaf\n2:minecraft:spore_blossom\n0:minecraft:spruce_leaves\n0:minecraft:spruce_sapling\n3:minecraft:straw_bed\n1:minecraft:sugar_cane\n2:minecraft:sunflower\n0:minecraft:sweet_berries\n1:minecraft:tall_grass\n3:minecraft:torchflower\n0:minecraft:torchflower_seeds\n1:minecraft:twisting_vines\n1:minecraft:vine\n2:minecraft:warped_fungus\n2:minecraft:warped_roots\n3:minecraft:warped_wart_block\n1:minecraft:weeping_vines\n2:minecraft:wheat\n0:minecraft:wheat_seeds\n2:minecraft:white_tulip\n0:minecraft:wildflowers\n2:minecraft:wither_rose\n0:minecraft:yellow_poplar_leaves"
+    vt_parse_bucket_lines(raw, 5u8, mut out)
+}
+
+priv fn vt_parse_bucket_lines(raw: str, max_b: u8, mut out: Map<u64, u8>) {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        while i < n && raw.byte(i) != 10u8 { i += 1u64 }
+        let end: u64 = i
+        if i < n { i += 1u64 }
+        let sep: u64 = start
+        let bval: u32 = 0u32
+        while sep < end && raw.byte(sep) != 58u8 {
+            let ch: u8 = raw.byte(sep)
+            if ch >= 48u8 && ch <= 57u8 {
+                bval = bval * 10u32 + (ch - 48u8).to_u32()
+            }
+            sep += 1u64
+        }
+        if sep + 1u64 < end && bval < max_b.to_u32() {
+            let id_view: str = raw[(sep + 1u64)..end].clone()
+            let h: u64 = prim.id_hash_full(id_view)
+            out.insert(h, bval.to_u8())
+        }
+    }
+}
+
+/// Returns the vanilla 26.4.1 crafting remainder item ID for `item_id`, or empty string.
+pub fn vanilla_craft_remainder(item_id: str) -> str {
+    if item_id == "minecraft:water_bucket" || item_id == "minecraft:lava_bucket" || item_id == "minecraft:milk_bucket" {
+        return "minecraft:bucket"
+    }
+    if item_id == "minecraft:dragon_breath" || item_id == "minecraft:honey_bottle" {
+        return "minecraft:glass_bottle"
+    }
+    ""
+}
+
+/// Returns the vanilla 26.4.1 anvil repair spec (`"#tag"` or `"ns:item"`) for `item_id`, or empty.
+pub fn vanilla_repair_spec(item_id: str) -> str {
+    if item_id == "minecraft:elytra" { return "minecraft:phantom_membrane" }
+    if item_id == "minecraft:mace" { return "minecraft:breeze_rod" }
+    if item_id == "minecraft:shield" { return "#minecraft:wooden_tool_materials" }
+    if item_id == "minecraft:turtle_helmet" { return "#minecraft:repairs_turtle_helmet" }
+    if item_id == "minecraft:wolf_armor" { return "#minecraft:repairs_wolf_armor" }
+    if !item_id.starts_with("minecraft:") { return "" }
+    let is_tool: bool = item_id.ends_with("_sword") || item_id.ends_with("_pickaxe")
+        || item_id.ends_with("_axe") || item_id.ends_with("_shovel")
+        || item_id.ends_with("_hoe") || item_id.ends_with("_spear")
+    let is_armor: bool = item_id.ends_with("_helmet") || item_id.ends_with("_chestplate")
+        || item_id.ends_with("_leggings") || item_id.ends_with("_boots")
+    if is_tool {
+        if item_id.starts_with("minecraft:wooden_") { return "#minecraft:wooden_tool_materials" }
+        if item_id.starts_with("minecraft:stone_") { return "#minecraft:stone_tool_materials" }
+        if item_id.starts_with("minecraft:copper_") { return "#minecraft:copper_tool_materials" }
+        if item_id.starts_with("minecraft:iron_") { return "#minecraft:iron_tool_materials" }
+        if item_id.starts_with("minecraft:golden_") { return "#minecraft:gold_tool_materials" }
+        if item_id.starts_with("minecraft:diamond_") { return "#minecraft:diamond_tool_materials" }
+        if item_id.starts_with("minecraft:netherite_") { return "#minecraft:netherite_tool_materials" }
+    }
+    if is_armor {
+        if item_id.starts_with("minecraft:leather_") { return "#minecraft:repairs_leather_armor" }
+        if item_id.starts_with("minecraft:chainmail_") { return "#minecraft:repairs_chain_armor" }
+        if item_id.starts_with("minecraft:copper_") { return "#minecraft:repairs_copper_armor" }
+        if item_id.starts_with("minecraft:iron_") { return "#minecraft:repairs_iron_armor" }
+        if item_id.starts_with("minecraft:golden_") { return "#minecraft:repairs_gold_armor" }
+        if item_id.starts_with("minecraft:diamond_") { return "#minecraft:repairs_diamond_armor" }
+        if item_id.starts_with("minecraft:netherite_") { return "#minecraft:repairs_netherite_armor" }
+    }
+    ""
+}
+
+/// Returns the 16 canonical Minecraft dye color names in DyeColor ordinal order.
+pub fn dye_color_names() -> Vec<str> {
+    [
+        "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+        "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+    ]
+}
+
+/// Returns the canonical 26.4.1 bone-meal-duplicable tall flower item IDs.
+pub fn tall_flower_ids() -> Vec<str> {
+    [
+        "minecraft:sunflower", "minecraft:lilac", "minecraft:rose_bush", "minecraft:peony",
+    ]
+}
+
+/// Returns vanilla suspicious stew (flower_id, effect_path, duration_ticks) pairs.
+pub fn suspicious_stew_specs() -> Vec<(str, str, u32)> {
+    [
+        ("minecraft:allium", "fire_resistance", 60u32),
+        ("minecraft:azure_bluet", "blindness", 220u32),
+        ("minecraft:blue_orchid", "saturation", 7u32),
+        ("minecraft:dandelion", "saturation", 7u32),
+        ("minecraft:cornflower", "jump_boost", 100u32),
+        ("minecraft:lily_of_the_valley", "poison", 220u32),
+        ("minecraft:oxeye_daisy", "regeneration", 140u32),
+        ("minecraft:poppy", "night_vision", 100u32),
+        ("minecraft:torchflower", "night_vision", 100u32),
+        ("minecraft:red_tulip", "weakness", 140u32),
+        ("minecraft:orange_tulip", "weakness", 140u32),
+        ("minecraft:white_tulip", "weakness", 140u32),
+        ("minecraft:pink_tulip", "weakness", 140u32),
+        ("minecraft:wither_rose", "wither", 140u32),
+        ("minecraft:open_eyeblossom", "blindness", 220u32),
+        ("minecraft:closed_eyeblossom", "nausea", 140u32),
+    ]
+}
+
+/// Returns true when `item_id` is a vanilla operator/unobtainable item hidden from default creative index.
+pub fn is_vanilla_operator_item(item_id: str) -> bool {
+    item_id == "minecraft:command_block"
+        || item_id == "minecraft:chain_command_block"
+        || item_id == "minecraft:repeating_command_block"
+        || item_id == "minecraft:command_block_minecart"
+        || item_id == "minecraft:jigsaw"
+        || item_id == "minecraft:structure_block"
+        || item_id == "minecraft:structure_void"
+        || item_id == "minecraft:barrier"
+        || item_id == "minecraft:debug_stick"
+        || item_id == "minecraft:light"
+        || item_id == "minecraft:test_block"
+        || item_id == "minecraft:test_instance_block"
+        || item_id == "minecraft:knowledge_book"
+        || item_id == "minecraft:petrified_oak_slab"
+}

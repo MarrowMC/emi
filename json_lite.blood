@@ -1,0 +1,611 @@
+namespace emi
+
+// Bounded, flat-arena JSON parser and minimal JSON string-escape writer.
+// Never recurses past `JSON_MAX_DEPTH` and caps total nodes at `JSON_MAX_NODES`.
+
+/// Maximum nesting depth accepted by `json_parse`.
+pub const JSON_MAX_DEPTH: u32 = 32u32
+/// Maximum arena nodes accepted by `json_parse`.
+pub const JSON_MAX_NODES: u64 = 65_536u64
+
+/// JSON node kind tag.
+@derive(Copy, Eq)
+pub enum JKind {
+    /// `null`.
+    Null
+    /// `true` or `false`.
+    Bool
+    /// Numeric value (stored as `f64` and `i64`).
+    Num
+    /// UTF-8 string (index into `JDoc.strings`).
+    Str
+    /// Array (slice of `JDoc.children`).
+    Arr
+    /// Object (slice of `JDoc.pairs` of `(key_str_idx, val_node_idx)`).
+    Obj
+}
+
+/// One node inside a `JDoc` flat arena.
+@derive(Copy, Eq)
+pub struct JNode {
+    /// Node discriminant.
+    pub kind: JKind
+    /// Boolean payload when `kind == .Bool`.
+    pub bval: bool
+    /// Integer payload when `kind == .Num` (truncated/clamped).
+    pub ival: i64
+    /// Fixed-point value * 1000 when `kind == .Num` (for XP and chances without float drift).
+    pub x1000: i64
+    /// Start offset into `strings`, `children`, or `pairs`.
+    pub off: u32
+    /// Element count for `Arr` or `Obj`.
+    pub len: u32
+}
+
+/// Parsed JSON document stored in flat vectors.
+pub struct JDoc {
+    /// Arena of parsed nodes; root is index `0`.
+    pub nodes: Vec<JNode>
+    /// Interned decoded strings (both values and object keys).
+    pub strings: Vec<str>
+    /// Array child node indices.
+    pub children: Vec<u32>
+    /// Object `(key_str_idx, val_node_idx)` entries.
+    pub pairs: Vec<(u32, u32)>
+}
+
+priv struct JlCursor {
+    priv pos: u64
+    priv depth: u32
+    priv ok: bool
+}
+
+/// Parses UTF-8 JSON bytes into a `JDoc`, returning `.None` on syntax error or cap overflow.
+pub fn json_parse(raw: [u8]) -> Option<JDoc> {
+    if raw.len() == 0u64 || raw.len() > 2_097_152u64 { return .None }
+    let doc: JDoc = JDoc {
+        nodes: Vec.new<JNode>()
+        strings: Vec.new<str>()
+        children: Vec.new<u32>()
+        pairs: Vec.new<(u32, u32)>()
+    }
+    let cur: JlCursor = JlCursor { pos: 0u64, depth: 0u32, ok: true }
+    // Skip optional UTF-8 BOM.
+    if raw.len() >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        cur.pos = 3u64
+    }
+    jl_skip_ws(raw, mut cur)
+    let root: u32 = jl_parse_val(raw, mut cur, mut doc)
+    if !cur.ok || root == NONE_U32 { return .None }
+    jl_skip_ws(raw, mut cur)
+    if cur.pos != raw.len() { return .None }
+    .Some(move doc)
+}
+
+/// Parses a UTF-8 JSON `str` into a `JDoc`.
+pub fn json_parse_str(s: str) -> Option<JDoc> {
+    let raw: [u8] = s
+    json_parse(raw)
+}
+
+/// Returns the kind of node `idx`, or `.Null` if out of range.
+@budget(max_heap_allocs: 0)
+pub fn j_kind(doc: JDoc, idx: u32) -> JKind {
+    if idx.to_u64() >= doc.nodes.len() { return .Null }
+    doc.nodes[idx.to_u64()].kind
+}
+
+/// Returns the string value of node `idx`, or `""` if not a string.
+pub fn j_str(doc: JDoc, idx: u32) -> str {
+    if idx.to_u64() >= doc.nodes.len() { return "" }
+    let n: JNode = doc.nodes[idx.to_u64()]
+    if n.kind != .Str || n.off.to_u64() >= doc.strings.len() { return "" }
+    doc.strings[n.off.to_u64()].clone()
+}
+
+/// Returns the integer value of node `idx`, or `fallback` if not a number.
+@budget(max_heap_allocs: 0)
+pub fn j_i64(doc: JDoc, idx: u32, fallback: i64) -> i64 {
+    if idx.to_u64() >= doc.nodes.len() { return fallback }
+    let n: JNode = doc.nodes[idx.to_u64()]
+    if n.kind != .Num { return fallback }
+    n.ival
+}
+
+/// Returns the `value * 1000` fixed-point value of node `idx`, or `fallback`.
+@budget(max_heap_allocs: 0)
+pub fn j_x1000(doc: JDoc, idx: u32, fallback: i64) -> i64 {
+    if idx.to_u64() >= doc.nodes.len() { return fallback }
+    let n: JNode = doc.nodes[idx.to_u64()]
+    if n.kind != .Num { return fallback }
+    n.x1000
+}
+
+/// Returns the boolean value of node `idx`, or `fallback` if not a bool.
+@budget(max_heap_allocs: 0)
+pub fn j_bool(doc: JDoc, idx: u32, fallback: bool) -> bool {
+    if idx.to_u64() >= doc.nodes.len() { return fallback }
+    let n: JNode = doc.nodes[idx.to_u64()]
+    if n.kind != .Bool { return fallback }
+    n.bval
+}
+
+/// Looks up field `key` on object node `obj_idx`, returning the child node index or `NONE_U32`.
+@budget(max_heap_allocs: 0)
+pub fn j_get(doc: JDoc, obj_idx: u32, key: str) -> u32 {
+    if obj_idx.to_u64() >= doc.nodes.len() { return NONE_U32 }
+    let n: JNode = doc.nodes[obj_idx.to_u64()]
+    if n.kind != .Obj { return NONE_U32 }
+    let start: u64 = n.off.to_u64()
+    let end: u64 = start + n.len.to_u64()
+    let i: u64 = start
+    while i < end && i < doc.pairs.len() {
+        let (ki, vi): (u32, u32) = doc.pairs[i]
+        if ki.to_u64() < doc.strings.len() && doc.strings[ki.to_u64()] == key {
+            return vi
+        }
+        i += 1u64
+    }
+    NONE_U32
+}
+
+/// Convenience: returns string field `key` on object `obj_idx`, or `""`.
+pub fn j_get_str(doc: JDoc, obj_idx: u32, key: str) -> str {
+    let v: u32 = j_get(doc, obj_idx, key)
+    if v == NONE_U32 { "" } else { j_str(doc, v) }
+}
+
+/// Convenience: returns integer field `key` on object `obj_idx`, or `fallback`.
+@budget(max_heap_allocs: 0)
+pub fn j_get_i64(doc: JDoc, obj_idx: u32, key: str, fallback: i64) -> i64 {
+    let v: u32 = j_get(doc, obj_idx, key)
+    if v == NONE_U32 { fallback } else { j_i64(doc, v, fallback) }
+}
+
+/// Convenience: returns bool field `key` on object `obj_idx`, or `fallback`.
+@budget(max_heap_allocs: 0)
+pub fn j_get_bool(doc: JDoc, obj_idx: u32, key: str, fallback: bool) -> bool {
+    let v: u32 = j_get(doc, obj_idx, key)
+    if v == NONE_U32 { fallback } else { j_bool(doc, v, fallback) }
+}
+
+/// Returns length of an array or object node (`0` otherwise).
+@budget(max_heap_allocs: 0)
+pub fn j_len(doc: JDoc, idx: u32) -> u32 {
+    if idx.to_u64() >= doc.nodes.len() { return 0u32 }
+    let n: JNode = doc.nodes[idx.to_u64()]
+    if n.kind == .Arr || n.kind == .Obj { n.len } else { 0u32 }
+}
+
+/// Returns array element node index at `pos`, or `NONE_U32`.
+@budget(max_heap_allocs: 0)
+pub fn j_at(doc: JDoc, arr_idx: u32, pos: u32) -> u32 {
+    if arr_idx.to_u64() >= doc.nodes.len() { return NONE_U32 }
+    let n: JNode = doc.nodes[arr_idx.to_u64()]
+    if n.kind != .Arr || pos >= n.len { return NONE_U32 }
+    let ci: u64 = n.off.to_u64() + pos.to_u64()
+    if ci >= doc.children.len() { NONE_U32 } else { doc.children[ci] }
+}
+
+/// Returns `(key, val_node_idx)` for object entry `pos`, or `("", NONE_U32)`.
+pub fn j_pair(doc: JDoc, obj_idx: u32, pos: u32) -> (str, u32) {
+    if obj_idx.to_u64() >= doc.nodes.len() { return ("", NONE_U32) }
+    let n: JNode = doc.nodes[obj_idx.to_u64()]
+    if n.kind != .Obj || pos >= n.len { return ("", NONE_U32) }
+    let pi: u64 = n.off.to_u64() + pos.to_u64()
+    if pi >= doc.pairs.len() { return ("", NONE_U32) }
+    let (ki, vi): (u32, u32) = doc.pairs[pi]
+    let ks: str = if ki.to_u64() < doc.strings.len() { doc.strings[ki.to_u64()].clone() } else { "" }
+    (move ks, vi)
+}
+
+/// Appends a JSON-quoted and escaped string to `out`.
+pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 { out.push_str("\\\"") }
+        else if c == 92u8 { out.push_str("\\\\") }
+        else if c == 10u8 { out.push_str("\\n") }
+        else if c == 13u8 { out.push_str("\\r") }
+        else if c == 9u8 { out.push_str("\\t") }
+        else if c < 32u8 {
+            out.push_str("\\u00")
+            let hd: str = "0123456789abcdef"
+            out.push_byte(hd.byte((c >> 4u8).to_u64()))
+            out.push_byte(hd.byte((c & 0x0Fu8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jl_skip_ws(raw: [u8], mut cur: JlCursor) {
+    let n: u64 = raw.len()
+    while cur.pos < n {
+        let c: u8 = raw[cur.pos]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            cur.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jl_push_node(mut doc: JDoc, mut cur: JlCursor, node: JNode) -> u32 {
+    if doc.nodes.len() >= JSON_MAX_NODES {
+        cur.ok = false
+        return NONE_U32
+    }
+    let idx: u32 = doc.nodes.len().to_u32()
+    doc.nodes.push(node)
+    idx
+}
+
+priv fn jl_parse_val(raw: [u8], mut cur: JlCursor, mut doc: JDoc) -> u32 {
+    if !cur.ok { return NONE_U32 }
+    jl_skip_ws(raw, mut cur)
+    if cur.pos >= raw.len() {
+        cur.ok = false
+        return NONE_U32
+    }
+    let c: u8 = raw[cur.pos]
+    if c == 123u8 { return jl_parse_obj(raw, mut cur, mut doc) }
+    if c == 91u8 { return jl_parse_arr(raw, mut cur, mut doc) }
+    if c == 34u8 {
+        let si: u32 = jl_parse_str_idx(raw, mut cur, mut doc)
+        if !cur.ok { return NONE_U32 }
+        return jl_push_node(mut doc, mut cur, JNode { kind: .Str, bval: false, ival: 0i64, x1000: 0i64, off: si, len: 0u32 })
+    }
+    if c == 116u8 {
+        if jl_match_lit(raw, mut cur, "true") {
+            return jl_push_node(mut doc, mut cur, JNode { kind: .Bool, bval: true, ival: 1i64, x1000: 1000i64, off: 0u32, len: 0u32 })
+        }
+        cur.ok = false
+        return NONE_U32
+    }
+    if c == 102u8 {
+        if jl_match_lit(raw, mut cur, "false") {
+            return jl_push_node(mut doc, mut cur, JNode { kind: .Bool, bval: false, ival: 0i64, x1000: 0i64, off: 0u32, len: 0u32 })
+        }
+        cur.ok = false
+        return NONE_U32
+    }
+    if c == 110u8 {
+        if jl_match_lit(raw, mut cur, "null") {
+            return jl_push_node(mut doc, mut cur, JNode { kind: .Null, bval: false, ival: 0i64, x1000: 0i64, off: 0u32, len: 0u32 })
+        }
+        cur.ok = false
+        return NONE_U32
+    }
+    if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+        return jl_parse_num(raw, mut cur, mut doc)
+    }
+    cur.ok = false
+    NONE_U32
+}
+
+priv fn jl_match_lit(raw: [u8], mut cur: JlCursor, lit: str) -> bool {
+    let l: u64 = lit.len()
+    if cur.pos + l > raw.len() { return false }
+    for i in 0u64..l {
+        if raw[cur.pos + i] != lit.byte(i) { return false }
+    }
+    cur.pos += l
+    true
+}
+
+priv fn jl_parse_num(raw: [u8], mut cur: JlCursor, mut doc: JDoc) -> u32 {
+    let n: u64 = raw.len()
+    let neg: bool = false
+    if raw[cur.pos] == 45u8 {
+        neg = true
+        cur.pos += 1u64
+    }
+    if cur.pos >= n || raw[cur.pos] < 48u8 || raw[cur.pos] > 57u8 {
+        cur.ok = false
+        return NONE_U32
+    }
+    let int_part: i64 = 0i64
+    let cap_i: i64 = 1_000_000_000_000i64
+    while cur.pos < n && raw[cur.pos] >= 48u8 && raw[cur.pos] <= 57u8 {
+        let d: i64 = (raw[cur.pos] - 48u8).to_i64()
+        if int_part < cap_i {
+            int_part = int_part * 10i64 + d
+        }
+        cur.pos += 1u64
+    }
+    let frac: i64 = 0i64
+    let fscale: i64 = 100i64
+    if cur.pos < n && raw[cur.pos] == 46u8 {
+        cur.pos += 1u64
+        if cur.pos >= n || raw[cur.pos] < 48u8 || raw[cur.pos] > 57u8 {
+            cur.ok = false
+            return NONE_U32
+        }
+        while cur.pos < n && raw[cur.pos] >= 48u8 && raw[cur.pos] <= 57u8 {
+            let d: i64 = (raw[cur.pos] - 48u8).to_i64()
+            if fscale > 0i64 {
+                frac += d * fscale
+                fscale = fscale / 10i64
+            }
+            cur.pos += 1u64
+        }
+    }
+    if cur.pos < n && (raw[cur.pos] == 101u8 || raw[cur.pos] == 69u8) {
+        cur.pos += 1u64
+        let eneg: bool = false
+        if cur.pos < n && (raw[cur.pos] == 43u8 || raw[cur.pos] == 45u8) {
+            eneg = raw[cur.pos] == 45u8
+            cur.pos += 1u64
+        }
+        if cur.pos >= n || raw[cur.pos] < 48u8 || raw[cur.pos] > 57u8 {
+            cur.ok = false
+            return NONE_U32
+        }
+        let exp: i32 = 0i32
+        while cur.pos < n && raw[cur.pos] >= 48u8 && raw[cur.pos] <= 57u8 {
+            if exp < 100i32 { exp = exp * 10i32 + (raw[cur.pos] - 48u8).to_i32() }
+            cur.pos += 1u64
+        }
+        let x: i64 = int_part * 1000i64 + frac
+        let k: i32 = 0i32
+        while k < exp && k < 12i32 {
+            if eneg { x = x / 10i64 } else if x < cap_i { x = x * 10i64 }
+            k += 1i32
+        }
+        let sv: i64 = if neg { -x } else { x }
+        return jl_push_node(mut doc, mut cur, JNode { kind: .Num, bval: false, ival: sv / 1000i64, x1000: sv, off: 0u32, len: 0u32 })
+    }
+    let iv: i64 = if neg { -int_part } else { int_part }
+    let xv_abs: i64 = if int_part < cap_i { int_part * 1000i64 + frac } else { cap_i * 1000i64 }
+    let xv: i64 = if neg { -xv_abs } else { xv_abs }
+    jl_push_node(mut doc, mut cur, JNode { kind: .Num, bval: false, ival: iv, x1000: xv, off: 0u32, len: 0u32 })
+}
+
+priv fn jl_parse_str_idx(raw: [u8], mut cur: JlCursor, mut doc: JDoc) -> u32 {
+    let n: u64 = raw.len()
+    if cur.pos >= n || raw[cur.pos] != 34u8 {
+        cur.ok = false
+        return NONE_U32
+    }
+    cur.pos += 1u64
+    let start: u64 = cur.pos
+    // Fast path: no backslash escapes.
+    let has_esc: bool = false
+    while cur.pos < n {
+        let c: u8 = raw[cur.pos]
+        if c == 34u8 { break }
+        if c == 92u8 {
+            has_esc = true
+            break
+        }
+        if c < 32u8 {
+            cur.ok = false
+            return NONE_U32
+        }
+        cur.pos += 1u64
+    }
+    let s: str = if !has_esc {
+        if cur.pos >= n || raw[cur.pos] != 34u8 {
+            cur.ok = false
+            return NONE_U32
+        }
+        let end: u64 = cur.pos
+        cur.pos += 1u64
+        let .Ok(v) = try { std.text.from_utf8_slice(raw[start..end])? } else {
+            cur.ok = false
+            return NONE_U32
+        }
+        v
+    } else {
+        cur.pos = start
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let closed: bool = false
+        while cur.pos < n {
+            let c: u8 = raw[cur.pos]
+            if c == 34u8 {
+                cur.pos += 1u64
+                closed = true
+                break
+            }
+            if c == 92u8 {
+                cur.pos += 1u64
+                if cur.pos >= n {
+            cur.ok = false
+            return NONE_U32
+        }
+                let e: u8 = raw[cur.pos]
+                cur.pos += 1u64
+                if e == 34u8 { b.push_byte(34u8) }
+                else if e == 92u8 { b.push_byte(92u8) }
+                else if e == 47u8 { b.push_byte(47u8) }
+                else if e == 98u8 { b.push_byte(8u8) }
+                else if e == 102u8 { b.push_byte(12u8) }
+                else if e == 110u8 { b.push_byte(10u8) }
+                else if e == 114u8 { b.push_byte(13u8) }
+                else if e == 116u8 { b.push_byte(9u8) }
+                else if e == 117u8 {
+                    let cp: i32 = jl_read_hex4(raw, mut cur)
+                    if cp < 0i32 {
+            cur.ok = false
+            return NONE_U32
+        }
+                    let ucp: u32 = cp.to_u32()
+                    if ucp >= 0xD800u32 && ucp <= 0xDBFFu32 {
+                        if cur.pos + 2u64 <= n && raw[cur.pos] == 92u8 && raw[cur.pos + 1u64] == 117u8 {
+                            cur.pos += 2u64
+                            let lo: i32 = jl_read_hex4(raw, mut cur)
+                            if lo >= 0xDC00i32 && lo <= 0xDFFFi32 {
+                                ucp = 0x10000u32 + ((ucp - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+                            } else {
+                                ucp = 0xFFFDu32
+                            }
+                        } else {
+                            ucp = 0xFFFDu32
+                        }
+                    } else if ucp >= 0xDC00u32 && ucp <= 0xDFFFu32 {
+                        ucp = 0xFFFDu32
+                    }
+                    jl_push_utf8(mut b, ucp)
+                } else {
+                    cur.ok = false
+                    return NONE_U32
+                }
+            } else if c < 32u8 {
+                cur.ok = false
+                return NONE_U32
+            } else {
+                b.push_byte(c)
+                cur.pos += 1u64
+            }
+        }
+        if !closed {
+            cur.ok = false
+            return NONE_U32
+        }
+        let .Ok(v) = try { b.to_str()? } else {
+            cur.ok = false
+            return NONE_U32
+        }
+        v
+    }
+    let idx: u32 = doc.strings.len().to_u32()
+    doc.strings.push(move s)
+    idx
+}
+
+priv fn jl_read_hex4(raw: [u8], mut cur: JlCursor) -> i32 {
+    if cur.pos + 4u64 > raw.len() { return -1i32 }
+    let v: i32 = 0i32
+    for i in 0u64..4u64 {
+        let c: u8 = raw[cur.pos + i]
+        let d: i32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i32() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_i32() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_i32() }
+            else { -1i32 }
+        if d < 0i32 { return -1i32 }
+        v = (v << 4i32) | d
+    }
+    cur.pos += 4u64
+    v
+}
+
+priv fn jl_push_utf8(mut b: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        b.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn jl_parse_arr(raw: [u8], mut cur: JlCursor, mut doc: JDoc) -> u32 {
+    if cur.depth >= JSON_MAX_DEPTH {
+        cur.ok = false
+        return NONE_U32
+    }
+    cur.depth += 1u32
+    cur.pos += 1u64
+    let node_idx: u32 = jl_push_node(mut doc, mut cur, JNode { kind: .Arr, bval: false, ival: 0i64, x1000: 0i64, off: 0u32, len: 0u32 })
+    if !cur.ok { return NONE_U32 }
+    let local: Vec<u32> = Vec.new<u32>()
+    jl_skip_ws(raw, mut cur)
+    if cur.pos < raw.len() && raw[cur.pos] == 93u8 {
+        cur.pos += 1u64
+        cur.depth -= 1u32
+        return node_idx
+    }
+    while cur.ok {
+        let child: u32 = jl_parse_val(raw, mut cur, mut doc)
+        if !cur.ok { return NONE_U32 }
+        local.push(child)
+        jl_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() {
+            cur.ok = false
+            return NONE_U32
+        }
+        let c: u8 = raw[cur.pos]
+        if c == 44u8 {
+            cur.pos += 1u64
+        } else if c == 93u8 {
+            cur.pos += 1u64
+            break
+        } else {
+            cur.ok = false
+            return NONE_U32
+        }
+    }
+    let off: u32 = doc.children.len().to_u32()
+    let len: u32 = local.len().to_u32()
+    for i in 0u64..local.len() { doc.children.push(local[i]) }
+    doc.nodes[node_idx.to_u64()].off = off
+    doc.nodes[node_idx.to_u64()].len = len
+    cur.depth -= 1u32
+    node_idx
+}
+
+priv fn jl_parse_obj(raw: [u8], mut cur: JlCursor, mut doc: JDoc) -> u32 {
+    if cur.depth >= JSON_MAX_DEPTH {
+        cur.ok = false
+        return NONE_U32
+    }
+    cur.depth += 1u32
+    cur.pos += 1u64
+    let node_idx: u32 = jl_push_node(mut doc, mut cur, JNode { kind: .Obj, bval: false, ival: 0i64, x1000: 0i64, off: 0u32, len: 0u32 })
+    if !cur.ok { return NONE_U32 }
+    let local: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    jl_skip_ws(raw, mut cur)
+    if cur.pos < raw.len() && raw[cur.pos] == 125u8 {
+        cur.pos += 1u64
+        cur.depth -= 1u32
+        return node_idx
+    }
+    while cur.ok {
+        jl_skip_ws(raw, mut cur)
+        let ki: u32 = jl_parse_str_idx(raw, mut cur, mut doc)
+        if !cur.ok { return NONE_U32 }
+        jl_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() || raw[cur.pos] != 58u8 {
+            cur.ok = false
+            return NONE_U32
+        }
+        cur.pos += 1u64
+        let vi: u32 = jl_parse_val(raw, mut cur, mut doc)
+        if !cur.ok { return NONE_U32 }
+        local.push((ki, vi))
+        jl_skip_ws(raw, mut cur)
+        if cur.pos >= raw.len() {
+            cur.ok = false
+            return NONE_U32
+        }
+        let c: u8 = raw[cur.pos]
+        if c == 44u8 {
+            cur.pos += 1u64
+        } else if c == 125u8 {
+            cur.pos += 1u64
+            break
+        } else {
+            cur.ok = false
+            return NONE_U32
+        }
+    }
+    let off: u32 = doc.pairs.len().to_u32()
+    let len: u32 = local.len().to_u32()
+    for i in 0u64..local.len() { doc.pairs.push(local[i]) }
+    doc.nodes[node_idx.to_u64()].off = off
+    doc.nodes[node_idx.to_u64()].len = len
+    cur.depth -= 1u32
+    node_idx
+}

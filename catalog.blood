@@ -1,0 +1,1366 @@
+namespace emi
+
+// SoA/CSR ingredient catalog (`EmiCatalog`), tag index (`EmiTag`), and recipe store
+// (`EmiRecipeIndex`) supporting VCAT v1, MTAG v1, MCNT MITX, Data.tag_ids/entry_tags,
+// component-bearing subtypes, and upstream `assets/emi/**` JSON overlays.
+
+priv const CAT_VCAT_MAGIC: u32 = 0x5441_4356u32
+priv const CAT_VCAT_VERSION: u16 = 1u16
+priv const CAT_VCAT_HDR: u64 = 16u64
+priv const CAT_VCAT_ENTRY: u64 = 20u64
+
+priv const CAT_MTAG_MAGIC: u32 = 0x4741_544Du32
+priv const CAT_MTAG_VERSION: u32 = 1u32
+priv const CAT_MTAG_HDR: u64 = 48u64
+priv const CAT_MTAG_DEF: u64 = 16u64
+
+/// One indexed item, item subtype, or source fluid in `EmiCatalog`.
+pub struct CatalogEntry {
+    /// Canonical stack hash (`xxh64(id)`), also used as `ItemView.key` for `resolveItemStackForIcon`.
+    pub hash: u64
+    /// Base registry item/fluid hash (`xxh64(base_id)`). Equals `hash` for non-subtypes.
+    pub base_hash: u64
+    /// Full canonical ID (e.g. `"minecraft:iron_ingot"`, `"minecraft:potion/healing"`).
+    pub id: str
+    /// Base registry ID (e.g. `"minecraft:potion"`).
+    pub base_id: str
+    /// Namespace (e.g. `"minecraft"`, `"farmersdelight"`).
+    pub ns: str
+    /// Display name (localized from VCAT or formatted for subtypes).
+    pub name: str
+    /// Lowercase display name (for zero-alloc search).
+    pub name_lower: str
+    /// Lowercase path (for zero-alloc search).
+    pub path_lower: str
+    /// Lowercase mod display name (for `@mod` search).
+    pub mod_lower: str
+    /// Lowercase cached tooltip body lines (for `$tooltip` search).
+    pub tooltip_lower: str
+    /// Lowercase concatenated aliases (space-separated).
+    pub alias_lower: str
+    /// Creative tab ID (if known from VCAT).
+    pub tab_id: str
+    /// Optional `DataComponentPatch` SNBT for server-side Creative/op cheat-give.
+    pub snbt: str
+    /// Optional extra subtitle line (e.g. `"Sharpness V"`, `"0:45"`).
+    pub subtitle: str
+    /// Item or Fluid.
+    pub kind: StackKind
+    /// Maximum stack size (`1..=99`).
+    pub max_stack: u16
+    /// Maximum durability (`0` if not damageable).
+    pub max_damage: u32
+    /// Fluid tint `0xRRGGBBFF` (only used when `kind == .Fluid`).
+    pub fluid_tint: u32
+    /// Whether this entry is a component-bearing subtype.
+    pub is_subtype: bool
+    /// Whether this entry belongs to a creative tab (not operator-only).
+    pub in_creative: bool
+    /// Whether `Ui.item_tooltip_lines` has been sampled for `tooltip_lower`.
+    pub tooltip_baked: bool
+    /// Hidden by `c:hidden_from_recipe_viewers`, `index/stacks`, or `emi.api.v1`.
+    pub data_hidden: bool
+    /// Hidden by user edit mode (`EmiPersistentData.hidden_stacks` / `hidden_ids`).
+    pub user_hidden: bool
+    /// Start offset into `EmiCatalog.entry_tag_pool`.
+    pub tag_off: u32
+    /// Number of tag indices in `EmiCatalog.entry_tag_pool`.
+    pub tag_len: u16
+    /// Whether this entry has an enchantment glint (e.g. enchanted books).
+    pub glint: bool
+}
+
+/// One named item, block, or fluid tag in `EmiCatalog`.
+pub struct EmiTag {
+    /// Tag identifier (`"ns:path"`, without leading `#`).
+    pub id: str
+    /// Lowercase tag identifier.
+    pub id_lower: str
+    /// `xxh64(id)`.
+    pub hash: u64
+    /// `marrow.TAG_KIND_ITEM` (`1`), `TAG_KIND_BLOCK` (`0`), or `TAG_KIND_FLUID` (`2`).
+    pub kind: u8
+    /// `true` when excluded from `emi:tag` viewer / tag compression via `tag/exclusions`.
+    pub excluded: bool
+    /// Member catalog `entry_idx` values (deduplicated).
+    pub members: Vec<u32>
+}
+
+/// Modded/vanilla extra item properties (from `MCNT` `MITX` or `vanilla_tables.blood`).
+pub struct ModItemExtra {
+    /// Fuel burn ticks (`0` if not a fuel).
+    pub fuel_ticks: u32
+    /// Compost chance in basis points (`0` if not compostable).
+    pub compost_bps: u16
+    /// Crafting remainder item ID (empty if none).
+    pub craft_remainder: str
+    /// Anvil repair spec (`"#tag"` or `"ns:item"`, empty if none).
+    pub repair_spec: str
+}
+
+/// One recipe filter loaded from `assets/emi/recipe/filters/*.json`.
+pub struct RecipeFilterRule {
+    /// Exact recipe ID or empty.
+    pub id_exact: str
+    /// Optional compiled regex for recipe ID.
+    pub id_rx: EmiRegex
+    /// `true` if `id_rx` should be tested.
+    pub has_id_rx: bool
+    /// Exact category ID or empty.
+    pub cat_exact: str
+    /// Optional compiled regex for category ID.
+    pub cat_rx: EmiRegex
+    /// `true` if `cat_rx` should be tested.
+    pub has_cat_rx: bool
+}
+
+/// Category property override from `assets/emi/category/properties/*.json`.
+pub struct CatPropOverride {
+    /// `true` when `order` is set.
+    pub has_order: bool
+    /// Sort order value.
+    pub order: i32
+    /// `true` when `sort` is set.
+    pub has_sort: bool
+    /// Sort mode.
+    pub sort: CategorySort
+    /// Optional icon stack ID.
+    pub icon_id: str
+}
+
+/// Full indexed EMI stack catalog and tag table.
+pub struct EmiCatalog {
+    /// All registered entries (items, subtypes, fluids).
+    pub entries: Vec<CatalogEntry>
+    /// `hash -> entry_idx`.
+    pub by_hash: Map<u64, u32>
+    /// `folded id28 -> base_hash` for resolving packed `ResourceKey`s.
+    pub by_id28: Map<u32, u64>
+    /// Ordered visible entry indices for the `Index` sidebar (respects `IndexSource` & hidden).
+    pub index_order: Vec<u32>
+    /// All named tags.
+    pub tags: Vec<EmiTag>
+    /// `tag_hash -> index in tags` (prefers item tags over block tags on collision).
+    pub tag_by_hash: Map<u64, u32>
+    /// Block-tag `tag_hash -> index in tags`.
+    pub block_tag_by_hash: Map<u64, u32>
+    /// CSR pool of `tag_idx: u32` referenced by `CatalogEntry.tag_off .. tag_off + tag_len`.
+    pub entry_tag_pool: Vec<u32>
+    /// Cached `namespace -> mod display name`.
+    pub mod_names: Map<str, str>
+    /// Excluded tag IDs from `assets/emi/tag/exclusions/*.json`.
+    pub excluded_tags: Set<u64>
+    /// Extra item properties decoded from `MCNT` `MITX` (`base_hash -> ModItemExtra`).
+    pub mod_extras: Map<u64, ModItemExtra>
+    /// Category property overrides (`cat_id_hash -> CatPropOverride`).
+    pub cat_props: Map<u64, CatPropOverride>
+    /// Recipe filter rules from `assets/emi/recipe/filters/*.json`.
+    pub recipe_filters: Vec<RecipeFilterRule>
+    /// Stacks explicitly hidden via `emi.api.v1`.
+    pub api_hidden: Set<u64>
+    /// Aliases added via `emi.api.v1` or `assets/emi/aliases/*.json` (`(stack_id, alias_text)`).
+    pub pending_aliases: Vec<(str, str)>
+    /// Live fuel bucket burn ticks (overridable by `context_int_provider`).
+    pub fuel_ticks: [u32; 18]
+    /// Live compost bucket chances in bps (overridable by `context_int_provider`).
+    pub compost_bps: [u16; 5]
+    /// Known potion IDs (e.g. `"minecraft:healing"`).
+    pub potions: Vec<str>
+    /// Known enchantment specs `(id, max_level, supported_spec, anvil_cost, display_name)`.
+    pub enchantments: Vec<(str, u32, str, u32, str)>
+    /// Next entry index to lazily bake `tooltip_lower` for.
+    pub tooltip_cursor: u64
+    /// Whether `VCAT` has been loaded.
+    pub vcat_loaded: bool
+    /// Whether tags have been loaded.
+    pub tags_loaded: bool
+    /// Last `VCAT` hex hash (for change detection).
+    pub vcat_sig: u64
+    /// Last `MTAG` hex hash (for change detection).
+    pub mtag_sig: u64
+    /// Whether `index/stacks` requested `disable: true`.
+    pub index_disabled: bool
+    /// Explicit `index/stacks` removals (stack hashes).
+    pub index_removed: Set<u64>
+    /// Explicit `index/stacks` additions `(stack_id, after_id)`.
+    pub index_added: Vec<(str, str)>
+    /// Explicit `index/stacks` regex/exact filters.
+    pub index_filters: Vec<(str, EmiRegex, bool)>
+    /// Hash of `assets/emi` recipe defaults loaded.
+    pub default_recipe_ids: Vec<str>
+}
+
+/// Creates an empty `EmiCatalog`.
+pub fn catalog_new() -> EmiCatalog {
+    let excl: Set<u64> = Set.new<u64>()
+    let _ = excl.insert(prim.id_hash_full("c:hidden_from_recipe_viewers"))
+    EmiCatalog {
+        entries: Vec.new<CatalogEntry>()
+        by_hash: Map.new<u64, u32>()
+        by_id28: Map.new<u32, u64>()
+        index_order: Vec.new<u32>()
+        tags: Vec.new<EmiTag>()
+        tag_by_hash: Map.new<u64, u32>()
+        block_tag_by_hash: Map.new<u64, u32>()
+        entry_tag_pool: Vec.new<u32>()
+        mod_names: Map.new<str, str>()
+        excluded_tags: move excl
+        mod_extras: Map.new<u64, ModItemExtra>()
+        cat_props: Map.new<u64, CatPropOverride>()
+        recipe_filters: Vec.new<RecipeFilterRule>()
+        api_hidden: Set.new<u64>()
+        pending_aliases: Vec.new<(str, str)>()
+        fuel_ticks: default_fuel_bucket_ticks()
+        compost_bps: default_compost_bucket_bps()
+        potions: Vec.new<str>()
+        enchantments: Vec.new<(str, u32, str, u32, str)>()
+        tooltip_cursor: 0u64
+        vcat_loaded: false
+        tags_loaded: false
+        vcat_sig: 0u64
+        mtag_sig: 0u64
+        index_disabled: false
+        index_removed: Set.new<u64>()
+        index_added: Vec.new<(str, str)>()
+        index_filters: Vec.new<(str, EmiRegex, bool)>()
+        default_recipe_ids: Vec.new<str>()
+    }
+}
+
+/// Folds a 64-bit `xxh64` item hash to Marrow's 28-bit `ResourceKey` ID.
+@budget(max_heap_allocs: 0)
+pub fn fold_id28(h: u64) -> u32 {
+    let f: u32 = ((h ^ (h >> 28u64)) & 0x0FFF_FFFFu64).to_u32()
+    if f == 0u32 { 1u32 } else { f }
+}
+
+/// Returns the display mod name for `ns`.
+pub fn catalog_mod_name(c: EmiCatalog, ns: str) -> str {
+    if c.mod_names.lookup(ns) is .Some(nm) {
+        return nm
+    }
+    if ns == "minecraft" { return "Minecraft" }
+    if ns == "emi" { return "EMI" }
+    if ns == "c" { return "Common" }
+    title_case_path(ns)
+}
+
+/// Inserts or updates a catalog entry and returns its `entry_idx`.
+pub fn catalog_upsert(
+    mut c: EmiCatalog,
+    id: str,
+    base_id: str,
+    name: str,
+    tab_id: str,
+    kind: StackKind,
+    max_stack: u16,
+    max_damage: u32,
+    snbt: str,
+    subtitle: str,
+    is_subtype: bool,
+    glint: bool,
+) -> u32 {
+    let h: u64 = prim.id_hash_full(id)
+    let bh: u64 = if base_id == id { h } else { prim.id_hash_full(base_id) }
+    let (ns, path): (str, str) = split_id(base_id)
+    let disp: str = if name.is_empty() { title_case_path(path) } else { name.clone() }
+    let nl: str = ascii_lower(disp)
+    let pl: str = ascii_lower(path)
+    let ml: str = ascii_lower(catalog_mod_name(c, ns))
+    let in_cr: bool = if kind == .Fluid { true }
+        else if !tab_id.is_empty() { tab_id != "minecraft:op_blocks" }
+        else { !is_vanilla_operator_item(base_id) }
+    let ms: u16 = if max_stack == 0u16 { 64u16 } else { max_stack }
+    if c.by_hash.lookup(h) is .Some(idx) {
+        let u: u64 = idx.to_u64()
+        c.entries[u].name = move disp
+        c.entries[u].name_lower = move nl
+        c.entries[u].mod_lower = move ml
+        c.entries[u].max_stack = ms
+        c.entries[u].max_damage = max_damage
+        if !tab_id.is_empty() { c.entries[u].tab_id = tab_id.clone() }
+        if !snbt.is_empty() { c.entries[u].snbt = snbt.clone() }
+        if !subtitle.is_empty() {
+            c.entries[u].tooltip_lower = ascii_lower(subtitle)
+            c.entries[u].subtitle = subtitle.clone()
+        }
+        return idx
+    }
+    let idx: u32 = c.entries.len().to_u32()
+    let tl: str = if subtitle.is_empty() { "" } else { ascii_lower(subtitle) }
+    let ft: u32 = if kind == .Fluid {
+        if base_id == "minecraft:water" { 0x3F76_E4FFu32 } else { 0xFFFF_FFFFu32 }
+    } else { 0xFFFF_FFFFu32 }
+    c.entries.push(CatalogEntry {
+        hash: h
+        base_hash: bh
+        id: id.clone()
+        base_id: base_id.clone()
+        ns: move ns
+        name: move disp
+        name_lower: move nl
+        path_lower: move pl
+        mod_lower: move ml
+        tooltip_lower: move tl
+        alias_lower: ""
+        tab_id: tab_id.clone()
+        snbt: snbt.clone()
+        subtitle: subtitle.clone()
+        kind: kind
+        max_stack: ms
+        max_damage: max_damage
+        fluid_tint: ft
+        is_subtype: is_subtype
+        in_creative: in_cr
+        tooltip_baked: is_subtype || kind == .Fluid
+        data_hidden: false
+        user_hidden: false
+        tag_off: 0u32
+        tag_len: 0u16
+        glint: glint
+    })
+    c.by_hash.insert(h, idx)
+    if !is_subtype && kind == .Item {
+        c.by_id28.insert(fold_id28(bh), bh)
+        c.by_id28.insert((bh & 0x0FFF_FFFFu64).to_u32(), bh)
+    }
+    idx
+}
+
+/// Looks up `entry_idx` for a stack hash (or folded `ResourceKey`), returning `NONE_U32` if absent.
+@budget(max_heap_allocs: 0)
+pub fn catalog_find(c: EmiCatalog, hash: u64) -> u32 {
+    if hash == 0u64 { return NONE_U32 }
+    if c.by_hash.lookup(hash) is .Some(i) { return i }
+    let id28: u32 = ((hash >> 32u64) & 0x0FFF_FFFFu64).to_u32()
+    if id28 != 0u32 && (hash >> 60u64) == 0u64 {
+        if c.by_id28.lookup(id28) is .Some(bh) {
+            if c.by_hash.lookup(bh) is .Some(i) { return i }
+        }
+    }
+    NONE_U32
+}
+
+/// Resolves a `marrow.StackHandle` to its canonical `base_hash` (or `0` when empty/unknown).
+@budget(max_heap_allocs: 0)
+pub fn catalog_resolve_handle(c: EmiCatalog, h: marrow.StackHandle) -> u64 {
+    if h.key.bits == 0u64 || h.amount <= 0i64 { return 0u64 }
+    let idx: u32 = catalog_find(c, h.key.bits)
+    if idx != NONE_U32 { return c.entries[idx.to_u64()].base_hash }
+    h.key.bits
+}
+
+/// Loads a `VCAT` v1 binary snapshot into `c`. Returns number of entries parsed.
+pub fn catalog_load_vcat(mut c: EmiCatalog, raw: [u8]) -> u32 {
+    let total: u64 = raw.len()
+    if total < CAT_VCAT_HDR { return 0u32 }
+    if wire.get_u32_le(raw, 0u64) != CAT_VCAT_MAGIC { return 0u32 }
+    if wire.get_u16_le(raw, 4u64) != CAT_VCAT_VERSION { return 0u32 }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let decl: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+    if decl != total { return 0u32 }
+    let pos: u64 = CAT_VCAT_HDR
+    let added: u32 = 0u32
+    for _ in 0u32..count {
+        if pos + CAT_VCAT_ENTRY > total { break }
+        let kind_b: u8 = raw[pos]
+        let ms: u8 = raw[pos + 1u64]
+        let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        let nm_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
+        let tb_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
+        let max_dmg: u32 = wire.get_u32_le(raw, pos + 8u64)
+        pos += CAT_VCAT_ENTRY
+        if pos + id_len + nm_len + tb_len > total { break }
+        let id_s: str = std.text.from_utf8_slice(raw[pos..(pos + id_len)]) ?? ""
+        let nm_s: str = std.text.from_utf8_slice(raw[(pos + id_len)..(pos + id_len + nm_len)]) ?? ""
+        let tb_s: str = std.text.from_utf8_slice(raw[(pos + id_len + nm_len)..(pos + id_len + nm_len + tb_len)]) ?? ""
+        pos += id_len + nm_len + tb_len
+        if id_s.is_empty() || id_s == "minecraft:air" || id_s == "minecraft:empty" { continue }
+        let kind: StackKind = if kind_b == 1u8 { .Fluid } else { .Item }
+        let _ = catalog_upsert(mut c, id_s, id_s, nm_s, tb_s, kind, ms.to_u16(), max_dmg, "", "", false, false)
+        added += 1u32
+    }
+    c.vcat_loaded = added > 0u32
+    added
+}
+
+/// Loads modded `ItemExtras` (`fuel_burn_ticks`, `compost_chance_bps`, `craft_remainder`, `repair_id`) from `MCNT`.
+pub fn catalog_load_mcnt_extras(mut c: EmiCatalog, raw: [u8]) -> u32 {
+    if raw.is_empty() { return 0u32 }
+    let .Ok(view) = content.ContentPackView.open_fast(raw) else { return 0u32 }
+    if content.ContentPackView.item_extras_count(view) == 0u32 { return 0u32 }
+    let added: u32 = 0u32
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].is_subtype || c.entries[i].kind != .Item { continue }
+        if c.entries[i].ns == "minecraft" { continue }
+        let bh: u64 = c.entries[i].base_hash
+        if content.find_index(raw, 1u64, bh) is .Some(item_idx) {
+            if content.ContentPackView.item_extras(view, raw, item_idx) is .Some(ent) {
+                let ex: content.ItemExtras = content.ContentPackView.decode_item_extras(view, raw, ent)
+                if ex.fuel_burn_ticks > 0u32 || ex.compost_chance_bps > 0u16
+                    || !ex.craft_remainder.is_empty() || !ex.repair_id.is_empty() {
+                    c.mod_extras.insert(bh, ModItemExtra {
+                        fuel_ticks: ex.fuel_burn_ticks
+                        compost_bps: ex.compost_chance_bps
+                        craft_remainder: ex.craft_remainder.clone()
+                        repair_spec: ex.repair_id.clone()
+                    })
+                    added += 1u32
+                }
+            }
+        }
+    }
+    added
+}
+
+/// Returns the crafting remainder `entry_idx` for `entry_idx`, or `NONE_U32`.
+pub fn catalog_remainder_of(c: EmiCatalog, entry_idx: u32) -> u32 {
+    if entry_idx.to_u64() >= c.entries.len() { return NONE_U32 }
+    let bh: u64 = c.entries[entry_idx.to_u64()].base_hash
+    if c.mod_extras.get_view(bh) is .Some(ex) {
+        if !ex.craft_remainder.is_empty() {
+            return catalog_find(c, prim.id_hash_full(ex.craft_remainder))
+        }
+    }
+    let vr: str = vanilla_craft_remainder(c.entries[entry_idx.to_u64()].base_id)
+    if vr.is_empty() { NONE_U32 } else { catalog_find(c, prim.id_hash_full(vr)) }
+}
+
+/// Expands component-bearing vanilla subtypes (potions, splash, lingering, tipped arrows,
+/// enchanted books, suspicious stews, colored shields, firework rockets & stars).
+pub fn catalog_expand_subtypes(mut c: EmiCatalog) {
+    // 1. Potions, splash potions, lingering potions, tipped arrows.
+    let has_pot: bool = catalog_find(c, prim.id_hash_full("minecraft:potion")) != NONE_U32
+    if has_pot {
+        let pots: Vec<str> = Vec.with_capacity<str>(c.potions.len())
+        for i in 0u64..c.potions.len() { pots.push(c.potions[i].clone()) }
+        if pots.is_empty() {
+            pots.push("minecraft:water")
+            pots.push("minecraft:awkward")
+            pots.push("minecraft:mundane")
+            pots.push("minecraft:thick")
+        }
+        for i in 0u64..pots.len() {
+            let pid: str = pots[i].clone()
+            let (pns, ppath): (str, str) = split_id(pid)
+            if pns != "minecraft" || ppath.is_empty() { continue }
+            let (label, sub): (str, str) = cat_potion_label(ppath)
+            let snbt: str = "{\"minecraft:potion_contents\":{\"potion\":\"$pid\"}}"
+            let p_name: str = if ppath == "water" { "Water Bottle" }
+                else if ppath == "awkward" { "Awkward Potion" }
+                else if ppath == "mundane" { "Mundane Potion" }
+                else if ppath == "thick" { "Thick Potion" }
+                else { "Potion of $label" }
+            let sp_name: str = if ppath == "water" { "Splash Water Bottle" }
+                else if ppath == "awkward" { "Awkward Splash Potion" }
+                else if ppath == "mundane" { "Mundane Splash Potion" }
+                else if ppath == "thick" { "Thick Splash Potion" }
+                else { "Splash Potion of $label" }
+            let lp_name: str = if ppath == "water" { "Lingering Water Bottle" }
+                else if ppath == "awkward" { "Awkward Lingering Potion" }
+                else if ppath == "mundane" { "Mundane Lingering Potion" }
+                else if ppath == "thick" { "Thick Lingering Potion" }
+                else { "Lingering Potion of $label" }
+            let _ = catalog_upsert(mut c, "minecraft:potion/$ppath", "minecraft:potion", p_name, "minecraft:food_and_drinks", .Item, 1u16, 0u32, snbt, sub, true, false)
+            let _ = catalog_upsert(mut c, "minecraft:splash_potion/$ppath", "minecraft:splash_potion", sp_name, "minecraft:food_and_drinks", .Item, 1u16, 0u32, snbt, sub, true, false)
+            let _ = catalog_upsert(mut c, "minecraft:lingering_potion/$ppath", "minecraft:lingering_potion", lp_name, "minecraft:food_and_drinks", .Item, 1u16, 0u32, snbt, sub, true, false)
+            if ppath != "water" && ppath != "awkward" && ppath != "mundane" && ppath != "thick" {
+                let _ = catalog_upsert(mut c, "minecraft:tipped_arrow/$ppath", "minecraft:tipped_arrow", "Arrow of $label", "minecraft:combat", .Item, 64u16, 0u32, snbt, sub, true, false)
+            }
+        }
+    }
+    // 2. Enchanted books (from live synced `data/*/enchantment/*.json`).
+    if catalog_find(c, prim.id_hash_full("minecraft:enchanted_book")) != NONE_U32 {
+        let en: u64 = c.enchantments.len()
+        for i in 0u64..en {
+            let eid: str = c.enchantments[i].0.clone()
+            let max_l: u32 = c.enchantments[i].1
+            let ename: str = c.enchantments[i].4.clone()
+            let (_, epath): (str, str) = split_id(eid)
+            let lim: u32 = if max_l == 0u32 { 1u32 } else if max_l > 10u32 { 10u32 } else { max_l }
+            for lvl in 1u32..=lim {
+                let disp_e: str = if lim == 1u32 { ename.clone() } else { "$ename ${roman_level(lvl)}" }
+                let snbt: str = "{\"minecraft:stored_enchantments\":{\"$eid\":$lvl}}"
+                let _ = catalog_upsert(mut c, "minecraft:enchanted_book/$epath/$lvl", "minecraft:enchanted_book", "Enchanted Book", "minecraft:ingredients", .Item, 1u16, 0u32, snbt, disp_e, true, true)
+            }
+        }
+    }
+    // 3. Suspicious stews.
+    if catalog_find(c, prim.id_hash_full("minecraft:suspicious_stew")) != NONE_U32 {
+        let specs: Vec<(str, str, u32)> = suspicious_stew_specs()
+        for i in 0u64..specs.len() {
+            let eff: str = specs[i].1.clone()
+            let dur: u32 = specs[i].2
+            let snbt: str = "{\"minecraft:suspicious_stew_effects\":[{\"id\":\"minecraft:$eff\",\"duration\":$dur}]}"
+            let sub: str = "${title_case_path(eff)} (${dur / 20u32}s)"
+            let _ = catalog_upsert(mut c, "minecraft:suspicious_stew/$eff", "minecraft:suspicious_stew", "Suspicious Stew", "minecraft:food_and_drinks", .Item, 1u16, 0u32, snbt, sub, true, false)
+        }
+    }
+    // 4. Firework rockets (flight 1..3) and colored shields.
+    if catalog_find(c, prim.id_hash_full("minecraft:firework_rocket")) != NONE_U32 {
+        for fl in 1u32..=3u32 {
+            let snbt: str = "{\"minecraft:fireworks\":{\"flight_duration\":${fl}b}}"
+            let _ = catalog_upsert(mut c, "minecraft:firework_rocket/flight_$fl", "minecraft:firework_rocket", "Firework Rocket", "minecraft:combat", .Item, 64u16, 0u32, snbt, "Flight Duration: $fl", true, false)
+        }
+    }
+    if catalog_find(c, prim.id_hash_full("minecraft:shield")) != NONE_U32 {
+        let dyes: Vec<str> = dye_color_names()
+        for i in 0u64..dyes.len() {
+            let d: str = dyes[i].clone()
+            let snbt: str = "{\"minecraft:base_color\":\"$d\"}"
+            let _ = catalog_upsert(mut c, "minecraft:shield/$d", "minecraft:shield", "${title_case_path(d)} Shield", "minecraft:combat", .Item, 1u16, 336u32, snbt, "", true, false)
+        }
+    }
+}
+
+priv fn cat_potion_label(path: str) -> (str, str) {
+    if path.starts_with("long_") {
+        let base: str = path[5u64..path.len()].clone()
+        return (title_case_path(base), "Extended")
+    }
+    if path.starts_with("strong_") {
+        let base: str = path[7u64..path.len()].clone()
+        return (title_case_path(base), "II (Strong)")
+    }
+    (title_case_path(path), "")
+}
+
+/// Registers or retrieves a named tag index in `c.tags`.
+pub fn catalog_ensure_tag(mut c: EmiCatalog, id: str, kind: u8) -> u32 {
+    let h: u64 = prim.id_hash_full(id)
+    if kind == marrow.TAG_KIND_BLOCK {
+        if c.block_tag_by_hash.lookup(h) is .Some(i) { return i }
+    } else {
+        if c.tag_by_hash.lookup(h) is .Some(i) { return i }
+    }
+    let idx: u32 = c.tags.len().to_u32()
+    let excl: bool = c.excluded_tags.contains(h)
+    c.tags.push(EmiTag {
+        id: id.clone()
+        id_lower: ascii_lower(id)
+        hash: h
+        kind: kind
+        excluded: excl
+        members: Vec.new<u32>()
+    })
+    if kind == marrow.TAG_KIND_BLOCK {
+        c.block_tag_by_hash.insert(h, idx)
+    } else {
+        c.tag_by_hash.insert(h, idx)
+    }
+    idx
+}
+
+/// Adds a member `entry_idx` to tag `tag_idx` (deduplicated).
+pub fn catalog_tag_add_member(mut c: EmiCatalog, tag_idx: u32, entry_idx: u32) {
+    if tag_idx.to_u64() >= c.tags.len() || entry_idx.to_u64() >= c.entries.len() { return }
+    let tu: u64 = tag_idx.to_u64()
+    if !c.tags[tu].members.contains(entry_idx) {
+        c.tags[tu].members.push(entry_idx)
+    }
+}
+
+/// Populates tag names from a newline-delimited `Data.tag_ids` buffer.
+pub fn catalog_load_tag_names(mut c: EmiCatalog, kind: u8, raw: [u8]) -> u32 {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let added: u32 = 0u32
+    while i < n {
+        let s: u64 = i
+        while i < n && raw[i] != 10u8 && raw[i] != 13u8 { i += 1u64 }
+        if i > s {
+            let line: str = std.text.from_utf8_slice(raw[s..i]) ?? ""
+            if is_valid_id(line) {
+                let _ = catalog_ensure_tag(mut c, line, kind)
+                added += 1u32
+            }
+        }
+        while i < n && (raw[i] == 10u8 || raw[i] == 13u8) { i += 1u64 }
+    }
+    added
+}
+
+/// Loads tag memberships from an `MTAG` v1 blob (using already-registered tag names).
+pub fn catalog_load_mtag(mut c: EmiCatalog, raw: [u8]) -> u32 {
+    let n: u64 = raw.len()
+    if n < CAT_MTAG_HDR { return 0u32 }
+    if wire.get_u32_le(raw, 0u64) != CAT_MTAG_MAGIC || wire.get_u32_le(raw, 4u64) != CAT_MTAG_VERSION {
+        return 0u32
+    }
+    let tag_n: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    let mem_n: u64 = wire.get_u32_le(raw, 12u64).to_u64()
+    let avail: u64 = n - CAT_MTAG_HDR
+    if tag_n > avail / CAT_MTAG_DEF { return 0u32 }
+    let defs_bytes: u64 = tag_n * CAT_MTAG_DEF
+    if mem_n > (avail - defs_bytes) / 8u64 { return 0u32 }
+    let mem_base: u64 = CAT_MTAG_HDR + defs_bytes
+    // MTAG v1 header offsets: 16=block_start, 20=item_start, 24=fluid_start, 28=entity_start (or end).
+    let b_start: u64 = wire.get_u32_le(raw, 16u64).to_u64()
+    let i_start: u64 = wire.get_u32_le(raw, 20u64).to_u64()
+    let f_start: u64 = wire.get_u32_le(raw, 24u64).to_u64()
+    let e_start: u64 = wire.get_u32_le(raw, 28u64).to_u64()
+    let end: u64 = if e_start > 0u64 && e_start <= tag_n { e_start } else { tag_n }
+    let start: u64 = if b_start <= end { b_start } else { 0u64 }
+    let links: u32 = 0u32
+    let i: u64 = start
+    while i < end {
+        let off: u64 = CAT_MTAG_HDR + i * CAT_MTAG_DEF
+        let thash: u64 = wire.get_u64_le(raw, off)
+        let m_off: u64 = wire.get_u32_le(raw, off + 8u64).to_u64()
+        let m_len: u64 = wire.get_u32_le(raw, off + 12u64).to_u64()
+        if m_off > mem_n || m_len > mem_n - m_off { break }
+        let kind: u8 = if i_start > 0u64 && i < i_start { marrow.TAG_KIND_BLOCK }
+            else if f_start > 0u64 && i >= f_start { marrow.TAG_KIND_FLUID }
+            else { marrow.TAG_KIND_ITEM }
+        let ti_opt: Option<u32> = if kind == marrow.TAG_KIND_BLOCK {
+            c.block_tag_by_hash.lookup(thash)
+        } else {
+            c.tag_by_hash.lookup(thash)
+        }
+        if ti_opt is .Some(ti) {
+            for mi in 0u64..m_len {
+                let mh: u64 = wire.get_u64_le(raw, mem_base + (m_off + mi) * 8u64)
+                let ei: u32 = catalog_find(c, mh)
+                if ei != NONE_U32 {
+                    catalog_tag_add_member(mut c, ti, ei)
+                    links += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+    if links > 0u32 { c.tags_loaded = true }
+    links
+}
+
+/// Rebuilds the per-entry CSR tag pool, applies aliases/exclusions/hidden flags, and computes `index_order`.
+pub fn catalog_rebuild_index(mut c: EmiCatalog, src: IndexSource, edit_mode: bool, persist: EmiPersistentData) {
+    let en: u64 = c.entries.len()
+    // Refresh mod_lower and tag exclusion flags.
+    for i in 0u64..c.tags.len() {
+        c.tags[i].excluded = c.excluded_tags.contains(c.tags[i].hash)
+    }
+    // Build CSR entry -> tag indices (for item and fluid tags, not duplicate block tags).
+    let counts: Vec<u32> = Vec.filled<u32>(en, 0u32)
+    for ti in 0u64..c.tags.len() {
+        if c.tags[ti].kind == marrow.TAG_KIND_BLOCK { continue }
+        for mi in 0u64..c.tags[ti].members.len() {
+            let ei: u64 = c.tags[ti].members[mi].to_u64()
+            if ei < en && counts[ei] < 60000u32 { counts[ei] += 1u32 }
+        }
+    }
+    let total_links: u64 = 0u64
+    let cursor: Vec<u32> = Vec.filled<u32>(en, 0u32)
+    for ei in 0u64..en {
+        c.entries[ei].tag_off = total_links.to_u32()
+        c.entries[ei].tag_len = counts[ei].to_u16()
+        cursor[ei] = total_links.to_u32()
+        total_links += counts[ei].to_u64()
+        c.entries[ei].mod_lower = ascii_lower(catalog_mod_name(c, c.entries[ei].ns))
+        c.entries[ei].alias_lower = ""
+    }
+    c.entry_tag_pool = Vec.filled<u32>(total_links, 0u32)
+    for ti in 0u64..c.tags.len() {
+        if c.tags[ti].kind == marrow.TAG_KIND_BLOCK { continue }
+        for mi in 0u64..c.tags[ti].members.len() {
+            let ei: u64 = c.tags[ti].members[mi].to_u64()
+            if ei < en {
+                let p: u64 = cursor[ei].to_u64()
+                if p < total_links {
+                    c.entry_tag_pool[p] = ti.to_u32()
+                    cursor[ei] += 1u32
+                }
+            }
+        }
+    }
+    // Propagate base-item tags to subtypes (e.g. potions inherit #minecraft:brewing_potion_inputs).
+    for ei in 0u64..en {
+        if c.entries[ei].is_subtype && c.entries[ei].tag_len == 0u16 {
+            let bi: u32 = catalog_find(c, c.entries[ei].base_hash)
+            if bi != NONE_U32 && bi.to_u64() < en {
+                c.entries[ei].tag_off = c.entries[bi.to_u64()].tag_off
+                c.entries[ei].tag_len = c.entries[bi.to_u64()].tag_len
+            }
+        }
+    }
+    // Apply pending aliases.
+    for ai in 0u64..c.pending_aliases.len() {
+        let sid: str = c.pending_aliases[ai].0.clone()
+        let txt: str = ascii_lower(c.pending_aliases[ai].1)
+        if txt.is_empty() { continue }
+        if sid.starts_with("#") {
+            let th: u64 = prim.id_hash_full(sid[1u64..sid.len()])
+            if c.tag_by_hash.lookup(th) is .Some(ti) {
+                for mi in 0u64..c.tags[ti.to_u64()].members.len() {
+                    let ei: u64 = c.tags[ti.to_u64()].members[mi].to_u64()
+                    if ei < en {
+                        if !c.entries[ei].alias_lower.is_empty() { c.entries[ei].alias_lower.push(" ") }
+                        c.entries[ei].alias_lower.push(txt)
+                    }
+                }
+            }
+        } else {
+            let ei: u32 = catalog_find(c, prim.id_hash_full(sid))
+            if ei != NONE_U32 {
+                let u: u64 = ei.to_u64()
+                if !c.entries[u].alias_lower.is_empty() { c.entries[u].alias_lower.push(" ") }
+                c.entries[u].alias_lower.push(txt)
+            }
+        }
+    }
+    // Compute hidden flags.
+    let hidden_tag_h: u64 = prim.id_hash_full("c:hidden_from_recipe_viewers")
+    let hidden_tag_idx: u32 = c.tag_by_hash.lookup(hidden_tag_h) ?? NONE_U32
+    let user_hs: Set<u64> = Set.new<u64>()
+    for i in 0u64..persist.hidden_stacks.len() {
+        let _ = user_hs.insert(prim.id_hash_full(persist.hidden_stacks[i]))
+    }
+    let user_hi: Set<u64> = Set.new<u64>()
+    for i in 0u64..persist.hidden_ids.len() {
+        let _ = user_hi.insert(prim.id_hash_full(persist.hidden_ids[i]))
+    }
+    for ei in 0u64..en {
+        let h: u64 = c.entries[ei].hash
+        let bh: u64 = c.entries[ei].base_hash
+        let dh: bool = c.api_hidden.contains(h) || c.api_hidden.contains(bh)
+            || c.index_removed.contains(h) || c.index_removed.contains(bh)
+        if !dh && hidden_tag_idx != NONE_U32 {
+            if c.tags[hidden_tag_idx.to_u64()].members.contains(ei.to_u32()) {
+                dh = true
+            }
+        }
+        if !dh {
+            for fi in 0u64..c.index_filters.len() {
+                if c.index_filters[fi].2 {
+                    if regex_find(c.index_filters[fi].1, c.entries[ei].id) {
+                        dh = true
+                        break
+                    }
+                } else if c.index_filters[fi].0 == c.entries[ei].id {
+                    dh = true
+                    break
+                }
+            }
+        }
+        // Hide bare uncraftable potion/enchanted_book shells when subtypes exist.
+        if !dh && !c.entries[ei].is_subtype {
+            let bid: str = c.entries[ei].base_id.clone()
+            if (bid == "minecraft:potion" || bid == "minecraft:splash_potion" || bid == "minecraft:lingering_potion")
+                && c.by_hash.contains(prim.id_hash_full("$bid/water")) {
+                dh = true
+            } else if bid == "minecraft:enchanted_book" && !c.enchantments.is_empty() {
+                dh = true
+            } else if bid == "minecraft:tipped_arrow" && c.potions.len() > 4u64 {
+                dh = true
+            }
+        }
+        c.entries[ei].data_hidden = dh
+        c.entries[ei].user_hidden = user_hs.contains(h) || user_hi.contains(bh)
+    }
+    // Build `index_order` (vanilla items first, then modded items grouped by namespace, then fluids).
+    c.index_order.clear()
+    if !c.index_disabled {
+        for pass in 0u32..3u32 {
+            for ei in 0u64..en {
+                let is_fl: bool = c.entries[ei].kind == .Fluid
+                let is_mc: bool = c.entries[ei].ns == "minecraft"
+                let want_pass: bool = if pass == 0u32 { !is_fl && is_mc }
+                    else if pass == 1u32 { !is_fl && !is_mc }
+                    else { is_fl }
+                if !want_pass { continue }
+                if c.entries[ei].data_hidden { continue }
+                if c.entries[ei].user_hidden && !edit_mode { continue }
+                if src == .Creative && !c.entries[ei].in_creative { continue }
+                if src == .CreativePlusRegistered && !c.entries[ei].in_creative { continue }
+                c.index_order.push(ei.to_u32())
+            }
+        }
+        if src == .CreativePlusRegistered {
+            for ei in 0u64..en {
+                if c.entries[ei].data_hidden || c.entries[ei].in_creative { continue }
+                if c.entries[ei].user_hidden && !edit_mode { continue }
+                c.index_order.push(ei.to_u32())
+            }
+        }
+    }
+    // Apply explicit `index/stacks` additions.
+    for ai in 0u64..c.index_added.len() {
+        let ei: u32 = catalog_find(c, prim.id_hash_full(c.index_added[ai].0))
+        if ei == NONE_U32 || c.index_order.contains(ei) { continue }
+        let after_id: str = c.index_added[ai].1.clone()
+        let after_ei: u32 = if after_id.is_empty() { NONE_U32 } else { catalog_find(c, prim.id_hash_full(after_id)) }
+        if after_ei == NONE_U32 {
+            c.index_order.push(ei)
+        } else {
+            let pos: u64 = c.index_order.len()
+            for k in 0u64..c.index_order.len() {
+                if c.index_order[k] == after_ei {
+                    pos = k + 1u64
+                    break
+                }
+            }
+            let next: Vec<u32> = Vec.with_capacity<u32>(c.index_order.len() + 1u64)
+            for k in 0u64..pos { next.push(c.index_order[k]) }
+            next.push(ei)
+            for k in pos..c.index_order.len() { next.push(c.index_order[k]) }
+            c.index_order = move next
+        }
+    }
+}
+
+/// Parses an EMI serialized stack string (e.g. `"item:minecraft:stone"`, `"fluid:minecraft:water"`, `"#item:minecraft:planks"`).
+pub fn parse_emi_stack_spec(raw: str) -> str {
+    if raw.starts_with("item:") { return raw[5u64..raw.len()].clone() }
+    if raw.starts_with("fluid:") { return raw[6u64..raw.len()].clone() }
+    if raw.starts_with("#item:") { return "#${raw[6u64..raw.len()]}" }
+    if raw.starts_with("#fluid:") { return "#${raw[7u64..raw.len()]}" }
+    if raw.starts_with("tag:item:") { return "#${raw[9u64..raw.len()]}" }
+    if raw.starts_with("tag:fluid:") { return "#${raw[10u64..raw.len()]}" }
+    raw.clone()
+}
+
+/// Applies one `assets/emi/tag/exclusions/*.json` document.
+pub fn catalog_apply_tag_exclusions(mut c: EmiCatalog, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    let keys: [str; 3] = ["exclusions", "item", "fluid"]
+    for ki in 0u64..3u64 {
+        let arr: u32 = j_get(doc, 0u32, keys[ki])
+        if j_kind(doc, arr) == .Arr {
+            for i in 0u32..j_len(doc, arr) {
+                let s: str = j_str(doc, j_at(doc, arr, i))
+                if !s.is_empty() { let _ = c.excluded_tags.insert(prim.id_hash_full(s)) }
+            }
+        }
+    }
+}
+
+/// Applies one `assets/emi/aliases/*.json` document (resolving translation keys via `localize_fn` when available).
+pub fn catalog_apply_aliases(mut c: EmiCatalog, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    let arr: u32 = j_get(doc, 0u32, "aliases")
+    if j_kind(doc, arr) != .Arr { return }
+    for i in 0u32..j_len(doc, arr) {
+        let obj: u32 = j_at(doc, arr, i)
+        if j_kind(doc, obj) != .Obj { continue }
+        let sn: u32 = j_get(doc, obj, "stacks")
+        let tn: u32 = j_get(doc, obj, "text")
+        let stacks: Vec<str> = cat_str_or_arr(doc, sn)
+        let texts: Vec<str> = cat_str_or_arr(doc, tn)
+        for si in 0u64..stacks.len() {
+            let spec: str = parse_emi_stack_spec(stacks[si])
+            for ti in 0u64..texts.len() {
+                let key: str = texts[ti].clone()
+                if key == "alias.emi.workbench" {
+                    c.pending_aliases.push((spec.clone(), "workbench"))
+                } else {
+                    c.pending_aliases.push((spec.clone(), key))
+                }
+            }
+        }
+    }
+}
+
+/// Applies one `assets/emi/category/properties/*.json` document.
+pub fn catalog_apply_cat_props(mut c: EmiCatalog, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    if j_kind(doc, 0u32) != .Obj { return }
+    for i in 0u32..j_len(doc, 0u32) {
+        let (k, vn): (str, u32) = j_pair(doc, 0u32, i)
+        if j_kind(doc, vn) != .Obj || k.is_empty() { continue }
+        let h: u64 = prim.id_hash_full(k)
+        let ov: CatPropOverride = CatPropOverride {
+            has_order: false, order: 0i32, has_sort: false, sort: .None, icon_id: ""
+        }
+        let on: u32 = j_get(doc, vn, "order")
+        if j_kind(doc, on) == .Num {
+            ov.has_order = true
+            ov.order = clamp_i32(j_i64(doc, on, 0i64).to_i32(), -100000i32, 100000i32)
+        }
+        let ss: str = j_get_str(doc, vn, "sort")
+        if !ss.is_empty() {
+            ov.has_sort = true
+            ov.sort = if ss == "input_then_output" { .InputThenOutput }
+                else if ss == "output_then_input" { .OutputThenInput }
+                else if ss == "identifier" { .Identifier }
+                else { .None }
+        }
+        let ic: u32 = j_get(doc, vn, "icon")
+        if j_kind(doc, ic) == .Obj {
+            let st: str = j_get_str(doc, ic, "stack")
+            if !st.is_empty() { ov.icon_id = parse_emi_stack_spec(st) }
+        }
+        c.cat_props.insert(h, move ov)
+    }
+}
+
+/// Applies one `assets/emi/recipe/filters/*.json` document.
+pub fn catalog_apply_recipe_filters(mut c: EmiCatalog, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    let arr: u32 = j_get(doc, 0u32, "filters")
+    if j_kind(doc, arr) != .Arr { return }
+    for i in 0u32..j_len(doc, arr) {
+        let obj: u32 = j_at(doc, arr, i)
+        if j_kind(doc, obj) != .Obj { continue }
+        let ids: str = j_get_str(doc, obj, "id")
+        let cs: str = j_get_str(doc, obj, "category")
+        if ids.is_empty() && cs.is_empty() { continue }
+        let (ie, irx, ihr): (str, EmiRegex, bool) = cat_parse_pat(ids)
+        let (ce, crx, chr): (str, EmiRegex, bool) = cat_parse_pat(cs)
+        c.recipe_filters.push(RecipeFilterRule {
+            id_exact: move ie, id_rx: move irx, has_id_rx: ihr,
+            cat_exact: move ce, cat_rx: move crx, has_cat_rx: chr,
+        })
+    }
+}
+
+/// Applies one `assets/emi/index/stacks/*.json` document.
+pub fn catalog_apply_index_stacks(mut c: EmiCatalog, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    if j_get_bool(doc, 0u32, "disable", false) { c.index_disabled = true }
+    let ad: u32 = j_get(doc, 0u32, "added")
+    if j_kind(doc, ad) == .Arr {
+        for i in 0u32..j_len(doc, ad) {
+            let obj: u32 = j_at(doc, ad, i)
+            let s: str = parse_emi_stack_spec(j_get_str(doc, obj, "stack"))
+            let a: str = parse_emi_stack_spec(j_get_str(doc, obj, "after"))
+            if !s.is_empty() { c.index_added.push((move s, move a)) }
+        }
+    }
+    let rm: u32 = j_get(doc, 0u32, "removed")
+    if j_kind(doc, rm) == .Arr {
+        for i in 0u32..j_len(doc, rm) {
+            let s: str = parse_emi_stack_spec(j_str(doc, j_at(doc, rm, i)))
+            if !s.is_empty() { let _ = c.index_removed.insert(prim.id_hash_full(s)) }
+        }
+    }
+    let fl: u32 = j_get(doc, 0u32, "filters")
+    if j_kind(doc, fl) == .Arr {
+        for i in 0u32..j_len(doc, fl) {
+            let s: str = j_str(doc, j_at(doc, fl, i))
+            if !s.is_empty() {
+                c.index_filters.push(cat_parse_pat(s))
+            }
+        }
+    }
+}
+
+/// Applies one `assets/emi/recipe/defaults/*.json` document.
+pub fn catalog_apply_recipe_defaults(mut c: EmiCatalog, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    let ad: u32 = j_get(doc, 0u32, "added")
+    if j_kind(doc, ad) == .Arr {
+        for i in 0u32..j_len(doc, ad) {
+            let s: str = j_str(doc, j_at(doc, ad, i))
+            if !s.is_empty() { c.default_recipe_ids.push(move s) }
+        }
+    }
+}
+
+priv fn cat_parse_pat(s: str) -> (str, EmiRegex, bool) {
+    if s.len() >= 2u64 && s.starts_with("/") && s.ends_with("/") {
+        let inner: str = s[1u64..(s.len() - 1u64)].clone()
+        return ("", regex_compile(inner, false), true)
+    }
+    (s.clone(), regex_invalid(), false)
+}
+
+priv fn cat_str_or_arr(doc: JDoc, node: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let k: JKind = j_kind(doc, node)
+    if k == .Str {
+        let s: str = j_str(doc, node)
+        if !s.is_empty() { out.push(move s) }
+    } else if k == .Arr {
+        for i in 0u32..j_len(doc, node) {
+            let el: u32 = j_at(doc, node, i)
+            if j_kind(doc, el) == .Str {
+                let s: str = j_str(doc, el)
+                if !s.is_empty() { out.push(move s) }
+            } else if j_kind(doc, el) == .Obj {
+                let s: str = j_get_str(doc, el, "id")
+                if !s.is_empty() { out.push(move s) }
+            }
+        }
+    } else if k == .Obj {
+        let s: str = j_get_str(doc, node, "id")
+        if !s.is_empty() { out.push(move s) }
+    }
+    out
+}
+
+/// Flat CSR recipe store and inverted lookup indices.
+pub struct EmiRecipeIndex {
+    /// Registered categories.
+    pub categories: Vec<EmiCategory>
+    /// `cat_id_hash -> cat_idx`.
+    pub cat_by_hash: Map<u64, u32>
+    /// All active recipes.
+    pub recipes: Vec<EmiRecipe>
+    /// `recipe_id_hash -> recipe_idx`.
+    pub by_id: Map<u64, u32>
+    /// Pooled input `IngredientSlot`s.
+    pub in_pool: Vec<IngredientSlot>
+    /// Pooled output `OutputSlot`s.
+    pub out_pool: Vec<OutputSlot>
+    /// Pooled `entry_idx` alternatives referenced by `IngredientSlot`.
+    pub atom_pool: Vec<u32>
+    /// `entry_idx -> Vec<recipe_idx>` producing that entry.
+    pub by_output: Map<u32, Vec<u32>>
+    /// `entry_idx -> Vec<recipe_idx>` consuming/using that entry.
+    pub by_input: Map<u32, Vec<u32>>
+    /// `cat_idx -> Vec<recipe_idx>`.
+    pub by_cat: Vec<Vec<u32>>
+    /// `workstation_hash -> Vec<cat_idx>`.
+    pub by_workstation: Map<u64, Vec<u32>>
+    /// `tag_hash -> recipe_idx` for `emi:tag` recipes.
+    pub tag_recipe_by_hash: Map<u64, u32>
+    /// `recipe_id_hash -> mrcp_id` (for `tomsstorage` `JeiTransferC2sV2`).
+    pub mrcp_ids: Map<u64, u32>
+    /// Sorted category indices (by `order`, then `id`).
+    pub cat_order: Vec<u32>
+    /// Whether recipes are built and ready.
+    pub ready: bool
+}
+
+/// Creates an empty `EmiRecipeIndex`.
+pub fn recipe_index_new() -> EmiRecipeIndex {
+    EmiRecipeIndex {
+        categories: Vec.new<EmiCategory>()
+        cat_by_hash: Map.new<u64, u32>()
+        recipes: Vec.new<EmiRecipe>()
+        by_id: Map.new<u64, u32>()
+        in_pool: Vec.new<IngredientSlot>()
+        out_pool: Vec.new<OutputSlot>()
+        atom_pool: Vec.new<u32>()
+        by_output: Map.new<u32, Vec<u32>>()
+        by_input: Map.new<u32, Vec<u32>>()
+        by_cat: Vec.new<Vec<u32>>()
+        by_workstation: Map.new<u64, Vec<u32>>()
+        tag_recipe_by_hash: Map.new<u64, u32>()
+        mrcp_ids: Map.new<u64, u32>()
+        cat_order: Vec.new<u32>()
+        ready: false
+    }
+}
+
+/// Registers (or returns existing) category in `rx`.
+pub fn ridx_add_category(
+    mut rx: EmiRecipeIndex,
+    cat: EmiCatalog,
+    id: str,
+    title: str,
+    icon_id: str,
+    order0: i32,
+    sort0: CategorySort,
+    owner_slot: u32,
+) -> u32 {
+    let h: u64 = prim.id_hash_full(id)
+    if rx.cat_by_hash.lookup(h) is .Some(i) { return i }
+    let order: i32 = order0
+    let sort: CategorySort = sort0
+    let ic_id: str = icon_id.clone()
+    if cat.cat_props.get_view(h) is .Some(ov) {
+        if ov.has_order { order = ov.order }
+        if ov.has_sort { sort = ov.sort }
+        if !ov.icon_id.is_empty() { ic_id = ov.icon_id.clone() }
+    }
+    let ic_h: u64 = if ic_id.is_empty() { 0u64 } else { prim.id_hash_full(ic_id) }
+    let ic_e: u32 = catalog_find(cat, ic_h)
+    let idx: u32 = rx.categories.len().to_u32()
+    rx.categories.push(EmiCategory {
+        id: id.clone()
+        id_hash: h
+        title: title.clone()
+        icon_entry: ic_e
+        icon_hash: ic_h
+        order: order
+        sort: sort
+        workstations: Vec.new<u64>()
+        owner_slot: owner_slot
+    })
+    rx.cat_by_hash.insert(h, idx)
+    idx
+}
+
+/// Adds a workstation item ID to category `cat_idx`.
+pub fn ridx_add_workstation(mut rx: EmiRecipeIndex, cat_idx: u32, item_id: str) {
+    if cat_idx.to_u64() >= rx.categories.len() || item_id.is_empty() { return }
+    let h: u64 = prim.id_hash_full(item_id)
+    if !rx.categories[cat_idx.to_u64()].workstations.contains(h) {
+        rx.categories[cat_idx.to_u64()].workstations.push(h)
+    }
+}
+
+/// Registers all 17 built-in upstream EMI categories and their vanilla workstations.
+pub fn ridx_register_vanilla_categories(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
+    let c_craft: u32 = ridx_add_category(mut rx, cat, "minecraft:crafting", "Crafting", "minecraft:crafting_table", -1000i32, .OutputThenInput, NONE_U32)
+    let c_smelt: u32 = ridx_add_category(mut rx, cat, "minecraft:smelting", "Smelting", "minecraft:furnace", -950i32, .OutputThenInput, NONE_U32)
+    let c_blast: u32 = ridx_add_category(mut rx, cat, "minecraft:blasting", "Blasting", "minecraft:blast_furnace", -940i32, .OutputThenInput, NONE_U32)
+    let c_smoke: u32 = ridx_add_category(mut rx, cat, "minecraft:smoking", "Smoking", "minecraft:smoker", -930i32, .OutputThenInput, NONE_U32)
+    let c_camp: u32 = ridx_add_category(mut rx, cat, "minecraft:campfire_cooking", "Campfire Cooking", "minecraft:campfire", -920i32, .OutputThenInput, NONE_U32)
+    let c_stone: u32 = ridx_add_category(mut rx, cat, "minecraft:stonecutting", "Stonecutting", "minecraft:stonecutter", -800i32, .InputThenOutput, NONE_U32)
+    let c_smith: u32 = ridx_add_category(mut rx, cat, "minecraft:smithing", "Smithing", "minecraft:smithing_table", -750i32, .InputThenOutput, NONE_U32)
+    let c_anvil: u32 = ridx_add_category(mut rx, cat, "emi:anvil_repairing", "Anvil Repairing", "minecraft:anvil", -740i32, .None, NONE_U32)
+    let c_grind: u32 = ridx_add_category(mut rx, cat, "emi:grinding", "Grinding", "minecraft:grindstone", -730i32, .None, NONE_U32)
+    let c_brew: u32 = ridx_add_category(mut rx, cat, "minecraft:brewing", "Brewing", "minecraft:brewing_stand", -650i32, .None, NONE_U32)
+    let _c_world: u32 = ridx_add_category(mut rx, cat, "emi:world_interaction", "World Interaction", "minecraft:grass_block", -600i32, .None, NONE_U32)
+    let c_fuel: u32 = ridx_add_category(mut rx, cat, "emi:fuel", "Fuel", "minecraft:coal", 900i32, .None, NONE_U32)
+    let c_comp: u32 = ridx_add_category(mut rx, cat, "emi:composting", "Composting", "minecraft:composter", 910i32, .None, NONE_U32)
+    let _c_info: u32 = ridx_add_category(mut rx, cat, "emi:info", "Information", "minecraft:writable_book", 950i32, .None, NONE_U32)
+    let _c_tag: u32 = ridx_add_category(mut rx, cat, "emi:tag", "Tag", "minecraft:name_tag", 1000i32, .None, NONE_U32)
+    let _c_ing: u32 = ridx_add_category(mut rx, cat, "emi:ingredient", "Ingredient", "minecraft:compass", 1010i32, .None, NONE_U32)
+    let _c_res: u32 = ridx_add_category(mut rx, cat, "emi:resolution", "Resolution", "minecraft:compass", 1020i32, .None, NONE_U32)
+
+    ridx_add_workstation(mut rx, c_craft, "minecraft:crafting_table")
+    ridx_add_workstation(mut rx, c_craft, "minecraft:crafter")
+    ridx_add_workstation(mut rx, c_smelt, "minecraft:furnace")
+    ridx_add_workstation(mut rx, c_blast, "minecraft:blast_furnace")
+    ridx_add_workstation(mut rx, c_smoke, "minecraft:smoker")
+    ridx_add_workstation(mut rx, c_camp, "minecraft:campfire")
+    ridx_add_workstation(mut rx, c_camp, "minecraft:soul_campfire")
+    ridx_add_workstation(mut rx, c_stone, "minecraft:stonecutter")
+    ridx_add_workstation(mut rx, c_smith, "minecraft:smithing_table")
+    ridx_add_workstation(mut rx, c_anvil, "minecraft:anvil")
+    ridx_add_workstation(mut rx, c_anvil, "minecraft:chipped_anvil")
+    ridx_add_workstation(mut rx, c_anvil, "minecraft:damaged_anvil")
+    ridx_add_workstation(mut rx, c_grind, "minecraft:grindstone")
+    ridx_add_workstation(mut rx, c_brew, "minecraft:brewing_stand")
+    ridx_add_workstation(mut rx, c_fuel, "minecraft:furnace")
+    ridx_add_workstation(mut rx, c_fuel, "minecraft:blast_furnace")
+    ridx_add_workstation(mut rx, c_fuel, "minecraft:smoker")
+    ridx_add_workstation(mut rx, c_comp, "minecraft:composter")
+}
+
+/// Pushes an `IngredientSlot` for a single entry into `rx.atom_pool`.
+pub fn ridx_make_single_ing(mut rx: EmiRecipeIndex, cat: EmiCatalog, entry_idx: u32, amount: i64, catalyst: bool, slot_idx: u8) -> IngredientSlot {
+    if entry_idx == NONE_U32 {
+        return IngredientSlot { atom_off: 0u32, atom_len: 0u32, amount: 0i64, tag_hash: 0u64, remainder_entry: NONE_U32, chance_bps: 10000u16, catalyst: false, slot_idx: slot_idx }
+    }
+    let off: u32 = rx.atom_pool.len().to_u32()
+    rx.atom_pool.push(entry_idx)
+    let rem: u32 = if catalyst { entry_idx } else { catalog_remainder_of(cat, entry_idx) }
+    IngredientSlot {
+        atom_off: off
+        atom_len: 1u32
+        amount: if amount <= 0i64 { 1i64 } else { amount }
+        tag_hash: 0u64
+        remainder_entry: rem
+        chance_bps: if catalyst { 0u16 } else { 10000u16 }
+        catalyst: catalyst
+        slot_idx: slot_idx
+    }
+}
+
+/// Pushes an `IngredientSlot` for a list of alternative entries (optionally tagged).
+pub fn ridx_make_list_ing(mut rx: EmiRecipeIndex, cat: EmiCatalog, atoms: [u32], tag_hash: u64, amount: i64, catalyst: bool, slot_idx: u8) -> IngredientSlot {
+    if atoms.is_empty() {
+        return IngredientSlot { atom_off: 0u32, atom_len: 0u32, amount: 0i64, tag_hash: 0u64, remainder_entry: NONE_U32, chance_bps: 10000u16, catalyst: false, slot_idx: slot_idx }
+    }
+    let off: u32 = rx.atom_pool.len().to_u32()
+    for i in 0u64..atoms.len() { rx.atom_pool.push(atoms[i]) }
+    let rem: u32 = if catalyst { atoms[0u64] } else if atoms.len() == 1u64 { catalog_remainder_of(cat, atoms[0u64]) } else { NONE_U32 }
+    IngredientSlot {
+        atom_off: off
+        atom_len: atoms.len().to_u32()
+        amount: if amount <= 0i64 { 1i64 } else { amount }
+        tag_hash: tag_hash
+        remainder_entry: rem
+        chance_bps: if catalyst { 0u16 } else { 10000u16 }
+        catalyst: catalyst
+        slot_idx: slot_idx
+    }
+}
+
+/// Returns `true` if `recipe_id` in `cat_id` is blocked by `assets/emi/recipe/filters/*.json`.
+pub fn ridx_is_filtered(cat: EmiCatalog, recipe_id: str, cat_id: str) -> bool {
+    for i in 0u64..cat.recipe_filters.len() {
+        let id_ok: bool = if cat.recipe_filters[i].has_id_rx {
+            regex_find(cat.recipe_filters[i].id_rx, recipe_id)
+        } else if !cat.recipe_filters[i].id_exact.is_empty() {
+            cat.recipe_filters[i].id_exact == recipe_id
+        } else { true }
+        let cat_ok: bool = if cat.recipe_filters[i].has_cat_rx {
+            regex_find(cat.recipe_filters[i].cat_rx, cat_id)
+        } else if !cat.recipe_filters[i].cat_exact.is_empty() {
+            cat.recipe_filters[i].cat_exact == cat_id
+        } else { true }
+        if id_ok && cat_ok { return true }
+    }
+    false
+}
+
+/// Appends a recipe to `rx` (deduplicated by `id_hash`, honoring `recipe_filters`). Returns `recipe_idx` or `NONE_U32`.
+pub fn ridx_push_recipe(
+    mut rx: EmiRecipeIndex,
+    cat: EmiCatalog,
+    id: str,
+    cat_idx: u32,
+    kind: RecipeKind,
+    w: u8,
+    h: u8,
+    supports_tree: bool,
+    is_special: bool,
+    ins: [IngredientSlot],
+    outs: [OutputSlot],
+    aux_u32: u32,
+    aux_i32: i32,
+    tag_hash: u64,
+    note: str,
+    owner_slot: u32,
+) -> u32 {
+    if cat_idx.to_u64() >= rx.categories.len() || id.is_empty() { return NONE_U32 }
+    let rh: u64 = prim.id_hash_full(id)
+    if rx.by_id.contains(rh) { return NONE_U32 }
+    if ridx_is_filtered(cat, id, rx.categories[cat_idx.to_u64()].id) { return NONE_U32 }
+    let in_off: u32 = rx.in_pool.len().to_u32()
+    for i in 0u64..ins.len() { rx.in_pool.push(ins[i]) }
+    let out_off: u32 = rx.out_pool.len().to_u32()
+    for i in 0u64..outs.len() { rx.out_pool.push(outs[i]) }
+    let mrcp_id: u32 = rx.mrcp_ids.lookup(rh) ?? 0u32
+    let idx: u32 = rx.recipes.len().to_u32()
+    rx.recipes.push(EmiRecipe {
+        id: id.clone()
+        id_hash: rh
+        mrcp_id: mrcp_id
+        cat_idx: cat_idx
+        kind: kind
+        width: w
+        height: h
+        supports_tree: supports_tree
+        is_special: is_special
+        in_off: in_off
+        in_len: ins.len().to_u16()
+        out_off: out_off
+        out_len: outs.len().to_u16()
+        aux_u32: aux_u32
+        aux_i32: aux_i32
+        tag_hash: tag_hash
+        note: note.clone()
+        owner_slot: owner_slot
+    })
+    rx.by_id.insert(rh, idx)
+    idx
+}
+
+priv fn cat_map_push_unique(mut m: Map<u32, Vec<u32>>, k: u32, v: u32) {
+    if m.remove(k) is .Some(list0) {
+        let list: Vec<u32> = move list0
+        if list.is_empty() || list[list.len() - 1u64] != v {
+            list.push(v)
+        }
+        m.insert(k, move list)
+    } else {
+        m.insert(k, [v])
+    }
+}
+
+/// Rebuilds inverted `by_output`, `by_input`, `by_cat`, `by_workstation`, and `cat_order` indices.
+pub fn ridx_finalize(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
+    rx.by_output = Map.new<u32, Vec<u32>>()
+    rx.by_input = Map.new<u32, Vec<u32>>()
+    rx.by_workstation = Map.new<u64, Vec<u32>>()
+    rx.tag_recipe_by_hash = Map.new<u64, u32>()
+    rx.by_cat.clear()
+    let cn: u64 = rx.categories.len()
+    for ci in 0u64..cn {
+        rx.by_cat.push(Vec.new<u32>())
+        if rx.categories[ci].icon_entry == NONE_U32 && rx.categories[ci].icon_hash != 0u64 {
+            rx.categories[ci].icon_entry = catalog_find(cat, rx.categories[ci].icon_hash)
+        }
+        for wi in 0u64..rx.categories[ci].workstations.len() {
+            let wh: u64 = rx.categories[ci].workstations[wi]
+            if rx.by_workstation.remove(wh) is .Some(l0) {
+                let l: Vec<u32> = move l0
+                if !l.contains(ci.to_u32()) { l.push(ci.to_u32()) }
+                rx.by_workstation.insert(wh, move l)
+            } else {
+                rx.by_workstation.insert(wh, [ci.to_u32()])
+            }
+        }
+    }
+    // Sort categories by (order, id) via insertion sort (small N, typically 17..30).
+    rx.cat_order.clear()
+    for ci in 0u64..cn { rx.cat_order.push(ci.to_u32()) }
+    for i in 1u64..cn {
+        let key: u32 = rx.cat_order[i]
+        let ko: i32 = rx.categories[key.to_u64()].order
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: u32 = rx.cat_order[j - 1u64]
+            let po: i32 = rx.categories[prev.to_u64()].order
+            if po > ko || (po == ko && rx.categories[prev.to_u64()].id > rx.categories[key.to_u64()].id) {
+                rx.cat_order[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        rx.cat_order[j] = key
+    }
+    // Populate inverted indices.
+    let rn: u64 = rx.recipes.len()
+    for ri in 0u64..rn {
+        let r_u32: u32 = ri.to_u32()
+        let ci: u64 = rx.recipes[ri].cat_idx.to_u64()
+        if ci < cn { rx.by_cat[ci].push(r_u32) }
+        if rx.recipes[ri].kind == .Tag && rx.recipes[ri].tag_hash != 0u64 {
+            rx.tag_recipe_by_hash.insert(rx.recipes[ri].tag_hash, r_u32)
+        }
+        let oo: u64 = rx.recipes[ri].out_off.to_u64()
+        let ol: u64 = rx.recipes[ri].out_len.to_u64()
+        for oi in 0u64..ol {
+            let ei: u32 = rx.out_pool[oo + oi].entry_idx
+            if ei != NONE_U32 {
+                cat_map_push_unique(mut rx.by_output, ei, r_u32)
+            }
+        }
+        let io: u64 = rx.recipes[ri].in_off.to_u64()
+        let il: u64 = rx.recipes[ri].in_len.to_u64()
+        for ii in 0u64..il {
+            let sl: IngredientSlot = rx.in_pool[io + ii]
+            let ao: u64 = sl.atom_off.to_u64()
+            let al: u64 = sl.atom_len.to_u64()
+            for ai in 0u64..al {
+                let ei: u32 = rx.atom_pool[ao + ai]
+                if ei != NONE_U32 {
+                    cat_map_push_unique(mut rx.by_input, ei, r_u32)
+                }
+            }
+        }
+    }
+    rx.ready = true
+}
+
+/// Returns the currently-cycled `entry_idx` for `slot` at animation `cycle_step` (1 step/sec).
+@budget(max_heap_allocs: 0)
+pub fn ridx_slot_entry(rx: EmiRecipeIndex, slot: IngredientSlot, cycle_step: u64) -> u32 {
+    if slot.atom_len == 0u32 { return NONE_U32 }
+    let idx: u64 = slot.atom_off.to_u64() + (cycle_step % slot.atom_len.to_u64())
+    if idx >= rx.atom_pool.len() { NONE_U32 } else { rx.atom_pool[idx] }
+}
+
+/// Returns `true` when `slot` accepts `entry_idx` (or its `base_hash` for non-subtype-strict slots).
+@budget(max_heap_allocs: 0)
+pub fn ridx_slot_matches(rx: EmiRecipeIndex, slot: IngredientSlot, entry_idx: u32) -> bool {
+    if slot.atom_len == 0u32 || entry_idx == NONE_U32 { return false }
+    let ao: u64 = slot.atom_off.to_u64()
+    let al: u64 = slot.atom_len.to_u64()
+    let i: u64 = 0u64
+    while i < al {
+        if rx.atom_pool[ao + i] == entry_idx { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the tag display string `"#ns:path"` for `tag_hash`, or `""`.
+pub fn catalog_tag_label(cat: EmiCatalog, tag_hash: u64) -> str {
+    if tag_hash == 0u64 { return "" }
+    if cat.tag_by_hash.lookup(tag_hash) is .Some(ti) {
+        return "#${cat.tags[ti.to_u64()].id}"
+    }
+    if cat.block_tag_by_hash.lookup(tag_hash) is .Some(ti) {
+        return "#${cat.tags[ti.to_u64()].id}"
+    }
+    ""
+}

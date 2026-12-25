@@ -1,0 +1,1197 @@
+namespace emi
+
+// Shared constants, identifiers, colors, enums, and core data structures for EMI.
+
+/// Canonical Marrow mod ID and resource namespace.
+pub const MOD_ID: str = "emi"
+/// Cross-mod service identifier published via `Core.service_call`.
+pub const API_SERVICE_ID: str = "emi.api.v1"
+/// Wire version of the `emi.api.v1` cross-mod service.
+pub const API_VERSION: u8 = 1u8
+
+/// Client-to-server EMI network channel.
+pub const CHAN_C2S: str = "emi:c2s"
+/// Server-to-client EMI network channel.
+pub const CHAN_S2C: str = "emi:s2c"
+/// Shared Marrow recipe-transfer C2S channel (used by Tom's Simple Storage Crafting Terminal).
+pub const CHAN_RECIPE_TRANSFER: str = "marrow:recipe_transfer"
+/// Shared Marrow recipe-transfer result S2C channel.
+pub const CHAN_RECIPE_TRANSFER_RESULT: str = "marrow:jei_transfer_result"
+
+/// Host config key carrying lowercase hex of `VCAT` v1 catalog.
+pub const CFG_VCAT_HEX: str = "ui.vanilla_catalog_vcat_hex"
+/// Host config key carrying lowercase hex of `MRC2` v2 recipes.
+pub const CFG_MRC2_HEX: str = "ui.vanilla_recipes_mrc2_hex"
+/// Host config key carrying lowercase hex of `MTAG` v1 tags.
+pub const CFG_MTAG_HEX: str = "ui.vanilla_tags_mtag_hex"
+
+/// Local `MarrowScreen` ID used when EMI opens `RecipeScreen` with no container screen open.
+pub const SCREEN_ID_RECIPE: u16 = 0x4501u16
+/// Local `MarrowScreen` ID used when EMI opens `BoMScreen` with no container screen open.
+pub const SCREEN_ID_BOM: u16 = 0x4502u16
+/// Local `MarrowScreen` ID used when EMI opens `ConfigScreen` (including `OPEN_CONFIG`).
+pub const SCREEN_ID_CONFIG: u16 = 0x4503u16
+/// Tom's Simple Storage Crafting Terminal `MarrowScreen` ID for `marrow:recipe_transfer`.
+pub const TS_SCREEN_CRAFTING_TERMINAL: u32 = 0x5402u32
+
+/// `Save.cfg_get`/`cfg_set` key for serialized `EmiConfig` JSON.
+pub const SAVE_CFG_KEY: str = "emi.config.v1"
+/// `Save.cfg_get`/`cfg_set` key for serialized `EmiPersistentData` JSON (client-wide).
+pub const SAVE_DATA_CFG_KEY: str = "emi.data.v1"
+/// `Save.save_blob`/`load_blob` key for `EmiPersistentData` backup (per-world).
+pub const SAVE_BLOB_KEY: u64 = 0x454D_4950_4441_5431u64
+
+/// Widget ID for the main EMI search bar.
+pub const WIDGET_SEARCH_ID: str = "emi.search"
+/// Widget ID for the `ConfigScreen` search bar.
+pub const WIDGET_CFG_SEARCH_ID: str = "emi.cfg.search"
+
+/// Sprite path for upstream original EMI button sheet (256x256).
+pub const TEX_BUTTONS: str = "assets/emi/textures/gui/buttons.png"
+/// Sprite path for upstream original EMI config jump-icon sheet (256x256).
+pub const TEX_CONFIG: str = "assets/emi/textures/gui/config.png"
+/// Sprite path for upstream original EMI chess pieces sheet (256x256).
+pub const TEX_PIECES: str = "assets/emi/textures/gui/pieces.png"
+/// Sprite path for upstream original EMI microfont sheet (256x256).
+pub const TEX_MICROFONT: str = "assets/emi/textures/gui/microfont.png"
+/// Sprite path for vanilla water still frame-0 texture.
+pub const TEX_WATER_STILL: str = "minecraft:textures/block/water_still.png"
+/// Sprite path for vanilla lava still frame-0 texture.
+pub const TEX_LAVA_STILL: str = "minecraft:textures/block/lava_still.png"
+
+/// Standard bucket fluid volume in millibuckets.
+pub const FLUID_BUCKET_MB: i64 = 1000i64
+/// Standard bottle fluid volume in millibuckets (matches 1/3 cauldron, 27000 droplets).
+pub const FLUID_BOTTLE_MB: i64 = 333i64
+/// Droplets per millibucket (81000 droplets per 1000 mB bucket).
+pub const DROPLETS_PER_MB: i64 = 81i64
+
+/// Sentinel `u32` index meaning "none".
+pub const NONE_U32: u32 = 0xFFFF_FFFFu32
+/// Maximum number of menu slots mirrored from `Ui.menu_slots`.
+pub const MAX_MENU_SLOTS: u64 = 256u64
+/// Maximum number of `EmiBind` entries in `EmiConfig`.
+pub const BIND_COUNT: u64 = 26u64
+/// Maximum bound keys per `EmiBind`.
+pub const MAX_KEYS_PER_BIND: u64 = 4u64
+/// Maximum entries in lookup/craft history.
+pub const MAX_HISTORY_ITEMS: u64 = 128u64
+/// Maximum entries in back/forward screen navigation history.
+pub const MAX_NAV_HISTORY: u64 = 64u64
+/// Maximum favorites persisted.
+pub const MAX_FAVORITES: u64 = 512u64
+/// Maximum exclusion rects tracked per frame.
+pub const MAX_EXCLUSIONS: u64 = 128u64
+/// Maximum BoM tree depth (cycle and blow-up guard).
+pub const MAX_BOM_DEPTH: u32 = 16u32
+/// Maximum BoM tree nodes (blow-up guard).
+pub const MAX_BOM_NODES: u64 = 256u64
+/// Maximum BoM batch multiplier.
+pub const MAX_BOM_BATCHES: i64 = 1_000_000i64
+/// Maximum pending `menu_click` actions queued in EMI's client FIFO.
+pub const MAX_FILL_QUEUE: u64 = 1024u64
+
+// Native Minecraft RGBA colors (0xRRGGBBAA).
+/// Pure opaque white.
+pub const COL_WHITE: u32 = 0xFFFF_FFFFu32
+/// Pure opaque black.
+pub const COL_BLACK: u32 = 0x0000_00FFu32
+/// Near-black outer pixel outline.
+pub const COL_OUTLINE: u32 = 0x0606_06FFu32
+/// Classic Minecraft light-stone panel fill (`#C6C6C6`).
+pub const COL_STONE: u32 = 0xC6C6_C6FFu32
+/// Classic Minecraft light-stone top-left highlight (`#FFFFFF`).
+pub const COL_STONE_HI: u32 = 0xFFFF_FFFFu32
+/// Classic Minecraft light-stone bottom-right shadow (`#555555`).
+pub const COL_STONE_LO: u32 = 0x5555_55FFu32
+/// Classic Minecraft recessed slot interior (`#8B8B8B`).
+pub const COL_SLOT_BG: u32 = 0x8B8B_8BFFu32
+/// Classic Minecraft recessed slot top-left shadow (`#373737`).
+pub const COL_SLOT_LO: u32 = 0x3737_37FFu32
+/// Classic Minecraft dark ink on light stone (`#404040`).
+pub const COL_INK_DARK: u32 = 0x4040_40FFu32
+/// Muted ink on light stone (`#5A5A5A`).
+pub const COL_INK_DARK_MUTED: u32 = 0x5A5A_5AFFu32
+/// Neutral deepslate canvas background (`#0C0C0C`).
+pub const COL_DARK_BG: u32 = 0x0C0C_0CFFu32
+/// Neutral deepslate panel (`#222222`).
+pub const COL_DARK_PANEL: u32 = 0x2222_22FFu32
+/// Neutral deepslate panel top-left highlight (`#3E3E3E`).
+pub const COL_DARK_HI: u32 = 0x3E3E_3EFFu32
+/// Neutral deepslate panel bottom-right shadow (`#121212`).
+pub const COL_DARK_LO: u32 = 0x1212_12FFu32
+/// Neutral deepslate recessed well (`#141414`).
+pub const COL_DARK_WELL: u32 = 0x1414_14FFu32
+/// Neutral deepslate button fill (`#343434`).
+pub const COL_BTN_DARK: u32 = 0x3434_34FFu32
+/// Neutral deepslate button hover fill (`#464646`).
+pub const COL_BTN_DARK_HOVER: u32 = 0x4646_46FFu32
+/// Classic Minecraft stone button fill (`#787878`).
+pub const COL_BTN_STONE: u32 = 0x7878_78FFu32
+/// Classic Minecraft stone button hover fill (`#8E94B2`).
+pub const COL_BTN_STONE_HOVER: u32 = 0x8E94_B2FFu32
+/// Classic Minecraft stone button highlight (`#B8B8B8`).
+pub const COL_BTN_STONE_HI: u32 = 0xB8B8_B8FFu32
+/// Classic Minecraft stone button shadow (`#3B3B3B`).
+pub const COL_BTN_STONE_LO: u32 = 0x3B3B_3BFFu32
+/// Warm-bone primary ink on dark panels.
+pub const COL_INK_LIGHT: u32 = 0xF2F2_EFFFu32
+/// Secondary ink on dark panels.
+pub const COL_INK_MUTED: u32 = 0xB5B5_B0FFu32
+/// Dim ink on dark panels.
+pub const COL_INK_DIM: u32 = 0x8080_7CFFu32
+/// Vanilla Minecraft tooltip background.
+pub const COL_TIP_BG: u32 = 0x1000_10F0u32
+/// Vanilla Minecraft tooltip inner border top.
+pub const COL_TIP_BORDER_HI: u32 = 0x5000_FFAAu32
+/// Vanilla Minecraft tooltip inner border bottom.
+pub const COL_TIP_BORDER_LO: u32 = 0x2800_7FAAu32
+/// Vanilla Minecraft mod-name blue (`#5555FF`).
+pub const COL_MOD_BLUE: u32 = 0x5555_FFFFu32
+/// Slot hover translucent white overlay.
+pub const COL_HOVER: u32 = 0xFFFF_FF80u32
+/// Missing-ingredient translucent red overlay.
+pub const COL_MISSING: u32 = 0xFF22_2266u32
+/// Search-highlight dim overlay for non-matching container slots.
+pub const COL_SEARCH_DIM: u32 = 0x0000_00AAu32
+/// Search-highlight yellow border (`#FFFF55`).
+pub const COL_SEARCH_GOLD: u32 = 0xFFFF_55FFu32
+/// Calm green semantic status.
+pub const COL_OK: u32 = 0x6BD5_86FFu32
+/// Calm amber semantic status.
+pub const COL_WARN: u32 = 0xF2CF_76FFu32
+/// Calm red semantic status.
+pub const COL_DANGER: u32 = 0xF174_71FFu32
+/// Calm cyan accent for BoM/EMI tags.
+pub const COL_CYAN: u32 = 0x6BE5_F2FFu32
+/// EMI pink accent (from upstream icon).
+pub const COL_EMI_PINK: u32 = 0xF07A_F8FFu32
+/// EMI green accent (from upstream icon).
+pub const COL_EMI_GREEN: u32 = 0x7AF8_9BFFu32
+/// EMI blue accent (from upstream icon).
+pub const COL_EMI_BLUE: u32 = 0x7AE8_F8FFu32
+
+// Canonical EmiBind indices (0..26).
+/// Toggle EMI visibility (`Ctrl+O`).
+pub const BIND_TOGGLE_VISIBILITY: u64 = 0u64
+/// Focus search bar (`Ctrl+F`).
+pub const BIND_FOCUS_SEARCH: u64 = 1u64
+/// Clear search bar (unbound).
+pub const BIND_CLEAR_SEARCH: u64 = 2u64
+/// Display all recipes (`Ctrl+Y`).
+pub const BIND_DISPLAY_ALL_RECIPES: u64 = 3u64
+/// View recipes producing hovered stack (`R`, `LMB`).
+pub const BIND_VIEW_RECIPES: u64 = 4u64
+/// View uses of hovered stack (`U`, `RMB`).
+pub const BIND_VIEW_USES: u64 = 5u64
+/// Toggle favorite (`A`).
+pub const BIND_FAVORITE: u64 = 6u64
+/// Set default recipe for output stack (`Ctrl+LMB`).
+pub const BIND_DEFAULT_STACK: u64 = 7u64
+/// View recipe tree for hovered stack (unbound).
+pub const BIND_VIEW_STACK_TREE: u64 = 8u64
+/// View current recipe tree (unbound).
+pub const BIND_VIEW_TREE: u64 = 9u64
+/// Navigate back in EMI history (`Backspace`).
+pub const BIND_BACK: u64 = 10u64
+/// Navigate forward in EMI history (unbound).
+pub const BIND_FORWARD: u64 = 11u64
+/// Fill ingredients for 1 craft (`LMB` on craftable).
+pub const BIND_CRAFT_ONE: u64 = 12u64
+/// Fill ingredients for max crafts (`Shift+LMB` on craftable).
+pub const BIND_CRAFT_ALL: u64 = 13u64
+/// Craft 1 into inventory (unbound).
+pub const BIND_CRAFT_ONE_TO_INV: u64 = 14u64
+/// Craft max into inventory (unbound).
+pub const BIND_CRAFT_ALL_TO_INV: u64 = 15u64
+/// Craft 1 to cursor (`Ctrl+LMB` on craftable).
+pub const BIND_CRAFT_ONE_TO_CURSOR: u64 = 16u64
+/// Hold to preview recipe on stack (`Left Shift`).
+pub const BIND_SHOW_CRAFT: u64 = 17u64
+/// Cheat 1 item into inventory (`Ctrl+RMB`).
+pub const BIND_CHEAT_ONE_TO_INV: u64 = 18u64
+/// Cheat 1 stack into inventory (`Ctrl+LMB`).
+pub const BIND_CHEAT_STACK_TO_INV: u64 = 19u64
+/// Cheat 1 item to cursor (`Ctrl+MMB`).
+pub const BIND_CHEAT_ONE_TO_CURSOR: u64 = 20u64
+/// Cheat 1 stack to cursor (unbound).
+pub const BIND_CHEAT_STACK_TO_CURSOR: u64 = 21u64
+/// Delete cursor stack over index (`LMB`).
+pub const BIND_DELETE_CURSOR_STACK: u64 = 22u64
+/// Copy hovered recipe ID to clipboard (unbound).
+pub const BIND_COPY_RECIPE_ID: u64 = 23u64
+/// Hide hovered stack in edit mode (`Ctrl+LMB`).
+pub const BIND_HIDE_STACK: u64 = 24u64
+/// Hide all stacks with hovered base ID in edit mode (`Ctrl+Shift+LMB`).
+pub const BIND_HIDE_STACK_BY_ID: u64 = 25u64
+
+/// Integer GUI-pixel rectangle.
+@derive(Copy, Eq)
+pub struct IRect {
+    /// Left X in scaled GUI pixels.
+    pub x: i32
+    /// Top Y in scaled GUI pixels.
+    pub y: i32
+    /// Width in scaled GUI pixels.
+    pub w: i32
+    /// Height in scaled GUI pixels.
+    pub h: i32
+}
+
+/// Constructs an `IRect`.
+@budget(max_heap_allocs: 0)
+pub fn irect(x: i32, y: i32, w: i32, h: i32) -> IRect {
+    IRect { x: x, y: y, w: w, h: h }
+}
+
+/// Returns an empty `IRect` at the origin.
+@budget(max_heap_allocs: 0)
+pub fn irect_empty() -> IRect {
+    IRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+}
+
+/// Returns `true` when `r` has positive width and height and contains `(px, py)`.
+@budget(max_heap_allocs: 0)
+pub fn irect_contains(r: IRect, px: i32, py: i32) -> bool {
+    r.w > 0i32 && r.h > 0i32 && px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+/// Returns `true` when two non-empty rectangles overlap.
+@budget(max_heap_allocs: 0)
+pub fn irect_overlaps(a: IRect, b: IRect) -> bool {
+    a.w > 0i32 && a.h > 0i32 && b.w > 0i32 && b.h > 0i32
+        && a.x < b.x + b.w && a.x + a.w > b.x
+        && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+/// Converts an `IRect` to a `marrow.Rect`.
+@budget(max_heap_allocs: 0)
+pub fn irect_to_rect(r: IRect) -> marrow.Rect {
+    marrow.rect(r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32())
+}
+
+/// Kind of an indexed EMI stack entry.
+@derive(Copy, Eq)
+pub enum StackKind {
+    /// Registered item or component-bearing item subtype.
+    Item
+    /// Registered source fluid (amount in millibuckets).
+    Fluid
+}
+
+/// Which of the 4 screen edges a sidebar occupies (or `None`).
+@derive(Copy, Eq)
+pub enum SidebarSide {
+    /// No side selected.
+    None
+    /// Left of the active container/recipe panel.
+    Left
+    /// Right of the active container/recipe panel.
+    Right
+    /// Above the active container/recipe panel.
+    Top
+    /// Below the active container/recipe panel.
+    Bottom
+}
+
+/// Content page type rendered inside a sidebar or subpanel.
+@derive(Copy, Eq)
+pub enum SidebarType {
+    /// Disabled / no focus override.
+    None
+    /// Full searchable item and fluid index.
+    Index
+    /// Recipes craftable in the active container with current inventory.
+    Craftables
+    /// Player-favorited stacks and recipes (plus BoM craft-mode synthetic steps).
+    Favorites
+    /// Recently inspected stacks (R/U).
+    LookupHistory
+    /// Recently filled or crafted recipes.
+    CraftHistory
+    /// Intentionally blank page (used by low-distraction preset).
+    Empty
+    /// Playable 8x8 EMI Chess easter egg.
+    Chess
+}
+
+/// Visual theme for a sidebar panel.
+@derive(Copy, Eq)
+pub enum SidebarTheme {
+    /// No panel backdrop (floating slots over dimmed screen).
+    Transparent
+    /// Classic `#C6C6C6` Minecraft beveled stone panel with recessed slots.
+    Vanilla
+    /// Crisp translucent dark deepslate panel with subtle pixel grid.
+    Modern
+}
+
+/// Header visibility for a sidebar panel.
+@derive(Copy, Eq)
+pub enum HeaderType {
+    /// Draw prev/next arrows, page counter, and page-type cycle button.
+    Visible
+    /// Hide header chrome (scroll wheel still pages).
+    Invisible
+}
+
+/// Cheat mode setting (always additionally gated server-side on Creative or op >= 2).
+@derive(Copy, Eq)
+pub enum CheatMode {
+    /// Enabled whenever the server permits (Creative or op >= 2).
+    True
+    /// Disabled on the client.
+    False
+    /// Enabled only while the player is in Creative mode.
+    Creative
+}
+
+/// Tooltip verbosity level.
+@derive(Copy, Eq)
+pub enum HelpLevel {
+    /// Show full control hints and explanations.
+    Verbose
+    /// Show standard hints.
+    Normal
+    /// Hide optional control hints.
+    None
+}
+
+/// Source used to populate the `Index` sidebar.
+@derive(Copy, Eq)
+pub enum IndexSource {
+    /// Creative-tab items (excluding operator-only items).
+    Creative
+    /// All registered items and source fluids.
+    Registered
+    /// Creative-tab items followed by remaining registered items.
+    CreativePlusRegistered
+}
+
+/// Action when clicking the vanilla recipe book button.
+@derive(Copy, Eq)
+pub enum RecipeBookAction {
+    /// Leave vanilla recipe book behavior unchanged.
+    Default
+    /// Toggle EMI's Craftables sidebar.
+    ToggleCraftables
+    /// Toggle EMI's overall visibility.
+    ToggleVisibility
+}
+
+/// Inventory status-effect location setting (suppression pending `GAP-EMI-01`).
+@derive(Copy, Eq)
+pub enum EffectLocation {
+    /// Above the inventory panel.
+    Top
+    /// Compressed icons left of the inventory.
+    LeftCompressed
+    /// Compressed icons right of the inventory.
+    RightCompressed
+    /// Full cards left of the inventory.
+    Left
+    /// Full cards right of the inventory (vanilla default).
+    Right
+    /// Hidden.
+    Hidden
+}
+
+/// Display unit for fluid amounts.
+@derive(Copy, Eq)
+pub enum FluidUnit {
+    /// Liters (`L`, 1:1 with mB in upstream EMI).
+    Liters
+    /// Millibuckets (`mB`).
+    Millibuckets
+    /// Droplets (`d`, 81 per mB).
+    Droplets
+}
+
+/// Visibility mode for the bottom-left EMI config and recipe-tree buttons.
+@derive(Copy, Eq)
+pub enum ButtonVisibility {
+    /// Show automatically when applicable (for example when a BoM tree exists).
+    Auto
+    /// Always show while EMI is visible.
+    Shown
+    /// Always hide.
+    Hidden
+}
+
+/// Horizontal alignment inside a sidebar's available space.
+@derive(Copy, Eq)
+pub enum HAlign {
+    /// Align to left edge.
+    Left
+    /// Center horizontally.
+    Center
+    /// Align to right edge.
+    Right
+}
+
+/// Vertical alignment inside a sidebar's available space.
+@derive(Copy, Eq)
+pub enum VAlign {
+    /// Align to top edge.
+    Top
+    /// Center vertically.
+    Center
+    /// Align to bottom edge.
+    Bottom
+}
+
+/// Four-sided pixel margin around a sidebar.
+@derive(Copy, Eq)
+pub struct Margins {
+    /// Top margin in GUI pixels.
+    pub top: i32
+    /// Right margin in GUI pixels.
+    pub right: i32
+    /// Bottom margin in GUI pixels.
+    pub bottom: i32
+    /// Left margin in GUI pixels.
+    pub left: i32
+}
+
+/// Combined horizontal and vertical alignment.
+@derive(Copy, Eq)
+pub struct ScreenAlign {
+    /// Horizontal alignment.
+    pub h: HAlign
+    /// Vertical alignment.
+    pub v: VAlign
+}
+
+/// One stacked subpanel docked at the bottom of a sidebar.
+@derive(Copy, Eq)
+pub struct SubpanelSpec {
+    /// Content type shown in the subpanel.
+    pub kind: SidebarType
+    /// Height in slot rows (`1..=16`).
+    pub rows: i32
+}
+
+/// Configuration for one of the 4 sidebars.
+pub struct SidebarCfg {
+    /// Ordered cycle of primary pages.
+    pub pages: Vec<SidebarType>
+    /// Docked subpanels shown beneath the primary page.
+    pub subpanels: Vec<SubpanelSpec>
+    /// Maximum slot columns (`1..=64`).
+    pub max_cols: i32
+    /// Maximum slot rows (`1..=100`).
+    pub max_rows: i32
+    /// Outer margins in GUI pixels.
+    pub margins: Margins
+    /// Alignment inside the free region.
+    pub align: ScreenAlign
+    /// Header visibility.
+    pub header: HeaderType
+    /// Panel theme.
+    pub theme: SidebarTheme
+}
+
+/// Clones a `SidebarCfg`.
+pub fn sidebar_cfg_clone(c: SidebarCfg) -> SidebarCfg {
+    let pages: Vec<SidebarType> = Vec.with_capacity<SidebarType>(c.pages.len())
+    for i in 0u64..c.pages.len() { pages.push(c.pages[i]) }
+    let subs: Vec<SubpanelSpec> = Vec.with_capacity<SubpanelSpec>(c.subpanels.len())
+    for i in 0u64..c.subpanels.len() { subs.push(c.subpanels[i]) }
+    SidebarCfg {
+        pages: move pages
+        subpanels: move subs
+        max_cols: c.max_cols
+        max_rows: c.max_rows
+        margins: c.margins
+        align: c.align
+        header: c.header
+        theme: c.theme
+    }
+}
+
+/// One keyboard or mouse key paired with a `marrow.MOD_*` modifier bitmask.
+@derive(Copy, Eq)
+pub struct ModifiedKey {
+    /// `true` for a GLFW mouse button (`0`=LMB, `1`=RMB, `2`=MMB, `3`=Back, `4`=Fwd), `false` for keyboard.
+    pub is_mouse: bool
+    /// GLFW key code or mouse button; `-1` when unbound.
+    pub code: i32
+    /// Bitmask of `marrow.MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER`.
+    pub mods: u8
+}
+
+/// Returns an unbound `ModifiedKey`.
+@budget(max_heap_allocs: 0)
+pub fn mkey_unbound() -> ModifiedKey {
+    ModifiedKey { is_mouse: false, code: -1i32, mods: 0u8 }
+}
+
+/// Returns a keyboard `ModifiedKey`.
+@budget(max_heap_allocs: 0)
+pub fn mkey_kb(code: u32, mods: u8) -> ModifiedKey {
+    ModifiedKey { is_mouse: false, code: code.to_i32(), mods: mods }
+}
+
+/// Returns a mouse `ModifiedKey`.
+@budget(max_heap_allocs: 0)
+pub fn mkey_mouse(button: i32, mods: u8) -> ModifiedKey {
+    ModifiedKey { is_mouse: true, code: button, mods: mods }
+}
+
+/// Multi-key EMI binding (up to `MAX_KEYS_PER_BIND` simultaneous alternatives).
+@derive(Copy, Eq)
+pub struct EmiBind {
+    /// Bound keys (`code == -1` slots are empty).
+    pub keys: [ModifiedKey; 4]
+    /// Number of active keys in `keys` (`0..=4`).
+    pub len: u8
+}
+
+/// Returns an empty (unbound) `EmiBind`.
+@budget(max_heap_allocs: 0)
+pub fn bind_empty() -> EmiBind {
+    EmiBind { keys: [mkey_unbound(); 4], len: 0u8 }
+}
+
+/// Returns a single-key `EmiBind`.
+@budget(max_heap_allocs: 0)
+pub fn bind_one(k: ModifiedKey) -> EmiBind {
+    if k.code < 0i32 { return bind_empty() }
+    EmiBind { keys: [k, mkey_unbound(), mkey_unbound(), mkey_unbound()], len: 1u8 }
+}
+
+/// Returns a two-key `EmiBind`.
+@budget(max_heap_allocs: 0)
+pub fn bind_two(a: ModifiedKey, b: ModifiedKey) -> EmiBind {
+    EmiBind { keys: [a, b, mkey_unbound(), mkey_unbound()], len: 2u8 }
+}
+
+/// Full EMI client configuration mirroring upstream `EmiConfig`.
+pub struct EmiConfig {
+    /// `general.enabled`.
+    pub enabled: bool
+    /// `general.cheat-mode`.
+    pub cheat_mode: CheatMode
+    /// `general.help-level`.
+    pub help_level: HelpLevel
+    /// `general.index-source`.
+    pub index_source: IndexSource
+    /// `general.search-sidebar`.
+    pub search_sidebar: SidebarSide
+    /// `general.search-tooltip-by-default`.
+    pub search_tooltip_default: bool
+    /// `general.search-mod-name-by-default`.
+    pub search_mod_default: bool
+    /// `general.search-tags-by-default`.
+    pub search_tags_default: bool
+    /// `ui.recipe-book-action`.
+    pub recipe_book_action: RecipeBookAction
+    /// `ui.effect-location`.
+    pub effect_location: EffectLocation
+    /// `ui.show-hover-overlay`.
+    pub show_hover_overlay: bool
+    /// `ui.append-mod-id`.
+    pub append_mod_id: bool
+    /// `ui.append-item-mod-id`.
+    pub append_item_mod_id: bool
+    /// `ui.miscraft-prevention`.
+    pub miscraft_prevention: bool
+    /// `ui.fluid-unit`.
+    pub fluid_unit: FluidUnit
+    /// `ui.use-batched-renderer` (retained for parity; Marrow batches via Renderpearl/MHP1).
+    pub use_batched_renderer: bool
+    /// `ui.center-search-bar`.
+    pub center_search_bar: bool
+    /// `ui.search-sidebar-focus`.
+    pub search_sidebar_focus: SidebarType
+    /// `ui.empty-search-sidebar-focus`.
+    pub empty_search_sidebar_focus: SidebarType
+    /// `ui.emi-config-button-visibility`.
+    pub config_btn_vis: ButtonVisibility
+    /// `ui.recipe-tree-button-visibility`.
+    pub tree_btn_vis: ButtonVisibility
+    /// `ui.maximum-recipe-screen-height`.
+    pub max_recipe_height: i32
+    /// `ui.minimum-recipe-screen-width`.
+    pub min_recipe_width: i32
+    /// `ui.vertical-margin`.
+    pub vertical_margin: i32
+    /// `ui.workstation-location` (`Left`, `Right`, `Bottom`, or `None`).
+    pub workstation_location: SidebarSide
+    /// `ui.show-cost-per-batch`.
+    pub show_cost_per_batch: bool
+    /// `ui.recipe-default-button`.
+    pub recipe_default_btn: bool
+    /// `ui.recipe-tree-button`.
+    pub recipe_tree_btn: bool
+    /// `ui.recipe-fill-button`.
+    pub recipe_fill_btn: bool
+    /// `ui.recipe-screenshot-button` (export pending `GAP-EMI-02`).
+    pub recipe_screenshot_btn: bool
+    /// `ui.recipe-screenshot-scale`.
+    pub recipe_screenshot_scale: i32
+    /// Left sidebar settings.
+    pub left: SidebarCfg
+    /// Right sidebar settings.
+    pub right: SidebarCfg
+    /// Top sidebar settings.
+    pub top: SidebarCfg
+    /// Bottom sidebar settings.
+    pub bottom: SidebarCfg
+    /// All 26 `EmiBind` bindings indexed by `BIND_*`.
+    pub binds: [EmiBind; 26]
+    /// `dev.dev-mode`.
+    pub dev_mode: bool
+    /// `dev.edit-mode`.
+    pub edit_mode: bool
+    /// `dev.log-untranslated-tags`.
+    pub log_untranslated_tags: bool
+    /// `dev.log-non-tag-ingredients`.
+    pub log_non_tag_ingredients: bool
+    /// `dev.show-recipe-ids`.
+    pub show_recipe_ids: bool
+    /// `dev.show-recipe-decorators`.
+    pub show_recipe_decorators: bool
+    /// `dev.highlight-defaulted`.
+    pub highlight_defaulted: bool
+    /// `dev.highlight-exclusion-areas`.
+    pub highlight_exclusion_areas: bool
+}
+
+/// Recipe layout and behavior kind.
+@derive(Copy, Eq)
+pub enum RecipeKind {
+    /// Shaped 1..3 x 1..3 crafting (including `marrow:custom_crafting` shaped display).
+    CraftingShaped
+    /// Shapeless 1..9 crafting (including transmute, dye, and special recipes).
+    CraftingShapeless
+    /// Furnace smelting.
+    Smelting
+    /// Blast furnace blasting.
+    Blasting
+    /// Smoker smoking.
+    Smoking
+    /// Campfire cooking.
+    Campfire
+    /// Stonecutting.
+    Stonecutting
+    /// Smithing transform (template, base, addition -> result).
+    SmithingTransform
+    /// Smithing armor trim (template, base, addition -> trimmed armor).
+    SmithingTrim
+    /// Anvil material repair, tool combine, or enchanted book application.
+    Anvil
+    /// Grindstone repair or disenchanting.
+    Grinding
+    /// Brewing stand (input potion + reagent -> output potion).
+    Brewing
+    /// In-world interaction (left + right -> outputs).
+    WorldInteraction
+    /// Furnace fuel burn duration.
+    Fuel
+    /// Composter level-increase chance.
+    Composting
+    /// Informational text card.
+    Info
+    /// Tag member viewer (`emi:tag`).
+    Tag
+    /// Multi-stack ingredient viewer (`emi:ingredient`).
+    Ingredient
+    /// BoM tag/ingredient resolution picker (`emi:resolution`).
+    Resolution
+    /// Modded processing recipe (e.g. `farmersdelight:cooking`, `cutting`, `MRC2`, `emi.api.v1`).
+    Custom
+}
+
+/// Category sort mode from `assets/emi/category/properties/*.json`.
+@derive(Copy, Eq)
+pub enum CategorySort {
+    /// Preserve insertion order.
+    None
+    /// Sort by primary input then primary output.
+    InputThenOutput
+    /// Sort by primary output then primary input.
+    OutputThenInput
+    /// Sort lexicographically by recipe ID.
+    Identifier
+}
+
+/// One registered EMI recipe category.
+pub struct EmiCategory {
+    /// Canonical ID (e.g. `"minecraft:crafting"`, `"emi:world_interaction"`).
+    pub id: str
+    /// `xxh64(id)`.
+    pub id_hash: u64
+    /// Display title (localized or formatted).
+    pub title: str
+    /// Icon stack index into `EmiCatalog.entries` (or `NONE_U32`).
+    pub icon_entry: u32
+    /// Fallback icon item hash when `icon_entry == NONE_U32`.
+    pub icon_hash: u64
+    /// Sort order (lower comes first; crafting is `-1000`).
+    pub order: i32
+    /// Recipe sort mode within this category.
+    pub sort: CategorySort
+    /// Workstation stack hashes (e.g. `crafting_table`, `furnace`).
+    pub workstations: Vec<u64>
+    /// Owning `caller_slot` for `emi.api.v1` categories (`NONE_U32` for built-in).
+    pub owner_slot: u32
+}
+
+/// One ingredient slot in a recipe (references a slice of `EmiRecipeIndex.atom_pool`).
+@derive(Copy, Eq)
+pub struct IngredientSlot {
+    /// Start offset in `atom_pool` (each element is a catalog `entry_idx: u32`).
+    pub atom_off: u32
+    /// Number of alternative `entry_idx` values in `atom_pool` (`0` = empty cell).
+    pub atom_len: u32
+    /// Required amount (items, or mB for fluids).
+    pub amount: i64
+    /// Tag hash when this slot represents a named tag (`0` otherwise).
+    pub tag_hash: u64
+    /// Remainder catalog `entry_idx` left behind (`NONE_U32` when none).
+    pub remainder_entry: u32
+    /// Chance in basis points (`10000` = 100%, `0` = non-consumed catalyst).
+    pub chance_bps: u16
+    /// `true` when this slot is a non-consumed catalyst (e.g. tool, water source).
+    pub catalyst: bool
+    /// Grid/layout slot index (`0..8` for crafting, `0` = left / `1` = right for world interaction).
+    pub slot_idx: u8
+}
+
+/// One output slot in a recipe.
+@derive(Copy, Eq)
+pub struct OutputSlot {
+    /// Catalog `entry_idx`.
+    pub entry_idx: u32
+    /// Output amount (items, or mB for fluids).
+    pub amount: i64
+    /// Output probability in basis points (`1..=10000`, `10000` = guaranteed).
+    pub chance_bps: u16
+}
+
+/// One recipe stored inside `EmiRecipeIndex`.
+pub struct EmiRecipe {
+    /// Canonical recipe ID (e.g. `"minecraft:piston"`, `"emi:/world/stripping/..."`).
+    pub id: str
+    /// `xxh64(id)`.
+    pub id_hash: u64
+    /// Optional `MRC2` `u32` recipe ID for `marrow:recipe_transfer` (`0` when absent).
+    pub mrcp_id: u32
+    /// Index into `EmiRecipeIndex.categories`.
+    pub cat_idx: u32
+    /// Layout/behavior kind.
+    pub kind: RecipeKind
+    /// Shaped width (`1..=3`) or `0`.
+    pub width: u8
+    /// Shaped height (`1..=3`) or `0`.
+    pub height: u8
+    /// Whether this recipe may be expanded inside `BoMScreen` (recipe tree).
+    pub supports_tree: bool
+    /// Whether this recipe is a `marrow:custom_crafting` or special dynamic recipe.
+    pub is_special: bool
+    /// Start index into `EmiRecipeIndex.in_pool`.
+    pub in_off: u32
+    /// Number of input slots.
+    pub in_len: u16
+    /// Start index into `EmiRecipeIndex.out_pool`.
+    pub out_off: u32
+    /// Number of output slots.
+    pub out_len: u16
+    /// Duration in ticks (cooking/fuel burn time) or compost chance bps (for `Composting`).
+    pub aux_u32: u32
+    /// Experience * 1000 (cooking) or anvil XP level cost (anvil) or left-input count (world).
+    pub aux_i32: i32
+    /// Optional tag hash (for `Tag` recipes) or extra identifier hash.
+    pub tag_hash: u64
+    /// Optional label/info text (for `Info` recipes, `SmithingTrim` pattern, or custom note).
+    pub note: str
+    /// Owning `caller_slot` for `emi.api.v1` recipes (`NONE_U32` for built-in).
+    pub owner_slot: u32
+}
+
+/// One favorite entry (either a bare stack or a pinned recipe with batch count).
+pub struct FavoriteEntry {
+    /// Canonical stack ID (e.g. `"minecraft:piston"` or `"minecraft:potion/healing"`).
+    pub stack_id: str
+    /// `xxh64(stack_id)`.
+    pub stack_hash: u64
+    /// Optional pinned recipe ID (empty for plain stack favorites).
+    pub recipe_id: str
+    /// `xxh64(recipe_id)` or `0`.
+    pub recipe_hash: u64
+    /// Batch count (`>= 1`).
+    pub amount: i64
+    /// `true` when generated transiently by `BoM` crafting mode (never persisted).
+    pub synthetic: bool
+}
+
+/// Clones a `FavoriteEntry`.
+pub fn favorite_clone(f: FavoriteEntry) -> FavoriteEntry {
+    FavoriteEntry {
+        stack_id: f.stack_id.clone()
+        stack_hash: f.stack_hash
+        recipe_id: f.recipe_id.clone()
+        recipe_hash: f.recipe_hash
+        amount: f.amount
+        synthetic: f.synthetic
+    }
+}
+
+/// Active modal EMI screen (drawn over an open container screen or inside EMI's `MarrowScreen`).
+@derive(Copy, Eq)
+pub enum OverlayMode {
+    /// Only sidebars, search bar, and corner buttons (when a container screen is open).
+    None
+    /// `RecipeScreen` (category tabs, recipes, workstations, fill/tree/default buttons).
+    Recipe
+    /// `BoMScreen` (interactive 2D recipe tree / Bill of Materials).
+    BoM
+    /// `ConfigScreen` (searchable, collapsible settings + keybinds + sidebar editor).
+    Config
+    /// `ConfigPresetScreen` (7 upstream presets).
+    Presets
+}
+
+/// Kind of query represented by a `RecipeScreen` view (and navigation history entry).
+@derive(Copy, Eq)
+pub enum NavKind {
+    /// Recipes producing `target_hash`.
+    RecipesFor
+    /// Recipes using `target_hash` (plus workstation categories).
+    UsesFor
+    /// All recipes in category `target_hash`.
+    Category
+    /// Single recipe by `target_hash`.
+    SingleRecipe
+    /// All recipes in the game (`Ctrl+Y`).
+    AllRecipes
+    /// All recipes in a tag `target_hash` (plus resolution mode when `resolve_key != 0`).
+    TagView
+    /// `BoMScreen` snapshot.
+    BoM
+}
+
+/// One entry in EMI's back/forward navigation stack.
+@derive(Copy, Eq)
+pub struct NavEntry {
+    /// Navigation target kind.
+    pub kind: NavKind
+    /// Target stack/category/recipe/tag hash.
+    pub target_hash: u64
+    /// Optional BoM ingredient key being resolved (`0` if not resolving).
+    pub resolve_key: u64
+    /// Selected tab index.
+    pub tab: u32
+    /// Selected page index inside the tab.
+    pub page: u32
+}
+
+/// Destination for a recipe fill / quick-craft action.
+@derive(Copy, Eq)
+pub enum CraftDest {
+    /// Place ingredients in the crafting/station input slots only.
+    None
+    /// Fill and shift-click the result into the player's inventory.
+    Inventory
+    /// Fill and pick up the result onto the cursor.
+    Cursor
+}
+
+/// One queued `MenuWrite.menu_click` (or `menu_button` when `is_button` is true).
+@derive(Copy, Eq)
+pub struct QueuedMenuOp {
+    /// Target `container_id`.
+    pub container_id: i32
+    /// Slot index (`-999` for outside), or button ID when `is_button` is true.
+    pub slot: i32
+    /// Mouse button / quick-craft stage.
+    pub button: i32
+    /// `marrow.MENU_CLICK_*` kind.
+    pub kind: u32
+    /// When `true`, dispatch `MenuWrite.menu_button(container_id, slot)`.
+    pub is_button: bool
+}
+
+/// Cross-mod exclusion rect registered via `emi.api.v1`.
+@derive(Copy, Eq)
+pub struct ApiExclusion {
+    /// Registering mod's `caller_slot`.
+    pub owner_slot: u32
+    /// Caller-chosen tag ID for upsert/replace.
+    pub rect_id: u32
+    /// Excluded rectangle in scaled GUI pixels.
+    pub rect: IRect
+}
+
+/// Persistent client-side EMI data (favorites, histories, defaults, hidden stacks, last search).
+pub struct EmiPersistentData {
+    /// Player-pinned favorites in display order.
+    pub favorites: Vec<FavoriteEntry>
+    /// Recently inspected stack IDs (most recent first).
+    pub lookup_history: Vec<str>
+    /// Recently crafted `(stack_id, recipe_id)` pairs (most recent first).
+    pub craft_history: Vec<(str, str)>
+    /// User-added default recipe IDs.
+    pub added_defaults: Vec<str>
+    /// User-disabled default recipe IDs.
+    pub removed_defaults: Vec<str>
+    /// User-chosen tag/ingredient resolutions `(ingredient_key_str, stack_id_or_recipe_id)`.
+    pub resolutions: Vec<(str, str)>
+    /// Hidden stack IDs (from edit mode).
+    pub hidden_stacks: Vec<str>
+    /// Hidden base item IDs (from edit mode `hide-stack-by-id`).
+    pub hidden_ids: Vec<str>
+    /// Last search text (persisted across reloads).
+    pub last_search: str
+    /// Last active BoM goal recipe ID (empty if none).
+    pub bom_goal: str
+    /// Last active BoM batch multiplier.
+    pub bom_batches: i64
+    /// Last active BoM crafting mode flag.
+    pub bom_crafting_mode: bool
+}
+
+/// Creates an empty `EmiPersistentData`.
+pub fn persistent_data_new() -> EmiPersistentData {
+    EmiPersistentData {
+        favorites: Vec.new<FavoriteEntry>()
+        lookup_history: Vec.new<str>()
+        craft_history: Vec.new<(str, str)>()
+        added_defaults: Vec.new<str>()
+        removed_defaults: Vec.new<str>()
+        resolutions: Vec.new<(str, str)>()
+        hidden_stacks: Vec.new<str>()
+        hidden_ids: Vec.new<str>()
+        last_search: ""
+        bom_goal: ""
+        bom_batches: 1i64
+        bom_crafting_mode: false
+    }
+}
+
+/// Returns ASCII-lowercased copy of `s`.
+pub fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Returns ASCII-lowercased byte.
+@budget(max_heap_allocs: 0)
+pub fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+/// Case-insensitive ASCII substring check with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn contains_ci(hay: str, needle_lower: str) -> bool {
+    let hl: u64 = hay.len()
+    let nl: u64 = needle_lower.len()
+    if nl == 0u64 { return true }
+    if nl > hl { return false }
+    let limit: u64 = hl - nl
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nl {
+            if ascii_lower_byte(hay.byte(i + j)) != needle_lower.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Converts a `snake_case` identifier path into `Title Case` display text.
+pub fn title_case_path(path: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len())
+    let cap: bool = true
+    for i in 0u64..path.len() {
+        let c: u8 = path.byte(i)
+        if c == 95u8 || c == 47u8 || c == 45u8 {
+            b.push_byte(32u8)
+            cap = true
+        } else if cap && c >= 97u8 && c <= 122u8 {
+            b.push_byte(c - 32u8)
+            cap = false
+        } else {
+            b.push_byte(c)
+            cap = false
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Splits `"ns:path"` into `(ns, path)` (defaults namespace to `"minecraft"` if no colon).
+pub fn split_id(id: str) -> (str, str) {
+    let n: u64 = id.len()
+    for i in 0u64..n {
+        if id.byte(i) == 58u8 {
+            return (id[0u64..i].clone(), id[(i + 1u64)..n].clone())
+        }
+    }
+    ("minecraft", id.clone())
+}
+
+/// Normalizes an identifier so bare `"stone"` becomes `"minecraft:stone"`.
+pub fn normalize_id(id: str) -> str {
+    if id.is_empty() { return "" }
+    if id.contains(":") { return id.clone() }
+    "minecraft:$id"
+}
+
+/// Returns `true` when `s` is a valid bounded `ns:path` resource identifier.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_id(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < 3u64 || n > 256u64 { return false }
+    let colons: u32 = 0u32
+    let colon_pos: u64 = 0u64
+    for i in 0u64..n {
+        let c: u8 = s.byte(i)
+        if c == 58u8 {
+            colons += 1u32
+            colon_pos = i
+        } else {
+            let ok: bool = (c >= 97u8 && c <= 122u8)
+                || (c >= 48u8 && c <= 57u8)
+                || c == 95u8 || c == 45u8 || c == 46u8 || c == 47u8
+            if !ok { return false }
+        }
+    }
+    colons == 1u32 && colon_pos > 0u64 && colon_pos + 1u64 < n
+}
+
+/// Decodes a lowercase/uppercase hex string into raw bytes, returning `.None` on invalid hex.
+pub fn decode_hex(hex: str) -> Option<Vec<u8>> {
+    let n: u64 = hex.len()
+    if (n & 1u64) != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let hi: i32 = ty_hex_nib(hex.byte(i))
+        let lo: i32 = ty_hex_nib(hex.byte(i + 1u64))
+        if hi < 0i32 || lo < 0i32 { return .None }
+        out.push(((hi << 4i32) | lo).to_u8())
+        i += 2u64
+    }
+    .Some(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ty_hex_nib(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i32() }
+    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_i32() }
+    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_i32() }
+    else { -1i32 }
+}
+
+/// Formats a compact stack count (e.g. `64`, `1.2K`, `3.4M`).
+pub fn format_compact_count(n: i64) -> str {
+    if n <= 0i64 { return "0" }
+    if n < 1000i64 { return "$n" }
+    if n < 1_000_000i64 {
+        let whole: i64 = n / 1000i64
+        let tenth: i64 = (n % 1000i64) / 100i64
+        if whole < 10i64 && tenth > 0i64 { return "$whole.${tenth}K" }
+        return "${whole}K"
+    }
+    let whole: i64 = n / 1_000_000i64
+    let tenth: i64 = (n % 1_000_000i64) / 100_000i64
+    if whole < 10i64 && tenth > 0i64 { return "$whole.${tenth}M" }
+    "${whole}M"
+}
+
+/// Formats a fluid amount in millibuckets using `unit`.
+pub fn format_fluid_amount(mb: i64, unit: FluidUnit) -> str {
+    match unit {
+        .Liters => "${mb} L"
+        .Millibuckets => "${mb} mB"
+        .Droplets => "${mb * DROPLETS_PER_MB} d"
+    }
+}
+
+/// Formats a Roman numeral for enchantment levels `1..=10`.
+pub fn roman_level(lvl: u32) -> str {
+    if lvl == 1u32 { "I" }
+    else if lvl == 2u32 { "II" }
+    else if lvl == 3u32 { "III" }
+    else if lvl == 4u32 { "IV" }
+    else if lvl == 5u32 { "V" }
+    else if lvl == 6u32 { "VI" }
+    else if lvl == 7u32 { "VII" }
+    else if lvl == 8u32 { "VIII" }
+    else if lvl == 9u32 { "IX" }
+    else if lvl == 10u32 { "X" }
+    else { "$lvl" }
+}
+
+/// Clamps an `i32` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps an `i64` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Clamps an `f32` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Greatest common divisor for positive `i64`.
+@budget(max_heap_allocs: 0)
+pub fn gcd_i64(a0: i64, b0: i64) -> i64 {
+    let a: i64 = if a0 < 0i64 { -a0 } else { a0 }
+    let b: i64 = if b0 < 0i64 { -b0 } else { b0 }
+    while b != 0i64 {
+        let t: i64 = a % b
+        a = b
+        b = t
+    }
+    if a == 0i64 { 1i64 } else { a }
+}
+
+/// Bounded least common multiple clamped to `cap`.
+@budget(max_heap_allocs: 0)
+pub fn lcm_bounded(a: i64, b: i64, cap: i64) -> i64 {
+    if a <= 0i64 || b <= 0i64 { return 1i64 }
+    let g: i64 = gcd_i64(a, b)
+    let q: i64 = a / g
+    if q > cap / b { cap } else { q * b }
+}
+
+/// Formats a fixed-point `x1000` value cleanly (e.g. `700` -> `"0.7"`, `1000` -> `"1"`, `350` -> `"0.35"`).
+pub fn format_x1000(v: u32) -> str {
+    let whole: u32 = v / 1000u32
+    let rem: u32 = v % 1000u32
+    if rem == 0u32 { return "$whole" }
+    if rem % 100u32 == 0u32 { return "$whole.${rem / 100u32}" }
+    if rem % 10u32 == 0u32 {
+        let c: u32 = rem / 10u32
+        if c < 10u32 { return "$whole.0$c" }
+        return "$whole.$c"
+    }
+    if rem < 10u32 { return "$whole.00$rem" }
+    if rem < 100u32 { return "$whole.0$rem" }
+    "$whole.$rem"
+}

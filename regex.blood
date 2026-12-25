@@ -1,0 +1,505 @@
+namespace emi
+
+// ReDoS-safe Thompson NFA regular expression compiler and matcher.
+// Runs in strictly linear O(text_len * state_count) time with zero backtracking
+// and zero heap allocations during matching (uses fixed 256-bit state bitsets).
+// Supports: literals, `.`, `^`, `$`, `*`, `+`, `?`, `|`, `(...)`, `[abc]`,
+// `[^a-z]`, `\d`, `\D`, `\w`, `\W`, `\s`, `\S`, and backslash escapes.
+
+/// Maximum regex pattern length in bytes.
+pub const REGEX_MAX_PAT: u64 = 256u64
+/// Maximum NFA states in a compiled `EmiRegex` (fits in `[u64; 4]`).
+pub const REGEX_MAX_STATES: u64 = 256u64
+/// Maximum character classes in a compiled `EmiRegex`.
+pub const REGEX_MAX_CLASSES: u64 = 32u64
+
+priv const RX_OP_CHAR: u8 = 0u8
+priv const RX_OP_ANY: u8 = 1u8
+priv const RX_OP_CLASS: u8 = 2u8
+priv const RX_OP_SPLIT: u8 = 3u8
+priv const RX_OP_JMP: u8 = 4u8
+priv const RX_OP_MATCH: u8 = 5u8
+priv const RX_OP_BOL: u8 = 6u8
+priv const RX_OP_EOL: u8 = 7u8
+priv const RX_NONE: u16 = 0xFFFFu16
+
+/// One Thompson NFA instruction.
+@derive(Copy, Eq)
+pub struct RxInst {
+    /// Opcode (`RX_OP_*`).
+    pub op: u8
+    /// Lowercased byte (for `CHAR`) or class index (for `CLASS`).
+    pub arg: u8
+    /// Primary next state.
+    pub out1: u16
+    /// Secondary next state (for `SPLIT`).
+    pub out2: u16
+}
+
+/// 256-bit ASCII/byte character class bitset.
+@derive(Copy, Eq)
+pub struct RxClass {
+    /// Four 64-bit words covering bytes `0..=255`.
+    pub bits: [u64; 4]
+}
+
+/// Compiled, ReDoS-safe regular expression.
+pub struct EmiRegex {
+    /// `true` when compilation succeeded.
+    pub valid: bool
+    /// `true` for case-insensitive ASCII matching.
+    pub case_insensitive: bool
+    /// Start state index in `insts`.
+    pub start: u16
+    /// NFA instruction table (`len <= REGEX_MAX_STATES`).
+    pub insts: Vec<RxInst>
+    /// Character class bitsets (`len <= REGEX_MAX_CLASSES`).
+    pub classes: Vec<RxClass>
+}
+
+/// Returns an invalid/empty `EmiRegex`.
+pub fn regex_invalid() -> EmiRegex {
+    EmiRegex {
+        valid: false
+        case_insensitive: true
+        start: 0u16
+        insts: Vec.new<RxInst>()
+        classes: Vec.new<RxClass>()
+    }
+}
+
+priv struct RxFrag {
+    priv start: u16
+    priv outs: Vec<(u16, bool)>
+}
+
+priv struct RxComp {
+    priv pos: u64
+    priv depth: u32
+    priv ci: bool
+    priv ok: bool
+    priv insts: Vec<RxInst>
+    priv classes: Vec<RxClass>
+}
+
+/// Compiles `pattern` into a linear-time Thompson NFA `EmiRegex`.
+pub fn regex_compile(pattern: str, case_insensitive: bool) -> EmiRegex {
+    if pattern.len() > REGEX_MAX_PAT {
+        return regex_invalid()
+    }
+    let c: RxComp = RxComp {
+        pos: 0u64
+        depth: 0u32
+        ci: case_insensitive
+        ok: true
+        insts: Vec.new<RxInst>()
+        classes: Vec.new<RxClass>()
+    }
+    if pattern.is_empty() {
+        let m: u16 = rx_emit(mut c, RX_OP_MATCH, 0u8, RX_NONE, RX_NONE)
+        return EmiRegex { valid: true, case_insensitive: case_insensitive, start: m, insts: move c.insts, classes: move c.classes }
+    }
+    let frag: RxFrag = rx_parse_alt(pattern, mut c)
+    if !c.ok || c.pos != pattern.len() {
+        return regex_invalid()
+    }
+    let m: u16 = rx_emit(mut c, RX_OP_MATCH, 0u8, RX_NONE, RX_NONE)
+    if !c.ok { return regex_invalid() }
+    rx_patch(mut c, frag.outs.view_of(), m)
+    EmiRegex {
+        valid: true
+        case_insensitive: case_insensitive
+        start: frag.start
+        insts: move c.insts
+        classes: move c.classes
+    }
+}
+
+/// Returns `true` if `rx` matches anywhere inside `text` (zero heap allocations, linear time).
+@budget(max_heap_allocs: 0)
+pub fn regex_find(rx: EmiRegex, text: str) -> bool {
+    if !rx.valid || rx.insts.is_empty() || rx.insts.len() > REGEX_MAX_STATES {
+        return false
+    }
+    let n: u64 = text.len()
+    let cur: [u64; 4] = [0u64; 4]
+    let nxt: [u64; 4] = [0u64; 4]
+    let insts: [RxInst] = rx.insts.view_of()
+    let classes: [RxClass] = rx.classes.view_of()
+    let i: u64 = 0u64
+    while i <= n {
+        let at_bol: bool = i == 0u64
+        let at_eol: bool = i == n
+        // Unanchored search: seed `rx.start` at every position.
+        rx_add_state(insts, mut cur, rx.start, at_bol, at_eol)
+        // Re-close any states that were added before reaching EOL.
+        if at_eol {
+            let eol_set: [u64; 4] = [0u64; 4]
+            let s: u64 = 0u64
+            while s < insts.len() {
+                if rx_bit_get(cur, s) {
+                    rx_add_state(insts, mut eol_set, s.to_u16(), at_bol, true)
+                }
+                s += 1u64
+            }
+            cur = eol_set
+        }
+        if rx_has_match(insts, cur) {
+            return true
+        }
+        if i == n { break }
+        let ch_raw: u8 = text.byte(i)
+        let ch: u8 = if rx.case_insensitive { ascii_lower_byte(ch_raw) } else { ch_raw }
+        nxt = [0u64; 4]
+        let next_eol: bool = (i + 1u64) == n
+        let s: u64 = 0u64
+        while s < insts.len() {
+            if rx_bit_get(cur, s) {
+                let ins: RxInst = insts[s]
+                if ins.op == RX_OP_CHAR {
+                    if ch == ins.arg {
+                        rx_add_state(insts, mut nxt, ins.out1, false, next_eol)
+                    }
+                } else if ins.op == RX_OP_ANY {
+                    if ch_raw != 10u8 {
+                        rx_add_state(insts, mut nxt, ins.out1, false, next_eol)
+                    }
+                } else if ins.op == RX_OP_CLASS {
+                    let ci: u64 = ins.arg.to_u64()
+                    if ci < classes.len() && rx_bit_get(classes[ci].bits, ch.to_u64()) {
+                        rx_add_state(insts, mut nxt, ins.out1, false, next_eol)
+                    }
+                }
+            }
+            s += 1u64
+        }
+        cur = nxt
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_bit_get(bits: [u64; 4], idx: u64) -> bool {
+    let w: u64 = idx >> 6u64
+    let b: u64 = idx & 63u64
+    if w >= 4u64 { return false }
+    (bits[w] & (1u64 << b)) != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_bit_set(mut bits: [u64; 4], idx: u64) {
+    let w: u64 = idx >> 6u64
+    let b: u64 = idx & 63u64
+    if w < 4u64 {
+        bits[w] = bits[w] | (1u64 << b)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_has_match(insts: [RxInst], bits: [u64; 4]) -> bool {
+    let s: u64 = 0u64
+    while s < insts.len() {
+        if rx_bit_get(bits, s) && insts[s].op == RX_OP_MATCH {
+            return true
+        }
+        s += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rx_add_state(insts: [RxInst], mut bits: [u64; 4], start: u16, at_bol: bool, at_eol: bool) {
+    if start == RX_NONE || start.to_u64() >= insts.len() { return }
+    let stack: [u16; 256] = [0u16; 256]
+    let sp: u64 = 1u64
+    stack[0u64] = start
+    while sp > 0u64 {
+        sp -= 1u64
+        let st: u16 = stack[sp]
+        if st == RX_NONE { continue }
+        let su: u64 = st.to_u64()
+        if su >= insts.len() || rx_bit_get(bits, su) { continue }
+        let ins: RxInst = insts[su]
+        if ins.op == RX_OP_BOL {
+            if at_bol && ins.out1 != RX_NONE && sp < 256u64 {
+                rx_bit_set(mut bits, su)
+                stack[sp] = ins.out1
+                sp += 1u64
+            }
+            continue
+        }
+        if ins.op == RX_OP_EOL {
+            if at_eol && ins.out1 != RX_NONE && sp < 256u64 {
+                rx_bit_set(mut bits, su)
+                stack[sp] = ins.out1
+                sp += 1u64
+            }
+            continue
+        }
+        rx_bit_set(mut bits, su)
+        if ins.op == RX_OP_SPLIT {
+            if ins.out2 != RX_NONE && sp < 256u64 {
+                stack[sp] = ins.out2
+                sp += 1u64
+            }
+            if ins.out1 != RX_NONE && sp < 256u64 {
+                stack[sp] = ins.out1
+                sp += 1u64
+            }
+        } else if ins.op == RX_OP_JMP {
+            if ins.out1 != RX_NONE && sp < 256u64 {
+                stack[sp] = ins.out1
+                sp += 1u64
+            }
+        }
+    }
+}
+
+priv fn rx_emit(mut c: RxComp, op: u8, arg: u8, out1: u16, out2: u16) -> u16 {
+    if c.insts.len() >= REGEX_MAX_STATES {
+        c.ok = false
+        return RX_NONE
+    }
+    let idx: u16 = c.insts.len().to_u16()
+    c.insts.push(RxInst { op: op, arg: arg, out1: out1, out2: out2 })
+    idx
+}
+
+priv fn rx_patch(mut c: RxComp, outs: [(u16, bool)], target: u16) {
+    for i in 0u64..outs.len() {
+        let (idx, second): (u16, bool) = outs[i]
+        if idx.to_u64() < c.insts.len() {
+            if second { c.insts[idx.to_u64()].out2 = target }
+            else { c.insts[idx.to_u64()].out1 = target }
+        }
+    }
+}
+
+priv fn rx_empty_frag(mut c: RxComp) -> RxFrag {
+    let j: u16 = rx_emit(mut c, RX_OP_JMP, 0u8, RX_NONE, RX_NONE)
+    RxFrag { start: j, outs: [(j, false)] }
+}
+
+priv fn rx_parse_alt(pat: str, mut c: RxComp) -> RxFrag {
+    let left: RxFrag = rx_parse_concat(pat, mut c)
+    while c.ok && c.pos < pat.len() && pat.byte(c.pos) == 124u8 {
+        c.pos += 1u64
+        let right: RxFrag = rx_parse_concat(pat, mut c)
+        let sp: u16 = rx_emit(mut c, RX_OP_SPLIT, 0u8, left.start, right.start)
+        let outs: Vec<(u16, bool)> = move left.outs
+        for i in 0u64..right.outs.len() { outs.push(right.outs[i]) }
+        left = RxFrag { start: sp, outs: move outs }
+    }
+    left
+}
+
+priv fn rx_parse_concat(pat: str, mut c: RxComp) -> RxFrag {
+    let has: bool = false
+    let acc: RxFrag = RxFrag { start: RX_NONE, outs: Vec.new<(u16, bool)>() }
+    while c.ok && c.pos < pat.len() {
+        let ch: u8 = pat.byte(c.pos)
+        if ch == 124u8 || ch == 41u8 { break }
+        let piece: RxFrag = rx_parse_repeat(pat, mut c)
+        if !c.ok { break }
+        if !has {
+            acc = move piece
+            has = true
+        } else {
+            rx_patch(mut c, acc.outs.view_of(), piece.start)
+            acc = RxFrag { start: acc.start, outs: move piece.outs }
+        }
+    }
+    if !has { rx_empty_frag(mut c) } else { acc }
+}
+
+priv fn rx_parse_repeat(pat: str, mut c: RxComp) -> RxFrag {
+    let atom: RxFrag = rx_parse_atom(pat, mut c)
+    while c.ok && c.pos < pat.len() {
+        let ch: u8 = pat.byte(c.pos)
+        if ch == 42u8 {
+            c.pos += 1u64
+            let sp: u16 = rx_emit(mut c, RX_OP_SPLIT, 0u8, atom.start, RX_NONE)
+            rx_patch(mut c, atom.outs.view_of(), sp)
+            atom = RxFrag { start: sp, outs: [(sp, true)] }
+        } else if ch == 43u8 {
+            c.pos += 1u64
+            let sp: u16 = rx_emit(mut c, RX_OP_SPLIT, 0u8, atom.start, RX_NONE)
+            rx_patch(mut c, atom.outs.view_of(), sp)
+            atom = RxFrag { start: atom.start, outs: [(sp, true)] }
+        } else if ch == 63u8 {
+            c.pos += 1u64
+            let sp: u16 = rx_emit(mut c, RX_OP_SPLIT, 0u8, atom.start, RX_NONE)
+            let outs: Vec<(u16, bool)> = move atom.outs
+            outs.push((sp, true))
+            atom = RxFrag { start: sp, outs: move outs }
+        } else {
+            break
+        }
+    }
+    atom
+}
+
+priv fn rx_parse_atom(pat: str, mut c: RxComp) -> RxFrag {
+    if c.pos >= pat.len() {
+        c.ok = false
+        return RxFrag { start: RX_NONE, outs: Vec.new<(u16, bool)>() }
+    }
+    let ch: u8 = pat.byte(c.pos)
+    if ch == 40u8 {
+        if c.depth >= 16u32 {
+            c.ok = false
+            return RxFrag { start: RX_NONE, outs: Vec.new<(u16, bool)>() }
+        }
+        c.pos += 1u64
+        // Optional non-capturing `(?:...)`
+        if c.pos + 1u64 < pat.len() && pat.byte(c.pos) == 63u8 && pat.byte(c.pos + 1u64) == 58u8 {
+            c.pos += 2u64
+        }
+        c.depth += 1u32
+        let inner: RxFrag = rx_parse_alt(pat, mut c)
+        c.depth -= 1u32
+        if c.pos >= pat.len() || pat.byte(c.pos) != 41u8 {
+            c.ok = false
+            return inner
+        }
+        c.pos += 1u64
+        return inner
+    }
+    if ch == 42u8 || ch == 43u8 || ch == 63u8 || ch == 41u8 {
+        c.ok = false
+        return RxFrag { start: RX_NONE, outs: Vec.new<(u16, bool)>() }
+    }
+    if ch == 46u8 {
+        c.pos += 1u64
+        let s: u16 = rx_emit(mut c, RX_OP_ANY, 0u8, RX_NONE, RX_NONE)
+        return RxFrag { start: s, outs: [(s, false)] }
+    }
+    if ch == 94u8 {
+        c.pos += 1u64
+        let s: u16 = rx_emit(mut c, RX_OP_BOL, 0u8, RX_NONE, RX_NONE)
+        return RxFrag { start: s, outs: [(s, false)] }
+    }
+    if ch == 36u8 {
+        c.pos += 1u64
+        let s: u16 = rx_emit(mut c, RX_OP_EOL, 0u8, RX_NONE, RX_NONE)
+        return RxFrag { start: s, outs: [(s, false)] }
+    }
+    if ch == 91u8 {
+        return rx_parse_class(pat, mut c)
+    }
+    if ch == 92u8 {
+        c.pos += 1u64
+        if c.pos >= pat.len() {
+            c.ok = false
+            return RxFrag { start: RX_NONE, outs: Vec.new<(u16, bool)>() }
+        }
+        let e: u8 = pat.byte(c.pos)
+        c.pos += 1u64
+        if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 {
+            let bits: [u64; 4] = [0u64; 4]
+            rx_add_shorthand(mut bits, e)
+            return rx_emit_class(mut c, bits)
+        }
+        let lit: u8 = if e == 110u8 { 10u8 } else if e == 116u8 { 9u8 } else if e == 114u8 { 13u8 } else { e }
+        let b: u8 = if c.ci { ascii_lower_byte(lit) } else { lit }
+        let s: u16 = rx_emit(mut c, RX_OP_CHAR, b, RX_NONE, RX_NONE)
+        return RxFrag { start: s, outs: [(s, false)] }
+    }
+    c.pos += 1u64
+    let b: u8 = if c.ci { ascii_lower_byte(ch) } else { ch }
+    let s: u16 = rx_emit(mut c, RX_OP_CHAR, b, RX_NONE, RX_NONE)
+    RxFrag { start: s, outs: [(s, false)] }
+}
+
+priv fn rx_add_shorthand(mut bits: [u64; 4], e: u8) {
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let b: u8 = i.to_u8()
+        let is_d: bool = b >= 48u8 && b <= 57u8
+        let is_w: bool = is_d || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        let is_s: bool = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        let hit: bool = if e == 100u8 { is_d }
+            else if e == 68u8 { !is_d }
+            else if e == 119u8 { is_w }
+            else if e == 87u8 { !is_w }
+            else if e == 115u8 { is_s }
+            else { !is_s }
+        if hit { rx_bit_set(mut bits, i) }
+        i += 1u64
+    }
+}
+
+priv fn rx_emit_class(mut c: RxComp, bits: [u64; 4]) -> RxFrag {
+    if c.classes.len() >= REGEX_MAX_CLASSES {
+        c.ok = false
+        return RxFrag { start: RX_NONE, outs: Vec.new<(u16, bool)>() }
+    }
+    let ci: u8 = c.classes.len().to_u8()
+    c.classes.push(RxClass { bits: bits })
+    let s: u16 = rx_emit(mut c, RX_OP_CLASS, ci, RX_NONE, RX_NONE)
+    RxFrag { start: s, outs: [(s, false)] }
+}
+
+priv fn rx_parse_class(pat: str, mut c: RxComp) -> RxFrag {
+    c.pos += 1u64
+    let neg: bool = false
+    if c.pos < pat.len() && pat.byte(c.pos) == 94u8 {
+        neg = true
+        c.pos += 1u64
+    }
+    let bits: [u64; 4] = [0u64; 4]
+    let first: bool = true
+    let closed: bool = false
+    while c.pos < pat.len() {
+        let ch: u8 = pat.byte(c.pos)
+        if ch == 93u8 && !first {
+            c.pos += 1u64
+            closed = true
+            break
+        }
+        first = false
+        let lo: u8 = ch
+        c.pos += 1u64
+        if ch == 92u8 {
+            if c.pos >= pat.len() { break }
+            let e: u8 = pat.byte(c.pos)
+            c.pos += 1u64
+            if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 {
+                rx_add_shorthand(mut bits, e)
+                continue
+            }
+            lo = e
+        }
+        if c.pos + 1u64 < pat.len() && pat.byte(c.pos) == 45u8 && pat.byte(c.pos + 1u64) != 93u8 {
+            c.pos += 1u64
+            let hi: u8 = pat.byte(c.pos)
+            c.pos += 1u64
+            if hi == 92u8 && c.pos < pat.len() {
+                hi = pat.byte(c.pos)
+                c.pos += 1u64
+            }
+            if lo <= hi {
+                let k: u64 = lo.to_u64()
+                while k <= hi.to_u64() {
+                    let kb: u8 = if c.ci { ascii_lower_byte(k.to_u8()) } else { k.to_u8() }
+                    rx_bit_set(mut bits, kb.to_u64())
+                    k += 1u64
+                }
+            }
+        } else {
+            let kb: u8 = if c.ci { ascii_lower_byte(lo) } else { lo }
+            rx_bit_set(mut bits, kb.to_u64())
+        }
+    }
+    if !closed {
+        c.ok = false
+        return RxFrag { start: RX_NONE, outs: Vec.new<(u16, bool)>() }
+    }
+    if neg {
+        for w in 0u64..4u64 {
+            bits[w] = bits[w] ^ std.u64.MAX
+        }
+    }
+    rx_emit_class(mut c, bits)
+}

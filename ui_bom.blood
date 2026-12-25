@@ -1,0 +1,345 @@
+namespace emi
+
+// `BoMScreen`: EMI's signature interactive 2D Recipe Tree / Bill of Materials.
+// Uses `Ui.push_pose`/`Ui.pop_pose` + `Ui.item_ex` (`UI_ITEM_FLAG_EXACT_SIZE`)
+// inside `HOOK_HUD_PHASE` for crisp native pan & zoom, and exact scaled integer
+// coordinates when rendered inside `HOOK_HUD_2D` (standalone `MarrowScreen`).
+
+/// Click/hover target inside `BoMScreen`.
+@derive(Copy, Eq)
+pub enum BomHit {
+    /// Empty canvas (drag to pan, scroll to zoom).
+    Canvas
+    /// A tree node (`node_idx` into `MaterialTree.nodes`).
+    Node { node_idx: u32 }
+    /// A cost or leftover cell.
+    Cost { idx: u32, is_rem: bool }
+    /// Batch multiplier badge (`xN`; LMB = ideal batch, scroll = +/-).
+    BatchBadge
+    /// Batch `-` button.
+    BatchMinus
+    /// Batch `+` button.
+    BatchPlus
+    /// View / Craft mode toggle button.
+    ModeBtn
+    /// Zoom out `-` button.
+    ZoomOut
+    /// Zoom in `+` button.
+    ZoomIn
+    /// Reset pan & zoom button.
+    ZoomReset
+    /// Back / close button.
+    BackBtn
+    /// Help `?` button.
+    HelpBtn
+}
+
+/// Fixed HUD-space toolbar rects for `BoMScreen`.
+@derive(Copy, Eq)
+pub struct BomToolbar {
+    /// Back button.
+    pub back: IRect
+    /// Batch `-`.
+    pub b_minus: IRect
+    /// Batch `+`.
+    pub b_plus: IRect
+    /// Mode toggle (`View` / `Craft`).
+    pub mode: IRect
+    /// Zoom `-`.
+    pub z_out: IRect
+    /// Zoom reset (`100%`).
+    pub z_reset: IRect
+    /// Zoom `+`.
+    pub z_in: IRect
+    /// Help `?`.
+    pub help: IRect
+}
+
+/// Computes `BoMScreen` toolbar rects for viewport `(vw, vh)`.
+@budget(max_heap_allocs: 0)
+pub fn bom_toolbar_rects(vw: i32, vh: i32) -> BomToolbar {
+    let y: i32 = 6i32
+    BomToolbar {
+        back: irect(6i32, y, 42i32, 16i32)
+        b_minus: irect(54i32, y, 16i32, 16i32)
+        b_plus: irect(116i32, y, 16i32, 16i32)
+        mode: irect(138i32, y, 68i32, 16i32)
+        z_out: irect(vw - 98i32, y, 16i32, 16i32)
+        z_reset: irect(vw - 80i32, y, 36i32, 16i32)
+        z_in: irect(vw - 42i32, y, 16i32, 16i32)
+        help: irect(vw - 22i32, vh - 22i32, 16i32, 16i32)
+    }
+}
+
+/// Converts screen-space `(mx, my)` to tree-local integer coordinates.
+@budget(max_heap_allocs: 0)
+pub fn bom_screen_to_local(bom: BoMState, vw: i32, vh: i32, mx: i32, my: i32) -> (i32, i32) {
+    let sc: f32 = bom_zoom_scale(bom.zoom)
+    let lx: f32 = (mx.to_f32() - (vw / 2i32).to_f32()) / sc - bom.off_x
+    let ly: f32 = (my.to_f32() - (vh / 2i32).to_f32()) / sc - bom.off_y
+    (lx.to_i32(), ly.to_i32())
+}
+
+/// Hit-tests `(mx, my)` against `BoMScreen`.
+pub fn bom_hit_test(bom: BoMState, vw: i32, vh: i32, mx: i32, my: i32) -> BomHit {
+    let tb: BomToolbar = bom_toolbar_rects(vw, vh)
+    if irect_contains(tb.back, mx, my) { return .BackBtn }
+    if irect_contains(tb.b_minus, mx, my) { return .BatchMinus }
+    if irect_contains(tb.b_plus, mx, my) { return .BatchPlus }
+    if irect_contains(tb.mode, mx, my) { return .ModeBtn }
+    if irect_contains(tb.z_out, mx, my) { return .ZoomOut }
+    if irect_contains(tb.z_reset, mx, my) { return .ZoomReset }
+    if irect_contains(tb.z_in, mx, my) { return .ZoomIn }
+    if irect_contains(tb.help, mx, my) { return .HelpBtn }
+    if bom.tree is .None { return .Canvas }
+    let (lx, ly): (i32, i32) = bom_screen_to_local(bom, vw, vh, mx, my)
+    if irect_contains(bom.layout.batch_rect, lx, ly) { return .BatchBadge }
+    for i in 0u64..bom.layout.nodes.len() {
+        let ln: BomLayoutNode = bom.layout.nodes[i]
+        if irect_contains(irect(ln.cx - 12i32, ln.cy - 12i32, 24i32, 24i32), lx, ly) {
+            return .Node { node_idx: ln.node_idx }
+        }
+    }
+    for i in 0u64..bom.layout.costs.len() {
+        let lc: BomLayoutCost = bom.layout.costs[i]
+        if irect_contains(irect(lc.x - 1i32, lc.y - 1i32, 20i32, 20i32), lx, ly) {
+            return .Cost { idx: lc.idx, is_rem: lc.is_rem }
+        }
+    }
+    .Canvas
+}
+
+/// Renders `BoMScreen`. Set `in_hud_phase = true` when called from `HUD_PHASE_CONTAINER_WIDGETS`.
+pub fn render_bom_screen(
+    bom: BoMState,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    vw: i32,
+    vh: i32,
+    mx: i32,
+    my: i32,
+    time_ms: u64,
+    in_hud_phase: bool,
+) needs { marrow.Ui } {
+    // 1. Neutral deepslate blueprint backdrop with subtle 24px pixel grid.
+    fill_rect(0i32, 0i32, vw, vh, 0x1010_12F4u32)
+    let sc: f32 = bom_zoom_scale(bom.zoom)
+    let step: i32 = clamp_i32((24.0f32 * sc).to_i32(), 12i32, 48i32)
+    let gx0: i32 = ((vw / 2i32 + (bom.off_x * sc).to_i32()) % step + step) % step
+    let gy0: i32 = ((vh / 2i32 + (bom.off_y * sc).to_i32()) % step + step) % step
+    let gx: i32 = gx0
+    while gx < vw {
+        fill_rect(gx, 0i32, 1i32, vh, 0xFFFF_FF08u32)
+        gx += step
+    }
+    let gy: i32 = gy0
+    while gy < vh {
+        fill_rect(0i32, gy, vw, 1i32, 0xFFFF_FF08u32)
+        gy += step
+    }
+
+    let tb: BomToolbar = bom_toolbar_rects(vw, vh)
+    let cycle: u64 = time_ms / 1000u64
+
+    // 2. Tree contents (either via native `Ui.push_pose` in `MHP1` or scaled coords in `HOOK_HUD_2D`).
+    let batches: i64 = 1i64
+    let goal_name: str = "Recipe Tree"
+    let had_cycle: bool = false
+    if bom.tree is .Some(tree) {
+        batches = tree.batches
+        had_cycle = tree.had_cycle
+        if !tree.nodes.is_empty() && tree.nodes[0u64].entry_idx.to_u64() < cat.entries.len() {
+            goal_name = cat.entries[tree.nodes[0u64].entry_idx.to_u64()].name.clone()
+        }
+        let (lx, ly): (i32, i32) = bom_screen_to_local(bom, vw, vh, mx, my)
+        let tx: f32 = (vw / 2i32).to_f32() + bom.off_x * sc
+        let ty: f32 = (vh / 2i32).to_f32() + bom.off_y * sc
+        let pushed: bool = if in_hud_phase { marrow.Ui.push_pose(tx, ty, sc, sc, 0.0f32) } else { false }
+        let use_sc: f32 = if pushed { 1.0f32 } else { sc }
+        let ox: f32 = if pushed { 0.0f32 } else { tx }
+        let oy: f32 = if pushed { 0.0f32 } else { ty }
+        ub_draw_tree_body(tree, bom.layout, bom.crafting_mode, cat, rx, ox, oy, use_sc, lx, ly, cycle)
+        if pushed { marrow.Ui.pop_pose() }
+    } else {
+        draw_text_centered("No Recipe Tree selected", vw / 2i32, vh / 2i32 - 8i32, 1.0f32, COL_INK_LIGHT, true)
+        draw_text_centered("Click the tree button on any recipe, or run /emi tree goal <id>", vw / 2i32, vh / 2i32 + 6i32, 1.0f32, COL_INK_MUTED, true)
+    }
+
+    // 3. Top toolbar strip (always crisp 1x HUD scale).
+    fill_rect(0i32, 0i32, vw, 28i32, 0x1818_1AE8u32)
+    fill_rect(0i32, 27i32, vw, 1i32, 0x3E3E_3EFFu32)
+    draw_mc_button(tb.back, "< Back", irect_contains(tb.back, mx, my), true, true)
+    draw_mc_button(tb.b_minus, "-", irect_contains(tb.b_minus, mx, my), batches > 1i64, true)
+    draw_well(irect(72i32, 6i32, 42i32, 16i32), true)
+    draw_text_centered("x${format_compact_count(batches)}", 93i32, 10i32, 1.0f32, COL_EMI_GREEN, true)
+    draw_mc_button(tb.b_plus, "+", irect_contains(tb.b_plus, mx, my), batches < MAX_BOM_BATCHES, true)
+    let mode_lbl: str = if bom.crafting_mode { "Mode: Craft" } else { "Mode: View" }
+    draw_mc_button(tb.mode, mode_lbl, irect_contains(tb.mode, mx, my), true, true)
+    if vw >= 460i32 {
+        let title: str = if had_cycle { "$goal_name (cycle cut)" } else { goal_name }
+        draw_text_centered(title, vw / 2i32 + 24i32, 10i32, 1.0f32, COL_INK_LIGHT, true)
+    }
+    let pct: i32 = (sc * 100.0f32 + 0.5f32).to_i32()
+    draw_mc_button(tb.z_out, "-", irect_contains(tb.z_out, mx, my), bom.zoom > -3i32, true)
+    draw_mc_button(tb.z_reset, "$pct%", irect_contains(tb.z_reset, mx, my), true, true)
+    draw_mc_button(tb.z_in, "+", irect_contains(tb.z_in, mx, my), bom.zoom < 4i32, true)
+    draw_mc_button(tb.help, "?", irect_contains(tb.help, mx, my), true, true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ub_sx(ox: f32, sc: f32, v: i32) -> i32 {
+    (ox + v.to_f32() * sc).to_i32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ub_ss(sc: f32, v: i32) -> i32 {
+    let r: i32 = (v.to_f32() * sc).to_i32()
+    if r < 1i32 { 1i32 } else { r }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ub_progress_color(p: BomProgress, craft_mode: bool) -> u32 {
+    if !craft_mode { return 0x8A8A_92FFu32 }
+    match p {
+        .Completed => COL_OK
+        .Craftable => COL_CYAN
+        .Partial => COL_WARN
+        .Unstarted => 0x8A8A_92FFu32
+    }
+}
+
+priv fn ub_draw_tree_body(
+    tree: MaterialTree,
+    lay: BomLayout,
+    craft_mode: bool,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    ox: f32,
+    oy: f32,
+    sc: f32,
+    lx: i32,
+    ly: i32,
+    cycle: u64,
+) needs { marrow.Ui } {
+    let thick: i32 = if sc >= 1.5f32 { 2i32 } else { 1i32 }
+    // 1. Orthogonal pixel connector lines.
+    for i in 0u64..lay.edges.len() {
+        let e: BomLayoutEdge = lay.edges[i]
+        let cn: BomNode = tree.nodes[e.child_idx.to_u64()]
+        let col: u32 = if cn.cycle_cut { COL_DANGER } else { ub_progress_color(cn.progress, craft_mode) }
+        let px: i32 = ub_sx(ox, sc, e.px)
+        let py: i32 = ub_sx(oy, sc, e.py)
+        let my: i32 = ub_sx(oy, sc, e.mid_y)
+        let cx: i32 = ub_sx(ox, sc, e.cx)
+        let cy: i32 = ub_sx(oy, sc, e.cy)
+        fill_rect(px, py, thick, my - py + thick, col)
+        let hx0: i32 = if px < cx { px } else { cx }
+        let hw: i32 = (if px < cx { cx - px } else { px - cx }) + thick
+        fill_rect(hx0, my, hw, thick, col)
+        fill_rect(cx, my, thick, cy - my + thick, col)
+    }
+
+    // 2. Tree nodes.
+    let box_s: i32 = ub_ss(sc, 22i32)
+    let ico_s: i32 = ub_ss(sc, 16i32)
+    let ico_pad: i32 = (box_s - ico_s) / 2i32
+    for i in 0u64..lay.nodes.len() {
+        let ln: BomLayoutNode = lay.nodes[i]
+        let nd: BomNode = tree.nodes[ln.node_idx.to_u64()]
+        let nx: i32 = ub_sx(ox, sc, ln.cx - 11i32)
+        let ny: i32 = ub_sx(oy, sc, ln.cy - 11i32)
+        let hov: bool = irect_contains(irect(ln.cx - 12i32, ln.cy - 12i32, 24i32, 24i32), lx, ly)
+        let border: u32 = if hov { COL_WHITE }
+            else if nd.cycle_cut { COL_DANGER }
+            else if ln.node_idx == 0u32 { COL_EMI_GREEN }
+            else if craft_mode { ub_progress_color(nd.progress, true) }
+            else if nd.tag_hash != 0u64 { 0x55FF_AAFFu32 }
+            else if nd.recipe_idx != NONE_U32 { 0x6E6E_78FFu32 }
+            else { 0x4444_4AFFu32 }
+        let bg: u32 = if craft_mode && nd.progress == .Completed { 0x1A33_22FFu32 }
+            else if craft_mode && nd.progress == .Craftable { 0x182E_36FFu32 }
+            else if ln.node_idx == 0u32 { 0x242A_26FFu32 }
+            else { 0x1E1E_22FFu32 }
+        fill_rect(nx, ny, box_s, box_s, bg)
+        draw_border(nx, ny, box_s, box_s, border)
+        // Cycle tag members for unresolved tag nodes.
+        let disp_e: u32 = if nd.tag_hash != 0u64 {
+            if cat.tag_by_hash.lookup(nd.tag_hash) is .Some(ti) {
+                let mn: u64 = cat.tags[ti.to_u64()].members.len()
+                if mn > 0u64 { cat.tags[ti.to_u64()].members[cycle % mn] } else { nd.entry_idx }
+            } else { nd.entry_idx }
+        } else { nd.entry_idx }
+        draw_entry_icon(cat, disp_e, nx + ico_pad, ny + ico_pad, ico_s, COL_WHITE, true)
+        // Mini status corner markers: folded (+), tag (#), cycle (!), alt recipe dot.
+        if nd.folded {
+            fill_rect(nx + box_s - 5i32, ny + 1i32, 4i32, 4i32, COL_WARN)
+        } else if nd.cycle_cut {
+            fill_rect(nx + box_s - 5i32, ny + 1i32, 4i32, 4i32, COL_DANGER)
+        } else if nd.has_alts {
+            fill_rect(nx + box_s - 4i32, ny + 1i32, 3i32, 3i32, COL_EMI_BLUE)
+        }
+        if nd.recipe_idx != NONE_U32 && nd.recipe_idx.to_u64() < rx.recipes.len() {
+            let _ = rx.recipes[nd.recipe_idx.to_u64()].cat_idx
+        }
+        // Quantity label directly beneath the node box (or inside bottom-right).
+        let show_n: i64 = if craft_mode { nd.still_needed } else { nd.total_needed }
+        let lbl: str = if nd.catalyst { "cat" }
+            else if craft_mode && nd.progress == .Completed { "ok" }
+            else { format_compact_count(show_n) }
+        let lcol: u32 = if nd.catalyst { COL_WARN }
+            else if craft_mode && nd.progress == .Completed { COL_OK }
+            else if craft_mode && nd.progress == .Partial { COL_WARN }
+            else { COL_WHITE }
+        let ts: f32 = clamp_f32(sc, 0.75f32, 1.5f32)
+        draw_text_centered(lbl, ub_sx(ox, sc, ln.cx), ny + box_s + 1i32, ts, lcol, true)
+    }
+
+    // 3. Batch badge beside root node (`xN`).
+    let br: IRect = lay.batch_rect
+    let bhov: bool = irect_contains(br, lx, ly)
+    let bx: i32 = ub_sx(ox, sc, br.x)
+    let by: i32 = ub_sx(oy, sc, br.y)
+    let bw: i32 = ub_ss(sc, br.w)
+    let bh: i32 = ub_ss(sc, br.h)
+    fill_rect(bx, by, bw, bh, if bhov { 0x2E38_30FFu32 } else { 0x1A1E_1CFFu32 })
+    draw_border(bx, by, bw, bh, if bhov { COL_EMI_GREEN } else { 0x4A54_4CFFu32 })
+    draw_text_centered("x${format_compact_count(tree.batches)}", bx + bw / 2i32, by + (bh - 8i32) / 2i32, clamp_f32(sc, 0.75f32, 1.5f32), if bhov { COL_EMI_GREEN } else { COL_INK_LIGHT }, true)
+
+    // 4. Total Cost & Leftovers headers + cells.
+    let ts: f32 = clamp_f32(sc, 0.75f32, 1.5f32)
+    let ch_lbl: str = if craft_mode { "Total Cost (Remaining)" } else { "Total Cost" }
+    let cy_hdr: i32 = ub_sx(oy, sc, lay.cost_y)
+    fill_rect(ub_sx(ox, sc, -90i32), cy_hdr - 5i32, ub_ss(sc, 180i32), 1i32, 0x3E3E_46FFu32)
+    draw_text_centered(ch_lbl, ub_sx(ox, sc, 0i32), cy_hdr, ts, COL_INK_LIGHT, true)
+    if lay.rem_y > 0i32 {
+        draw_text_centered("Leftovers", ub_sx(ox, sc, 0i32), ub_sx(oy, sc, lay.rem_y), ts, COL_CYAN, true)
+    }
+    let cs: i32 = ub_ss(sc, 20i32)
+    let cpad: i32 = (cs - ico_s) / 2i32
+    for i in 0u64..lay.costs.len() {
+        let lc: BomLayoutCost = lay.costs[i]
+        let ce: BomCostEntry = if lc.is_rem { tree.remainders[lc.idx.to_u64()] } else { tree.costs[lc.idx.to_u64()] }
+        let cx: i32 = ub_sx(ox, sc, lc.x - 1i32)
+        let cy: i32 = ub_sx(oy, sc, lc.y - 1i32)
+        let hov: bool = irect_contains(irect(lc.x - 1i32, lc.y - 1i32, 20i32, 20i32), lx, ly)
+        let bcol: u32 = if hov { COL_WHITE }
+            else if lc.is_rem { COL_CYAN }
+            else if ce.missing == 0i64 { COL_OK }
+            else if ce.have > 0i64 { COL_WARN }
+            else if craft_mode { COL_DANGER }
+            else { 0x4C4C_54FFu32 }
+        fill_rect(cx, cy, cs, cs, 0x1A1A_1EFFu32)
+        draw_border(cx, cy, cs, cs, bcol)
+        draw_entry_icon(cat, ce.entry_idx, cx + cpad, cy + cpad, ico_s, COL_WHITE, true)
+        let val: i64 = if lc.is_rem { ce.amount } else if craft_mode { ce.missing } else { ce.amount }
+        let vlbl: str = if !lc.is_rem && craft_mode && ce.missing == 0i64 { "ok" }
+            else if ce.chance_bps < 10000u16 { "~${format_compact_count(val)}" }
+            else { format_compact_count(val) }
+        let vcol: u32 = if lc.is_rem { COL_CYAN }
+            else if ce.missing == 0i64 { COL_OK }
+            else if ce.have > 0i64 { COL_WARN }
+            else if craft_mode { COL_DANGER }
+            else { COL_WHITE }
+        draw_text_centered(vlbl, cx + cs / 2i32, cy + cs + 1i32, ts, vcol, true)
+    }
+}

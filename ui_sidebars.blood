@@ -1,0 +1,703 @@
+namespace emi
+
+// Layout, exclusion-area solver, rendering, and hit-testing for EMI's 4 configurable
+// sidebars (Left, Right, Top, Bottom), subpanels, search bar, and corner buttons.
+
+/// Runtime pagination/tab state for one of the 4 sidebars.
+@derive(Copy, Eq)
+pub struct SidebarRuntime {
+    /// Active index into `SidebarCfg.pages`.
+    pub page_type_idx: u32
+    /// Active item page (`0`-based) for the primary panel.
+    pub page: u32
+    /// Computed outer panel rect (including header & theme padding).
+    pub outer: IRect
+    /// Computed primary grid rect (slots start here, 18x18 pitch).
+    pub grid: IRect
+    /// Computed header rect (empty when `HeaderType.Invisible`).
+    pub header: IRect
+    /// Prev-page button rect.
+    pub btn_prev: IRect
+    /// Next-page button rect.
+    pub btn_next: IRect
+    /// Cycle-page-type button rect.
+    pub btn_cycle: IRect
+    /// Slot columns in `grid`.
+    pub cols: i32
+    /// Slot rows in primary `grid`.
+    pub rows: i32
+    /// Total pages in primary `grid`.
+    pub total_pages: u32
+    /// Active `SidebarType`.
+    pub active_type: SidebarType
+    /// `true` when visible with at least 1x1 cell (or header).
+    pub visible: bool
+    /// Y start of stacked subpanels.
+    pub sub_y: i32
+    /// Total rows allocated to subpanels.
+    pub sub_rows: i32
+}
+
+/// Returns an empty `SidebarRuntime`.
+@budget(max_heap_allocs: 0)
+pub fn sidebar_rt_empty() -> SidebarRuntime {
+    SidebarRuntime {
+        page_type_idx: 0u32
+        page: 0u32
+        outer: irect_empty()
+        grid: irect_empty()
+        header: irect_empty()
+        btn_prev: irect_empty()
+        btn_next: irect_empty()
+        btn_cycle: irect_empty()
+        cols: 0i32
+        rows: 0i32
+        total_pages: 1u32
+        active_type: .None
+        visible: false
+        sub_y: 0i32
+        sub_rows: 0i32
+    }
+}
+
+/// Shared computed overlay chrome rects for the current frame.
+@derive(Copy, Eq)
+pub struct ChromeLayout {
+    /// Center panel bounds (container screen or `RecipeScreen`).
+    pub center: IRect
+    /// Search bar rect.
+    pub search: IRect
+    /// Bottom-left `EMI` config button (20x20).
+    pub btn_emi: IRect
+    /// Bottom-left `Recipe Tree` button (20x20).
+    pub btn_tree: IRect
+    /// 4 sidebars indexed `0=Left, 1=Right, 2=Top, 3=Bottom`.
+    pub bars: [SidebarRuntime; 4]
+}
+
+/// Returns an empty `ChromeLayout`.
+pub fn chrome_layout_empty() -> ChromeLayout {
+    ChromeLayout {
+        center: irect_empty()
+        search: irect_empty()
+        btn_emi: irect_empty()
+        btn_tree: irect_empty()
+        bars: [sidebar_rt_empty(); 4]
+    }
+}
+
+/// What the cursor is hovering/clicking inside a sidebar.
+@derive(Copy, Eq)
+pub enum SidebarHit {
+    /// Nothing in EMI's sidebar chrome.
+    None
+    /// `EMI` config button.
+    EmiButton
+    /// `Recipe Tree` button.
+    TreeButton
+    /// Search bar box.
+    SearchBar
+    /// Sidebar prev-page button (`side` 0..3).
+    PrevPage { side: u8 }
+    /// Sidebar next-page button (`side` 0..3).
+    NextPage { side: u8 }
+    /// Sidebar cycle-type button (`side` 0..3).
+    CycleType { side: u8 }
+    /// Stack cell (`side` 0..3, `kind`, `list_idx`, `entry_idx`, `recipe_idx`, `is_synth`).
+    Slot { side: u8, kind: SidebarType, list_idx: u32, entry_idx: u32, recipe_idx: u32, is_synth: bool }
+    /// Chess board square (`0..63`).
+    ChessSq { sq: u8 }
+    /// Inside a sidebar panel backdrop (consumes click so items aren't dropped outside).
+    Backdrop { side: u8 }
+}
+
+/// Returns the `SidebarCfg` for index `0=Left, 1=Right, 2=Top, 3=Bottom`.
+@budget(max_heap_allocs: 0)
+pub fn sb_side_of_idx(idx: u64) -> SidebarSide {
+    if idx == 0u64 { .Left } else if idx == 1u64 { .Right } else if idx == 2u64 { .Top } else { .Bottom }
+}
+
+/// Computes the largest exclusion-free sidebar & chrome layout (zero heap allocations!).
+@budget(max_heap_allocs: 0)
+pub fn compute_chrome_layout(
+    cfg: EmiConfig,
+    vw: i32,
+    vh: i32,
+    center: IRect,
+    has_bom_tree: bool,
+    excls: [IRect],
+    mut prev: ChromeLayout,
+) {
+    prev.center = center
+    // Bottom-left EMI & Recipe Tree 20x20 buttons.
+    let show_emi: bool = cfg.config_btn_vis != .Hidden
+    let show_tree: bool = cfg.tree_btn_vis == .Shown || (cfg.tree_btn_vis == .Auto && has_bom_tree)
+    let bx: i32 = 2i32
+    let by: i32 = vh - 22i32
+    prev.btn_emi = if show_emi { irect(bx, by, 20i32, 20i32) } else { irect_empty() }
+    prev.btn_tree = if show_tree { irect(if show_emi { bx + 22i32 } else { bx }, by, 20i32, 20i32) } else { irect_empty() }
+
+    // Reserve bottom 24px for search bar when centered (or under right sidebar).
+    let sw_center: i32 = clamp_i32(if center.w > 120i32 { center.w } else { 176i32 }, 120i32, vw - 100i32)
+    let search_h: i32 = 18i32
+    let search_y: i32 = vh - search_h - 3i32
+    if cfg.center_search_bar {
+        let sx: i32 = (vw - sw_center) / 2i32
+        prev.search = irect(sx, search_y, sw_center, search_h)
+    } else {
+        let rw: i32 = clamp_i32(vw - (center.x + center.w) - 8i32, 90i32, 216i32)
+        prev.search = irect(vw - rw - 4i32, search_y, rw, search_h)
+    }
+
+    // Available raw bands for Left, Right, Top, Bottom.
+    let left_bot: i32 = if show_emi || show_tree { vh - 24i32 } else { vh }
+    let right_bot: i32 = if !cfg.center_search_bar { vh - 24i32 } else { vh }
+    let left_band: IRect = irect(0i32, 0i32, center.x, left_bot)
+    let right_x: i32 = center.x + center.w
+    let right_band: IRect = irect(right_x, 0i32, vw - right_x, right_bot)
+    let top_band: IRect = irect(center.x, 0i32, center.w, center.y)
+    let bot_y: i32 = center.y + center.h
+    let bot_h: i32 = (if cfg.center_search_bar { search_y - 2i32 } else { vh }) - bot_y
+    let bot_band: IRect = irect(center.x, bot_y, center.w, if bot_h > 0i32 { bot_h } else { 0i32 })
+
+    sb_layout_one(cfg.left, left_band, 0u8, excls, prev.search, mut prev.bars[0u64])
+    sb_layout_one(cfg.right, right_band, 1u8, excls, prev.search, mut prev.bars[1u64])
+    sb_layout_one(cfg.top, top_band, 2u8, excls, prev.search, mut prev.bars[2u64])
+    sb_layout_one(cfg.bottom, bot_band, 3u8, excls, prev.search, mut prev.bars[3u64])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sb_layout_one(
+    sc: SidebarCfg,
+    band0: IRect,
+    side: u8,
+    excls: [IRect],
+    search_r: IRect,
+    mut rt: SidebarRuntime,
+) {
+    let keep_ti: u32 = rt.page_type_idx
+    let keep_pg: u32 = rt.page
+    rt = sidebar_rt_empty()
+    if sc.pages.is_empty() && sc.subpanels.is_empty() { return }
+    let ti: u32 = if sc.pages.is_empty() { 0u32 } else { keep_ti % sc.pages.len().to_u32() }
+    rt.page_type_idx = ti
+    rt.page = keep_pg
+    rt.active_type = if sc.pages.is_empty() { .Empty } else { sc.pages[ti.to_u64()] }
+
+    // Apply margins.
+    let bx: i32 = band0.x + sc.margins.left
+    let by: i32 = band0.y + sc.margins.top
+    let bw: i32 = band0.w - sc.margins.left - sc.margins.right
+    let bh: i32 = band0.h - sc.margins.top - sc.margins.bottom
+    if bw < 18i32 || bh < 18i32 { return }
+    let free: IRect = irect(bx, by, bw, bh)
+
+    // Trim `free` against exclusion rectangles (e.g. potion effects, clientsort buttons, recipe book, search).
+    free = sb_trim_rect(free, search_r, side)
+    let ei: u64 = 0u64
+    while ei < excls.len() {
+        free = sb_trim_rect(free, excls[ei], side)
+        ei += 1u64
+    }
+    let pad: i32 = if sc.theme == .Vanilla { 6i32 } else if sc.theme == .Modern { 2i32 } else { 0i32 }
+    let hdr_h: i32 = if sc.header == .Visible { 18i32 } else { 0i32 }
+    let avail_w: i32 = free.w - pad * 2i32
+    let avail_h: i32 = free.h - pad * 2i32 - hdr_h
+    if avail_w < 18i32 || avail_h < 18i32 { return }
+
+    let cols: i32 = clamp_i32(avail_w / 18i32, 1i32, sc.max_cols)
+    let total_rows: i32 = clamp_i32(avail_h / 18i32, 1i32, sc.max_rows)
+    if rt.active_type == .Chess {
+        if cols > 8i32 { cols = 8i32 }
+        if total_rows > 8i32 { total_rows = 8i32 }
+    }
+    // Allocate subpanel rows from the bottom of `total_rows`.
+    let want_sub: i32 = 0i32
+    let si: u64 = 0u64
+    while si < sc.subpanels.len() {
+        want_sub += sc.subpanels[si].rows
+        si += 1u64
+    }
+    let sub_rows: i32 = if want_sub >= total_rows { total_rows - 1i32 } else { want_sub }
+    if sub_rows < 0i32 { sub_rows = 0i32 }
+    let main_rows: i32 = total_rows - sub_rows
+
+    let gw: i32 = cols * 18i32
+    let gh_all: i32 = total_rows * 18i32
+    let ow: i32 = gw + pad * 2i32
+    let oh: i32 = gh_all + hdr_h + pad * 2i32
+    let ox: i32 = match sc.align.h {
+        .Left => free.x
+        .Center => free.x + (free.w - ow) / 2i32
+        .Right => free.x + free.w - ow
+    }
+    let oy: i32 = match sc.align.v {
+        .Top => free.y
+        .Center => free.y + (free.h - oh) / 2i32
+        .Bottom => free.y + free.h - oh
+    }
+    rt.outer = irect(ox, oy, ow, oh)
+    rt.cols = cols
+    rt.rows = main_rows
+    rt.sub_rows = sub_rows
+    let gx: i32 = ox + pad
+    let gy: i32 = oy + pad + hdr_h
+    rt.grid = irect(gx, gy, gw, main_rows * 18i32)
+    rt.sub_y = gy + main_rows * 18i32
+    if sc.header == .Visible {
+        let hy: i32 = oy + pad
+        rt.header = irect(gx, hy, gw, 16i32)
+        if gw >= 54i32 {
+            rt.btn_prev = irect(gx, hy, 16i32, 16i32)
+            rt.btn_next = irect(gx + gw - 16i32, hy, 16i32, 16i32)
+            rt.btn_cycle = irect(gx + 18i32, hy, gw - 36i32, 16i32)
+        } else if gw >= 32i32 {
+            rt.btn_prev = irect(gx, hy, 16i32, 16i32)
+            rt.btn_next = irect(gx + gw - 16i32, hy, 16i32, 16i32)
+        }
+    }
+    rt.visible = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sb_trim_rect(free: IRect, ex: IRect, side: u8) -> IRect {
+    if !irect_overlaps(free, ex) { return free }
+    // Keep the larger side of `free` that does not overlap `ex`, preferring edge-anchored trim.
+    let left_w: i32 = ex.x - free.x
+    let right_x: i32 = ex.x + ex.w
+    let right_w: i32 = (free.x + free.w) - right_x
+    let top_h: i32 = ex.y - free.y
+    let bot_y: i32 = ex.y + ex.h
+    let bot_h: i32 = (free.y + free.h) - bot_y
+    if side == 0u8 && left_w >= 36i32 && left_w * free.h >= free.w * top_h {
+        return irect(free.x, free.y, left_w, free.h)
+    }
+    if side == 1u8 && right_w >= 36i32 && right_w * free.h >= free.w * top_h {
+        return irect(right_x, free.y, right_w, free.h)
+    }
+    let a_l: i32 = if left_w > 0i32 { left_w * free.h } else { 0i32 }
+    let a_r: i32 = if right_w > 0i32 { right_w * free.h } else { 0i32 }
+    let a_t: i32 = if top_h > 0i32 { free.w * top_h } else { 0i32 }
+    let a_b: i32 = if bot_h > 0i32 { free.w * bot_h } else { 0i32 }
+    if a_t >= a_b && a_t >= a_l && a_t >= a_r && top_h > 0i32 {
+        irect(free.x, free.y, free.w, top_h)
+    } else if a_b >= a_l && a_b >= a_r && bot_h > 0i32 {
+        irect(free.x, bot_y, free.w, bot_h)
+    } else if a_l >= a_r && left_w > 0i32 {
+        irect(free.x, free.y, left_w, free.h)
+    } else if right_w > 0i32 {
+        irect(right_x, free.y, right_w, free.h)
+    } else {
+        irect_empty()
+    }
+}
+
+/// Returns the item count for a given `SidebarType`.
+pub fn sb_list_len(
+    kind: SidebarType,
+    filtered: [u32],
+    craftables: [u32],
+    persist: EmiPersistentData,
+    synth_favs: [FavoriteEntry],
+) -> u64 {
+    match kind {
+        .Index => filtered.len()
+        .Craftables => craftables.len()
+        .Favorites => synth_favs.len() + persist.favorites.len()
+        .LookupHistory => persist.lookup_history.len()
+        .CraftHistory => persist.craft_history.len()
+        .Chess => 64u64
+        .Empty => 0u64
+        .None => 0u64
+    }
+}
+
+/// Resolves `(entry_idx, recipe_idx, amount, is_synth)` for element `idx` of `kind`.
+pub fn sb_list_item(
+    kind: SidebarType,
+    idx: u64,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    filtered: [u32],
+    craftables: [u32],
+    persist: EmiPersistentData,
+    synth_favs: [FavoriteEntry],
+) -> (u32, u32, i64, bool) {
+    match kind {
+        .Index => {
+            if idx >= filtered.len() { (NONE_U32, NONE_U32, 1i64, false) }
+            else { (filtered[idx], NONE_U32, 1i64, false) }
+        }
+        .Craftables => {
+            if idx >= craftables.len() { return (NONE_U32, NONE_U32, 1i64, false) }
+            let ri: u32 = craftables[idx]
+            if ri.to_u64() >= rx.recipes.len() || rx.recipes[ri.to_u64()].out_len == 0u16 {
+                return (NONE_U32, NONE_U32, 1i64, false)
+            }
+            let os: OutputSlot = rx.out_pool[rx.recipes[ri.to_u64()].out_off.to_u64()]
+            (os.entry_idx, ri, os.amount, false)
+        }
+        .Favorites => {
+            if idx < synth_favs.len() {
+                let ei: u32 = catalog_find(cat, synth_favs[idx].stack_hash)
+                let ri: u32 = if synth_favs[idx].recipe_hash == 0u64 { NONE_U32 } else { rx.by_id.lookup(synth_favs[idx].recipe_hash) ?? NONE_U32 }
+                return (ei, ri, synth_favs[idx].amount, true)
+            }
+            let fi: u64 = idx - synth_favs.len()
+            if fi >= persist.favorites.len() { return (NONE_U32, NONE_U32, 1i64, false) }
+            let ei: u32 = catalog_find(cat, persist.favorites[fi].stack_hash)
+            let ri: u32 = if persist.favorites[fi].recipe_hash == 0u64 { NONE_U32 } else { rx.by_id.lookup(persist.favorites[fi].recipe_hash) ?? NONE_U32 }
+            (ei, ri, persist.favorites[fi].amount, false)
+        }
+        .LookupHistory => {
+            if idx >= persist.lookup_history.len() { return (NONE_U32, NONE_U32, 1i64, false) }
+            (catalog_find(cat, prim.id_hash_full(persist.lookup_history[idx])), NONE_U32, 1i64, false)
+        }
+        .CraftHistory => {
+            if idx >= persist.craft_history.len() { return (NONE_U32, NONE_U32, 1i64, false) }
+            let ei: u32 = catalog_find(cat, prim.id_hash_full(persist.craft_history[idx].0))
+            let ri: u32 = if persist.craft_history[idx].1.is_empty() { NONE_U32 } else { rx.by_id.lookup(prim.id_hash_full(persist.craft_history[idx].1)) ?? NONE_U32 }
+            (ei, ri, 1i64, false)
+        }
+        .Chess => (NONE_U32, NONE_U32, 1i64, false)
+        .Empty => (NONE_U32, NONE_U32, 1i64, false)
+        .None => (NONE_U32, NONE_U32, 1i64, false)
+    }
+}
+
+/// Renders all 4 sidebars and the bottom-left `EMI` / `Tree` buttons.
+pub fn render_sidebars(
+    cfg: EmiConfig,
+    mut chrome: ChromeLayout,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    bom: BoMState,
+    filtered: [u32],
+    craftables: [u32],
+    persist: EmiPersistentData,
+    chess: ChessState,
+    mx: i32,
+    my: i32,
+    cheat_active: bool,
+    excls: [IRect],
+) needs { marrow.Ui } {
+    sb_render_one(cfg, cfg.left, mut chrome.bars[0u64], cat, rx, bom, filtered, craftables, persist, chess, mx, my, cheat_active)
+    sb_render_one(cfg, cfg.right, mut chrome.bars[1u64], cat, rx, bom, filtered, craftables, persist, chess, mx, my, cheat_active)
+    sb_render_one(cfg, cfg.top, mut chrome.bars[2u64], cat, rx, bom, filtered, craftables, persist, chess, mx, my, cheat_active)
+    sb_render_one(cfg, cfg.bottom, mut chrome.bars[3u64], cat, rx, bom, filtered, craftables, persist, chess, mx, my, cheat_active)
+
+    if chrome.btn_emi.w > 0i32 {
+        let hov: bool = irect_contains(chrome.btn_emi, mx, my)
+        draw_emi_sprite_btn(chrome.btn_emi, 204i32, 0i32, hov, true, "EMI")
+        if cheat_active {
+            // Subtle crimson corner dot when cheat mode is active.
+            fill_rect(chrome.btn_emi.x + 16i32, chrome.btn_emi.y + 1i32, 3i32, 3i32, 0xFF55_55FFu32)
+        }
+    }
+    if chrome.btn_tree.w > 0i32 {
+        let hov: bool = irect_contains(chrome.btn_tree, mx, my)
+        draw_emi_sprite_btn(chrome.btn_tree, 184i32, 0i32, hov, true, "T")
+    }
+    if cfg.highlight_exclusion_areas {
+        for i in 0u64..excls.len() {
+            fill_irect(excls[i], 0xFF00_FF33u32)
+            draw_border(excls[i].x, excls[i].y, excls[i].w, excls[i].h, 0xFF00_FFAAu32)
+        }
+    }
+}
+
+priv fn sb_render_one(
+    cfg: EmiConfig,
+    sc: SidebarCfg,
+    mut rt: SidebarRuntime,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    bom: BoMState,
+    filtered: [u32],
+    craftables: [u32],
+    persist: EmiPersistentData,
+    chess: ChessState,
+    mx: i32,
+    my: i32,
+    _cheat_active: bool,
+) needs { marrow.Ui } {
+    if !rt.visible { return }
+    let kind: SidebarType = rt.active_type
+    let total: u64 = sb_list_len(kind, filtered, craftables, persist, bom.synth_favs.view_of())
+    // Hide completely empty single-page Favorites/Empty sidebar when no subpanels (matches upstream EMI!).
+    if kind == .Empty && sc.subpanels.is_empty() && sc.pages.len() <= 1u64 { return }
+    if kind == .Favorites && total == 0u64 && sc.pages.len() <= 1u64 && sc.subpanels.is_empty() && sc.theme == .Transparent {
+        return
+    }
+    let per_page: u64 = (rt.cols * rt.rows).to_u64()
+    if per_page == 0u64 { return }
+    rt.total_pages = if kind == .Chess || total == 0u64 { 1u32 } else { ((total + per_page - 1u64) / per_page).to_u32() }
+    if rt.page >= rt.total_pages { rt.page = rt.total_pages - 1u32 }
+
+    // Theme backdrop.
+    if sc.theme == .Vanilla {
+        draw_stone_panel(rt.outer)
+    } else if sc.theme == .Modern {
+        fill_irect(rt.outer, 0x1010_12B8u32)
+        draw_border(rt.outer.x, rt.outer.y, rt.outer.w, rt.outer.h, 0x3A3A_40FFu32)
+    }
+
+    // Header.
+    if rt.header.w > 0i32 && (total > 0u64 || sc.pages.len() > 1u64 || kind == .Index || kind == .Chess) {
+        let multi: bool = rt.total_pages > 1u32
+        if rt.btn_prev.w > 0i32 {
+            draw_emi_sprite_btn(rt.btn_prev, 224i32, 0i32, irect_contains(rt.btn_prev, mx, my), multi, "<")
+        }
+        if rt.btn_next.w > 0i32 {
+            draw_emi_sprite_btn(rt.btn_next, 240i32, 0i32, irect_contains(rt.btn_next, mx, my), multi, ">")
+        }
+        if rt.btn_cycle.w > 0i32 {
+            let chov: bool = irect_contains(rt.btn_cycle, mx, my)
+            if sc.pages.len() > 1u64 && chov {
+                fill_irect(rt.btn_cycle, 0xFFFF_FF28u32)
+                draw_border(rt.btn_cycle.x, rt.btn_cycle.y, rt.btn_cycle.w, rt.btn_cycle.h, 0xFFFF_FF88u32)
+            }
+            let ink: u32 = if sc.theme == .Vanilla { COL_INK_DARK } else { COL_WHITE }
+            let sh: bool = sc.theme != .Vanilla
+            let lbl: str = if kind == .Chess { "Chess" }
+                else if kind == .Empty { "" }
+                else { "${rt.page + 1u32}/${rt.total_pages}" }
+            let ic_col: u32 = if sc.pages.len() > 1u64 && chov { COL_EMI_BLUE } else { ink }
+            if rt.btn_cycle.w >= 48i32 {
+                draw_sidebar_type_icon(kind, rt.btn_cycle.x + 2i32, rt.btn_cycle.y + 2i32, ic_col)
+                draw_text_centered(lbl, rt.btn_cycle.x + 8i32 + rt.btn_cycle.w / 2i32, rt.btn_cycle.y + 4i32, 1.0f32, ink, sh)
+            } else {
+                draw_text_centered(lbl, rt.btn_cycle.x + rt.btn_cycle.w / 2i32, rt.btn_cycle.y + 4i32, 1.0f32, ink, sh)
+            }
+        }
+    }
+
+    // Primary grid.
+    if kind == .Chess {
+        sb_render_chess(rt.grid, chess, mx, my)
+    } else if kind != .Empty {
+        sb_render_grid(cfg, sc.theme, kind, rt.grid, rt.cols, rt.rows, rt.page.to_u64() * per_page,
+            cat, rx, bom, filtered, craftables, persist, mx, my)
+    }
+
+    // Stacked subpanels.
+    let sy: i32 = rt.sub_y
+    let rem_rows: i32 = rt.sub_rows
+    for si in 0u64..sc.subpanels.len() {
+        if rem_rows <= 0i32 { break }
+        let sp: SubpanelSpec = sc.subpanels[si]
+        let sr: i32 = if sp.rows < rem_rows { sp.rows } else { rem_rows }
+        fill_rect(rt.grid.x, sy, rt.grid.w, 1i32, 0xFFFF_FF33u32)
+        sb_render_grid(cfg, sc.theme, sp.kind, irect(rt.grid.x, sy, rt.grid.w, sr * 18i32), rt.cols, sr, 0u64,
+            cat, rx, bom, filtered, craftables, persist, mx, my)
+        sy += sr * 18i32
+        rem_rows -= sr
+    }
+}
+
+priv fn sb_render_grid(
+    cfg: EmiConfig,
+    theme: SidebarTheme,
+    kind: SidebarType,
+    grid: IRect,
+    cols: i32,
+    rows: i32,
+    start_idx: u64,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    bom: BoMState,
+    filtered: [u32],
+    craftables: [u32],
+    persist: EmiPersistentData,
+    mx: i32,
+    my: i32,
+) needs { marrow.Ui } {
+    let total: u64 = sb_list_len(kind, filtered, craftables, persist, bom.synth_favs.view_of())
+    let cap: u64 = (cols * rows).to_u64()
+    for ci in 0u64..cap {
+        let li: u64 = start_idx + ci
+        let col: i32 = (ci.to_i32()) % cols
+        let row: i32 = (ci.to_i32()) / cols
+        let sx: i32 = grid.x + col * 18i32
+        let sy: i32 = grid.y + row * 18i32
+        if theme == .Vanilla {
+            draw_slot_bg(sx, sy, false, false)
+        } else if theme == .Modern && li < total {
+            fill_rect(sx + 1i32, sy + 1i32, 16i32, 16i32, 0xFFFF_FF0Cu32)
+        }
+        if li >= total { continue }
+        let (ei, ri, amt, is_synth): (u32, u32, i64, bool) = sb_list_item(kind, li, cat, rx, filtered, craftables, persist, bom.synth_favs.view_of())
+        if ei == NONE_U32 || ei.to_u64() >= cat.entries.len() { continue }
+        if is_synth {
+            fill_rect(sx + 1i32, sy + 1i32, 16i32, 16i32, 0x6BE5_F233u32)
+            draw_border(sx, sy, 18i32, 18i32, 0x6BE5_F299u32)
+        } else if kind == .Favorites && ri != NONE_U32 {
+            fill_rect(sx + 1i32, sy + 1i32, 16i32, 16i32, 0x6BD5_8628u32)
+        } else if kind == .Craftables {
+            fill_rect(sx + 1i32, sy + 1i32, 16i32, 16i32, 0x6BD5_8622u32)
+        }
+        if cfg.highlight_defaulted && kind == .Index {
+            let eh: u64 = cat.entries[ei.to_u64()].hash
+            if bom.added.contains(eh) || bom.defaults.contains(eh) {
+                fill_rect(sx + 1i32, sy + 1i32, 16i32, 16i32, 0x55FF_5538u32)
+            }
+        }
+        if cfg.edit_mode && cat.entries[ei.to_u64()].user_hidden {
+            fill_rect(sx + 1i32, sy + 1i32, 16i32, 16i32, 0xFF33_3366u32)
+        }
+        draw_stack_decorated(cat, ei, sx + 1i32, sy + 1i32, if kind == .Index { 1i64 } else { amt }, false, false, false, 10000u16, false)
+        if cfg.show_hover_overlay && irect_contains(irect(sx, sy, 18i32, 18i32), mx, my) {
+            fill_rect(sx + 1i32, sy + 1i32, 16i32, 16i32, COL_HOVER)
+        }
+    }
+}
+
+priv fn sb_render_chess(grid: IRect, chess: ChessState, mx: i32, my: i32) needs { marrow.Ui } {
+    if grid.w < 144i32 || grid.h < 144i32 {
+        draw_text("Need 8x8", grid.x + 2i32, grid.y + 4i32, 1.0f32, COL_WARN, true)
+        return
+    }
+    let legal: Vec<ChessMove> = if chess.selected < 64u8 {
+        chess_legal_moves_raw(chess.sq, chess.castle, chess.ep_sq, chess.white_turn)
+    } else { Vec.new<ChessMove>() }
+    for sq in 0u64..64u64 {
+        let r: i32 = (sq / 8u64).to_i32()
+        let c: i32 = (sq % 8u64).to_i32()
+        let sx: i32 = grid.x + c * 18i32
+        let sy: i32 = grid.y + r * 18i32
+        let light: bool = ((r + c) & 1i32) == 0i32
+        let bg: u32 = if light { 0xD8C9_A8FFu32 } else { 0x7A5C_43FFu32 }
+        fill_rect(sx, sy, 18i32, 18i32, bg)
+        if chess.last_from == sq.to_u8() || chess.last_to == sq.to_u8() {
+            fill_rect(sx, sy, 18i32, 18i32, 0xF2CF_7666u32)
+        }
+        if chess.selected == sq.to_u8() {
+            draw_border(sx, sy, 18i32, 18i32, COL_EMI_GREEN)
+        }
+        for li in 0u64..legal.len() {
+            if legal[li].from == chess.selected && legal[li].to == sq.to_u8() {
+                fill_rect(sx + 6i32, sy + 6i32, 6i32, 6i32, 0x6BD5_86CCu32)
+                break
+            }
+        }
+        let p: u8 = chess.sq[sq]
+        if p != 0u8 {
+            let pt: i32 = (chess_type(p) - 1u8).to_i32()
+            let v: i32 = if chess_is_white(p) { 16i32 } else { 0i32 }
+            let _ = draw_sprite_px(TEX_PIECES, pt * 16i32, v, 16i32, 16i32, irect(sx + 1i32, sy + 1i32, 16i32, 16i32), COL_WHITE)
+        }
+        if irect_contains(irect(sx, sy, 18i32, 18i32), mx, my) {
+            fill_rect(sx, sy, 18i32, 18i32, 0xFFFF_FF33u32)
+        }
+    }
+    let st_lbl: str = match chess.status {
+        .Check => "Check!"
+        .WhiteWins => "White wins! Click"
+        .BlackWins => "Black wins! Click"
+        .Stalemate => "Stalemate! Click"
+        .Playing => ""
+    }
+    if !st_lbl.is_empty() {
+        fill_rect(grid.x + 12i32, grid.y + 64i32, 120i32, 16i32, 0x0000_00CCu32)
+        draw_text_centered(st_lbl, grid.x + 72i32, grid.y + 68i32, 1.0f32, COL_WARN, true)
+    }
+}
+
+/// Hit-tests `(mx, my)` against EMI's sidebars, search bar, and corner buttons.
+pub fn hit_test_chrome(
+    cfg: EmiConfig,
+    chrome: ChromeLayout,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    bom: BoMState,
+    filtered: [u32],
+    craftables: [u32],
+    persist: EmiPersistentData,
+    mx: i32,
+    my: i32,
+) -> SidebarHit {
+    if irect_contains(chrome.btn_emi, mx, my) { return .EmiButton }
+    if irect_contains(chrome.btn_tree, mx, my) { return .TreeButton }
+    if irect_contains(chrome.search, mx, my) { return .SearchBar }
+    for si in 0u64..4u64 {
+        let rt: SidebarRuntime = chrome.bars[si]
+        if !rt.visible || !irect_contains(rt.outer, mx, my) { continue }
+        let sc: SidebarCfg = if si == 0u64 { sidebar_cfg_clone(cfg.left) }
+            else if si == 1u64 { sidebar_cfg_clone(cfg.right) }
+            else if si == 2u64 { sidebar_cfg_clone(cfg.top) }
+            else { sidebar_cfg_clone(cfg.bottom) }
+        let total: u64 = sb_list_len(rt.active_type, filtered, craftables, persist, bom.synth_favs.view_of())
+        if rt.active_type == .Favorites && total == 0u64 && sc.pages.len() <= 1u64 && sc.subpanels.is_empty() && sc.theme == .Transparent {
+            continue
+        }
+        if rt.active_type == .Empty && sc.subpanels.is_empty() && sc.pages.len() <= 1u64 {
+            continue
+        }
+        let s8: u8 = si.to_u8()
+        if irect_contains(rt.btn_prev, mx, my) { return .PrevPage { side: s8 } }
+        if irect_contains(rt.btn_next, mx, my) { return .NextPage { side: s8 } }
+        if irect_contains(rt.btn_cycle, mx, my) { return .CycleType { side: s8 } }
+        if irect_contains(rt.grid, mx, my) {
+            let col: i32 = (mx - rt.grid.x) / 18i32
+            let row: i32 = (my - rt.grid.y) / 18i32
+            if rt.active_type == .Chess {
+                if col >= 0i32 && col < 8i32 && row >= 0i32 && row < 8i32 && rt.grid.w >= 144i32 && rt.grid.h >= 144i32 {
+                    return .ChessSq { sq: (row * 8i32 + col).to_u8() }
+                }
+                return .Backdrop { side: s8 }
+            }
+            if col >= 0i32 && col < rt.cols && row >= 0i32 && row < rt.rows {
+                let per_page: u64 = (rt.cols * rt.rows).to_u64()
+                let li: u64 = rt.page.to_u64() * per_page + (row * rt.cols + col).to_u64()
+                if li < total {
+                    let (ei, ri, _, is_s): (u32, u32, i64, bool) = sb_list_item(rt.active_type, li, cat, rx, filtered, craftables, persist, bom.synth_favs.view_of())
+                    if ei != NONE_U32 {
+                        return .Slot { side: s8, kind: rt.active_type, list_idx: li.to_u32(), entry_idx: ei, recipe_idx: ri, is_synth: is_s }
+                    }
+                }
+            }
+            if sc.theme != .Transparent { return .Backdrop { side: s8 } }
+        }
+        // Check subpanels.
+        let sy: i32 = rt.sub_y
+        let rem_rows: i32 = rt.sub_rows
+        for k in 0u64..sc.subpanels.len() {
+            if rem_rows <= 0i32 { break }
+            let sp: SubpanelSpec = sc.subpanels[k]
+            let sr: i32 = if sp.rows < rem_rows { sp.rows } else { rem_rows }
+            let srect: IRect = irect(rt.grid.x, sy, rt.grid.w, sr * 18i32)
+            if irect_contains(srect, mx, my) {
+                let col: i32 = (mx - srect.x) / 18i32
+                let row: i32 = (my - srect.y) / 18i32
+                let li: u64 = (row * rt.cols + col).to_u64()
+                let (ei, ri, _, is_s): (u32, u32, i64, bool) = sb_list_item(sp.kind, li, cat, rx, filtered, craftables, persist, bom.synth_favs.view_of())
+                if ei != NONE_U32 {
+                    return .Slot { side: s8, kind: sp.kind, list_idx: li.to_u32(), entry_idx: ei, recipe_idx: ri, is_synth: is_s }
+                }
+            }
+            sy += sr * 18i32
+            rem_rows -= sr
+        }
+        if sc.theme != .Transparent { return .Backdrop { side: s8 } }
+    }
+    .None
+}
+
+/// Switches the first sidebar containing `target` to that page type.
+pub fn focus_sidebar_type(cfg: EmiConfig, mut chrome: ChromeLayout, target: SidebarType) -> bool {
+    if target == .None { return false }
+    for si in 0u64..4u64 {
+        let pages: [SidebarType] = if si == 0u64 { cfg.left.pages.view_of() }
+            else if si == 1u64 { cfg.right.pages.view_of() }
+            else if si == 2u64 { cfg.top.pages.view_of() }
+            else { cfg.bottom.pages.view_of() }
+        for pi in 0u64..pages.len() {
+            if pages[pi] == target {
+                chrome.bars[si].page_type_idx = pi.to_u32()
+                chrome.bars[si].page = 0u32
+                return true
+            }
+        }
+    }
+    false
+}

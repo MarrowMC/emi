@@ -1,0 +1,277 @@
+namespace emi
+
+// `emi.api.v1` cross-mod service (`Core.service_call`) allowing Marrow mods to register
+// custom recipe categories, workstations, recipes, info cards, aliases, hidden stacks,
+// and HUD exclusion rectangles, or read/set the search query and open EMI views.
+//
+// Request payloads use compact UTF-8 JSON (bounded by `json_parse`), and responses
+// begin with `[API_VERSION, status]` followed by optional UTF-8 JSON payload bytes.
+
+/// Response status: succeeded.
+pub const API_OK: u8 = 0u8
+/// Response status: unknown service or opcode.
+pub const API_ERR_NOT_FOUND: u8 = 1u8
+/// Response status: malformed or oversized request.
+pub const API_ERR_BAD_ARG: u8 = 2u8
+/// Response status: caller lacks required capability or state unavailable.
+pub const API_ERR_DENIED: u8 = 3u8
+
+/// Op 1: query EMI version, stack count, recipe count, category count.
+pub const API_OP_INFO: u16 = 1u16
+/// Op 2: register category `{"id","title","icon","order"}`.
+pub const API_OP_REGISTER_CATEGORY: u16 = 2u16
+/// Op 3: register workstation `{"category","item"}`.
+pub const API_OP_REGISTER_WORKSTATION: u16 = 3u16
+/// Op 4: register recipe `{"id","category","inputs":[{"spec","amount","catalyst"}],"outputs":[{"id","amount","chance_bps"}],"ticks","note"}`.
+pub const API_OP_REGISTER_RECIPE: u16 = 4u16
+/// Op 5: register info card `{"id","stack","text"}`.
+pub const API_OP_REGISTER_INFO: u16 = 5u16
+/// Op 6: set/upsert exclusion rect `{"id":u32,"x":i32,"y":i32,"w":i32,"h":i32}`.
+pub const API_OP_SET_EXCLUSION: u16 = 6u16
+/// Op 7: clear all exclusion rects owned by `caller_slot`.
+pub const API_OP_CLEAR_EXCLUSIONS: u16 = 7u16
+/// Op 8: hide a stack `{"id":"ns:path"}`.
+pub const API_OP_HIDE_STACK: u16 = 8u16
+/// Op 9: add a search alias `{"stack":"ns:path","text":"alias"}`.
+pub const API_OP_ADD_ALIAS: u16 = 9u16
+/// Op 10: get current search text (returns raw UTF-8 after 2-byte header).
+pub const API_OP_GET_SEARCH: u16 = 10u16
+/// Op 11: set current search text `{"query":"..."}` (requires `CALLER_CAP_UI`).
+pub const API_OP_SET_SEARCH: u16 = 11u16
+/// Op 12: open recipes for `{"id":"ns:path"}` (requires `CALLER_CAP_UI`).
+pub const API_OP_VIEW_RECIPES: u16 = 12u16
+/// Op 13: open uses for `{"id":"ns:path"}` (requires `CALLER_CAP_UI`).
+pub const API_OP_VIEW_USES: u16 = 13u16
+/// Op 14: open BoM tree (optional `{"recipe":"ns:path"}`, requires `CALLER_CAP_UI`).
+pub const API_OP_VIEW_TREE: u16 = 14u16
+
+/// Pending cross-mod category queued across catalog reloads.
+pub struct ApiCatSpec {
+    /// Registering mod slot.
+    pub owner: u32
+    /// Category ID.
+    pub id: str
+    /// Display title.
+    pub title: str
+    /// Icon stack ID.
+    pub icon: str
+    /// Sort order.
+    pub order: i32
+}
+
+/// Pending cross-mod recipe queued across catalog reloads (stored as validated JSON string).
+pub struct ApiRecipeSpec {
+    /// Registering mod slot.
+    pub owner: u32
+    /// `true` for `emi:info`, `false` for custom recipe.
+    pub is_info: bool
+    /// Raw JSON body.
+    pub json: str
+}
+
+/// Persistent registry of `emi.api.v1` registrations (replayed on every EMI reload).
+pub struct ApiRegistry {
+    /// Custom categories.
+    pub cats: Vec<ApiCatSpec>
+    /// Custom `(cat_id, item_id)` workstations.
+    pub workstations: Vec<(str, str)>
+    /// Custom recipes and info cards.
+    pub recipes: Vec<ApiRecipeSpec>
+    /// Active exclusion rectangles.
+    pub exclusions: Vec<ApiExclusion>
+    /// Pending UI navigation requested by a caller (`0`=none, `1`=recipes, `2`=uses, `3`=tree).
+    pub pending_nav_kind: u8
+    /// Target ID for `pending_nav_kind`.
+    pub pending_nav_id: str
+    /// `true` when `cat`/`rx` should be rebuilt on the next client tick.
+    pub dirty: bool
+}
+
+/// Creates an empty `ApiRegistry`.
+pub fn api_registry_new() -> ApiRegistry {
+    ApiRegistry {
+        cats: Vec.new<ApiCatSpec>()
+        workstations: Vec.new<(str, str)>()
+        recipes: Vec.new<ApiRecipeSpec>()
+        exclusions: Vec.new<ApiExclusion>()
+        pending_nav_kind: 0u8
+        pending_nav_id: ""
+        dirty: false
+    }
+}
+
+/// Replays all `emi.api.v1` categories, workstations, and recipes into `rx`.
+pub fn api_replay_into(reg: ApiRegistry, mut rx: EmiRecipeIndex, cat: EmiCatalog) {
+    for i in 0u64..reg.cats.len() {
+        let _ = ridx_add_category(mut rx, cat, reg.cats[i].id, reg.cats[i].title, reg.cats[i].icon, reg.cats[i].order, .None, reg.cats[i].owner)
+    }
+    for i in 0u64..reg.workstations.len() {
+        if rx.cat_by_hash.lookup(prim.id_hash_full(reg.workstations[i].0)) is .Some(ci) {
+            ridx_add_workstation(mut rx, ci, reg.workstations[i].1)
+        }
+    }
+    for i in 0u64..reg.recipes.len() {
+        let .Some(doc) = json_parse_str(reg.recipes[i].json) else { continue }
+        let owner: u32 = reg.recipes[i].owner
+        if reg.recipes[i].is_info {
+            let rid: str = j_get_str(doc, 0u32, "id")
+            let st: str = j_get_str(doc, 0u32, "stack")
+            let tx: str = j_get_str(doc, 0u32, "text")
+            let ci: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:info")) ?? NONE_U32
+            let (atoms, th): (Vec<u32>, u64) = resolve_ing_spec(cat, parse_emi_stack_spec(st), false)
+            if ci != NONE_U32 && !rid.is_empty() && !atoms.is_empty() {
+                let ing: IngredientSlot = ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, 1i64, true, 0u8)
+                let _ = ridx_push_recipe(mut rx, cat, rid, ci, .Info, 0u8, 0u8, false, false, [ing], [], 0u32, 0i32, 0u64, tx, owner)
+            }
+        } else {
+            let rid: str = j_get_str(doc, 0u32, "id")
+            let cid: str = j_get_str(doc, 0u32, "category")
+            let ci: u32 = rx.cat_by_hash.lookup(prim.id_hash_full(cid)) ?? NONE_U32
+            if ci == NONE_U32 || rid.is_empty() { continue }
+            let ins: Vec<IngredientSlot> = Vec.new<IngredientSlot>()
+            let ia: u32 = j_get(doc, 0u32, "inputs")
+            for k in 0u32..j_len(doc, ia) {
+                if ins.len() >= 12u64 { break }
+                let el: u32 = j_at(doc, ia, k)
+                let sp: str = parse_emi_stack_spec(j_get_str(doc, el, "spec"))
+                let amt: i64 = clamp_i64(j_get_i64(doc, el, "amount", 1i64), 1i64, 1_000_000i64)
+                let is_c: bool = j_get_bool(doc, el, "catalyst", false)
+                let (atoms, th): (Vec<u32>, u64) = resolve_ing_spec(cat, sp, false)
+                if !atoms.is_empty() {
+                    ins.push(ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, amt, is_c, ins.len().to_u8()))
+                }
+            }
+            let outs: Vec<OutputSlot> = Vec.new<OutputSlot>()
+            let oa: u32 = j_get(doc, 0u32, "outputs")
+            for k in 0u32..j_len(doc, oa) {
+                if outs.len() >= 6u64 { break }
+                let el: u32 = j_at(doc, oa, k)
+                let oid: str = parse_emi_stack_spec(j_get_str(doc, el, "id"))
+                let amt: i64 = clamp_i64(j_get_i64(doc, el, "amount", 1i64), 1i64, 1_000_000i64)
+                let ch: u16 = clamp_i64(j_get_i64(doc, el, "chance_bps", 10000i64), 1i64, 10000i64).to_u16()
+                let oe: u32 = catalog_find(cat, prim.id_hash_full(oid))
+                if oe != NONE_U32 { outs.push(OutputSlot { entry_idx: oe, amount: amt, chance_bps: ch }) }
+            }
+            let ticks: u32 = clamp_i64(j_get_i64(doc, 0u32, "ticks", 0i64), 0i64, 72000i64).to_u32()
+            let note: str = j_get_str(doc, 0u32, "note")
+            if !ins.is_empty() || !outs.is_empty() {
+                let _ = ridx_push_recipe(mut rx, cat, rid, ci, .Custom, 0u8, 0u8, !outs.is_empty(), false, ins.view_of(), outs.view_of(), ticks, 0i32, 0u64, note, owner)
+            }
+        }
+    }
+}
+
+priv fn api_resp(status: u8, body: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + body.len())
+    b.push_byte(API_VERSION)
+    b.push_byte(status)
+    if !body.is_empty() { b.push_str(body) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Dispatches one `emi.api.v1` `Core.service_call` against EMI's client state.
+pub fn api_dispatch(
+    mut reg: ApiRegistry,
+    mut cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    mut search_text: str,
+    mut search_dirty: bool,
+    caller_slot: u32,
+    caller_caps: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> {
+    if req.len() > 65_536u64 { return api_resp(API_ERR_BAD_ARG, "") }
+    if op == API_OP_INFO {
+        let body: str = "{\"version\":1,\"stacks\":${cat.entries.len()},\"recipes\":${rx.recipes.len()},\"categories\":${rx.categories.len()}}"
+        return api_resp(API_OK, body)
+    }
+    if op == API_OP_GET_SEARCH {
+        return api_resp(API_OK, search_text)
+    }
+    if op == API_OP_CLEAR_EXCLUSIONS {
+        let kept: Vec<ApiExclusion> = Vec.new<ApiExclusion>()
+        for i in 0u64..reg.exclusions.len() {
+            if reg.exclusions[i].owner_slot != caller_slot { kept.push(reg.exclusions[i]) }
+        }
+        reg.exclusions = move kept
+        return api_resp(API_OK, "")
+    }
+    let .Some(doc) = json_parse(req) else { return api_resp(API_ERR_BAD_ARG, "") }
+    if j_kind(doc, 0u32) != .Obj { return api_resp(API_ERR_BAD_ARG, "") }
+    if op == API_OP_REGISTER_CATEGORY {
+        let id: str = j_get_str(doc, 0u32, "id")
+        if !is_valid_id(id) || reg.cats.len() >= 128u64 { return api_resp(API_ERR_BAD_ARG, "") }
+        let title: str = j_get_str(doc, 0u32, "title")
+        let icon: str = j_get_str(doc, 0u32, "icon")
+        let order: i32 = clamp_i32(j_get_i64(doc, 0u32, "order", 0i64).to_i32(), -100000i32, 100000i32)
+        reg.cats.push(ApiCatSpec { owner: caller_slot, id: move id, title: move title, icon: move icon, order: order })
+        reg.dirty = true
+        return api_resp(API_OK, "")
+    }
+    if op == API_OP_REGISTER_WORKSTATION {
+        let cid: str = j_get_str(doc, 0u32, "category")
+        let it: str = j_get_str(doc, 0u32, "item")
+        if !is_valid_id(cid) || !is_valid_id(it) || reg.workstations.len() >= 512u64 { return api_resp(API_ERR_BAD_ARG, "") }
+        reg.workstations.push((move cid, move it))
+        reg.dirty = true
+        return api_resp(API_OK, "")
+    }
+    if op == API_OP_REGISTER_RECIPE || op == API_OP_REGISTER_INFO {
+        let id: str = j_get_str(doc, 0u32, "id")
+        if id.is_empty() || id.len() > 256u64 || reg.recipes.len() >= 4096u64 { return api_resp(API_ERR_BAD_ARG, "") }
+        let js: str = std.text.from_utf8_slice(req) ?? ""
+        if js.is_empty() { return api_resp(API_ERR_BAD_ARG, "") }
+        reg.recipes.push(ApiRecipeSpec { owner: caller_slot, is_info: op == API_OP_REGISTER_INFO, json: move js })
+        reg.dirty = true
+        return api_resp(API_OK, "")
+    }
+    if op == API_OP_SET_EXCLUSION {
+        if !marrow.service_caller_has_cap(caller_caps, marrow.CALLER_CAP_UI) { return api_resp(API_ERR_DENIED, "") }
+        let rid: u32 = clamp_i64(j_get_i64(doc, 0u32, "id", 0i64), 0i64, 65535i64).to_u32()
+        let x: i32 = clamp_i32(j_get_i64(doc, 0u32, "x", 0i64).to_i32(), -4096i32, 16384i32)
+        let y: i32 = clamp_i32(j_get_i64(doc, 0u32, "y", 0i64).to_i32(), -4096i32, 16384i32)
+        let w: i32 = clamp_i32(j_get_i64(doc, 0u32, "w", 0i64).to_i32(), 0i32, 8192i32)
+        let h: i32 = clamp_i32(j_get_i64(doc, 0u32, "h", 0i64).to_i32(), 0i32, 8192i32)
+        for i in 0u64..reg.exclusions.len() {
+            if reg.exclusions[i].owner_slot == caller_slot && reg.exclusions[i].rect_id == rid {
+                reg.exclusions[i].rect = irect(x, y, w, h)
+                return api_resp(API_OK, "")
+            }
+        }
+        if reg.exclusions.len() >= 64u64 { return api_resp(API_ERR_BAD_ARG, "") }
+        reg.exclusions.push(ApiExclusion { owner_slot: caller_slot, rect_id: rid, rect: irect(x, y, w, h) })
+        return api_resp(API_OK, "")
+    }
+    if op == API_OP_HIDE_STACK {
+        let id: str = j_get_str(doc, 0u32, "id")
+        if !is_valid_id(id) { return api_resp(API_ERR_BAD_ARG, "") }
+        let _ = cat.api_hidden.insert(prim.id_hash_full(id))
+        reg.dirty = true
+        return api_resp(API_OK, "")
+    }
+    if op == API_OP_ADD_ALIAS {
+        let st: str = j_get_str(doc, 0u32, "stack")
+        let tx: str = j_get_str(doc, 0u32, "text")
+        if st.is_empty() || tx.is_empty() || cat.pending_aliases.len() >= 4096u64 { return api_resp(API_ERR_BAD_ARG, "") }
+        cat.pending_aliases.push((parse_emi_stack_spec(st), move tx))
+        reg.dirty = true
+        return api_resp(API_OK, "")
+    }
+    if op == API_OP_SET_SEARCH {
+        if !marrow.service_caller_has_cap(caller_caps, marrow.CALLER_CAP_UI) { return api_resp(API_ERR_DENIED, "") }
+        let q: str = j_get_str(doc, 0u32, "query")
+        if q.len() > 256u64 { return api_resp(API_ERR_BAD_ARG, "") }
+        search_text = move q
+        search_dirty = true
+        return api_resp(API_OK, "")
+    }
+    if op == API_OP_VIEW_RECIPES || op == API_OP_VIEW_USES || op == API_OP_VIEW_TREE {
+        if !marrow.service_caller_has_cap(caller_caps, marrow.CALLER_CAP_UI) { return api_resp(API_ERR_DENIED, "") }
+        let id: str = if op == API_OP_VIEW_TREE { j_get_str(doc, 0u32, "recipe") } else { j_get_str(doc, 0u32, "id") }
+        reg.pending_nav_kind = if op == API_OP_VIEW_RECIPES { 1u8 } else if op == API_OP_VIEW_USES { 2u8 } else { 3u8 }
+        reg.pending_nav_id = move id
+        return api_resp(API_OK, "")
+    }
+    api_resp(API_ERR_NOT_FOUND, "")
+}

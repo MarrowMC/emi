@@ -1,0 +1,657 @@
+namespace emi
+
+// Native Minecraft pixel-art drawing primitives compatible with BOTH
+// `HOOK_HUD_PHASE` (`MHP1` / `HUD_PHASE_CONTAINER_WIDGETS`) and `HOOK_HUD_2D`.
+// Strict integer-pixel grid, 0px corner radius, notched 1px outlines, 2px bevels.
+
+/// One line in a deferred EMI tooltip.
+pub struct TipLine {
+    /// UTF-8 line text.
+    pub text: str
+    /// `0xRRGGBBAA` ink color.
+    pub rgba: u32
+    /// `marrow.GLYPH_FLAG_*` bits (shadow is always enabled on dark tooltips).
+    pub flags: u8
+}
+
+/// Deferred tooltip request built during hover and drawn in `HOOK_HUD_2D` `UiLayer.Tooltip`.
+pub struct PendingTooltip {
+    /// `true` when a tooltip should be drawn this frame.
+    pub active: bool
+    /// Optional catalog `entry_idx` whose vanilla tooltip lines should be queried.
+    pub entry_idx: u32
+    /// Optional tag hash (adds `#ns:path` + member count).
+    pub tag_hash: u64
+    /// Optional fluid amount in mB (`> 0` displays formatted amount).
+    pub fluid_mb: i64
+    /// Optional recipe index (for `show-recipe-ids`, `show-cost-per-batch`, and hints).
+    pub recipe_idx: u32
+    /// `true` when hovering a recipe output slot.
+    pub is_output: bool
+    /// Optional remainder `entry_idx` (`NONE_U32` if none).
+    pub remainder_entry: u32
+    /// Chance in bps (`10000` = guaranteed, `0` = catalyst).
+    pub chance_bps: u16
+    /// `true` when hovering a non-consumed catalyst.
+    pub catalyst: bool
+    /// Extra custom lines appended after (or instead of) the stack tooltip.
+    pub lines: Vec<TipLine>
+}
+
+/// Creates an inactive `PendingTooltip`.
+pub fn tooltip_empty() -> PendingTooltip {
+    PendingTooltip {
+        active: false
+        entry_idx: NONE_U32
+        tag_hash: 0u64
+        fluid_mb: 0i64
+        recipe_idx: NONE_U32
+        is_output: false
+        remainder_entry: NONE_U32
+        chance_bps: 10000u16
+        catalyst: false
+        lines: Vec.new<TipLine>()
+    }
+}
+
+/// Clears `tip` for a new frame (retaining `lines` capacity).
+pub fn tooltip_clear(mut tip: PendingTooltip) {
+    tip.active = false
+    tip.entry_idx = NONE_U32
+    tip.tag_hash = 0u64
+    tip.fluid_mb = 0i64
+    tip.recipe_idx = NONE_U32
+    tip.is_output = false
+    tip.remainder_entry = NONE_U32
+    tip.chance_bps = 10000u16
+    tip.catalyst = false
+    tip.lines.clear()
+}
+
+/// Appends a single styled line to `tip` and marks it active.
+pub fn tooltip_push(mut tip: PendingTooltip, text: str, rgba: u32, flags: u8) {
+    if tip.lines.len() < 32u64 {
+        tip.lines.push(TipLine { text: text.clone(), rgba: rgba, flags: flags })
+        tip.active = true
+    }
+}
+
+/// Sets `tip` to a stack tooltip.
+pub fn tooltip_set_stack(mut tip: PendingTooltip, entry_idx: u32, tag_hash: u64, fluid_mb: i64, recipe_idx: u32, is_output: bool) {
+    tooltip_clear(mut tip)
+    tip.active = entry_idx != NONE_U32 || tag_hash != 0u64
+    tip.entry_idx = entry_idx
+    tip.tag_hash = tag_hash
+    tip.fluid_mb = fluid_mb
+    tip.recipe_idx = recipe_idx
+    tip.is_output = is_output
+}
+
+/// Fills a solid pixel-snapped rectangle.
+@budget(max_heap_allocs: 0)
+pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, rgba: u32) needs { marrow.Ui } {
+    if w <= 0i32 || h <= 0i32 || (rgba & 0xFFu32) == 0u32 { return }
+    marrow.Ui.surface(
+        marrow.rect(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32()),
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: rgba
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+}
+
+/// Fills a solid `IRect`.
+@budget(max_heap_allocs: 0)
+pub fn fill_irect(r: IRect, rgba: u32) needs { marrow.Ui } {
+    fill_rect(r.x, r.y, r.w, r.h, rgba)
+}
+
+/// Draws a crisp 1px rectangular outline inside `(x, y, w, h)`.
+@budget(max_heap_allocs: 0)
+pub fn draw_border(x: i32, y: i32, w: i32, h: i32, rgba: u32) needs { marrow.Ui } {
+    if w <= 0i32 || h <= 0i32 { return }
+    fill_rect(x, y, w, 1i32, rgba)
+    fill_rect(x, y + h - 1i32, w, 1i32, rgba)
+    if h > 2i32 {
+        fill_rect(x, y + 1i32, 1i32, h - 2i32, rgba)
+        fill_rect(x + w - 1i32, y + 1i32, 1i32, h - 2i32, rgba)
+    }
+}
+
+/// Draws a classic Minecraft `#C6C6C6` beveled stone panel with 1px notched corners.
+@budget(max_heap_allocs: 0)
+pub fn draw_stone_panel(r: IRect) needs { marrow.Ui } {
+    if r.w < 8i32 || r.h < 8i32 { return }
+    let x: i32 = r.x
+    let y: i32 = r.y
+    let w: i32 = r.w
+    let h: i32 = r.h
+    // Outer 1px black outline with notched 2px corners.
+    fill_rect(x + 2i32, y, w - 4i32, 1i32, COL_BLACK)
+    fill_rect(x + 2i32, y + h - 1i32, w - 4i32, 1i32, COL_BLACK)
+    fill_rect(x, y + 2i32, 1i32, h - 4i32, COL_BLACK)
+    fill_rect(x + w - 1i32, y + 2i32, 1i32, h - 4i32, COL_BLACK)
+    fill_rect(x + 1i32, y + 1i32, 1i32, 1i32, COL_BLACK)
+    fill_rect(x + w - 2i32, y + 1i32, 1i32, 1i32, COL_BLACK)
+    fill_rect(x + 1i32, y + h - 2i32, 1i32, 1i32, COL_BLACK)
+    fill_rect(x + w - 2i32, y + h - 2i32, 1i32, 1i32, COL_BLACK)
+    // Inner stone body.
+    fill_rect(x + 2i32, y + 2i32, w - 4i32, h - 4i32, COL_STONE)
+    // 2px top-left white bevel.
+    fill_rect(x + 2i32, y + 1i32, w - 5i32, 2i32, COL_STONE_HI)
+    fill_rect(x + 1i32, y + 2i32, 2i32, h - 5i32, COL_STONE_HI)
+    fill_rect(x + 3i32, y + 3i32, 1i32, 1i32, COL_STONE_HI)
+    // 2px bottom-right dark bevel.
+    fill_rect(x + 3i32, y + h - 3i32, w - 5i32, 2i32, COL_STONE_LO)
+    fill_rect(x + w - 3i32, y + 3i32, 2i32, h - 5i32, COL_STONE_LO)
+    fill_rect(x + w - 4i32, y + h - 4i32, 1i32, 1i32, COL_STONE_LO)
+    // Corner transition pixels.
+    fill_rect(x + w - 3i32, y + 1i32, 1i32, 1i32, COL_STONE)
+    fill_rect(x + 1i32, y + h - 3i32, 1i32, 1i32, COL_STONE)
+}
+
+/// Draws a cohesive neutral-deepslate beveled panel with 1px notched corners.
+@budget(max_heap_allocs: 0)
+pub fn draw_dark_panel(r: IRect) needs { marrow.Ui } {
+    if r.w < 6i32 || r.h < 6i32 { return }
+    let x: i32 = r.x
+    let y: i32 = r.y
+    let w: i32 = r.w
+    let h: i32 = r.h
+    fill_rect(x + 1i32, y, w - 2i32, 1i32, COL_OUTLINE)
+    fill_rect(x + 1i32, y + h - 1i32, w - 2i32, 1i32, COL_OUTLINE)
+    fill_rect(x, y + 1i32, 1i32, h - 2i32, COL_OUTLINE)
+    fill_rect(x + w - 1i32, y + 1i32, 1i32, h - 2i32, COL_OUTLINE)
+    fill_rect(x + 1i32, y + 1i32, w - 2i32, h - 2i32, COL_DARK_PANEL)
+    fill_rect(x + 1i32, y + 1i32, w - 3i32, 2i32, COL_DARK_HI)
+    fill_rect(x + 1i32, y + 1i32, 2i32, h - 3i32, COL_DARK_HI)
+    fill_rect(x + 2i32, y + h - 3i32, w - 3i32, 2i32, COL_DARK_LO)
+    fill_rect(x + w - 3i32, y + 2i32, 2i32, h - 3i32, COL_DARK_LO)
+}
+
+/// Draws a recessed inset well (light stone or dark deepslate).
+@budget(max_heap_allocs: 0)
+pub fn draw_well(r: IRect, dark: bool) needs { marrow.Ui } {
+    if r.w < 3i32 || r.h < 3i32 { return }
+    let bg: u32 = if dark { COL_DARK_WELL } else { COL_SLOT_BG }
+    let tl: u32 = if dark { 0x0909_09FFu32 } else { COL_SLOT_LO }
+    let br: u32 = if dark { 0x3838_38FFu32 } else { COL_STONE_HI }
+    let mid: u32 = if dark { 0x2020_20FFu32 } else { COL_SLOT_BG }
+    fill_rect(r.x + 1i32, r.y + 1i32, r.w - 2i32, r.h - 2i32, bg)
+    fill_rect(r.x, r.y, r.w - 1i32, 1i32, tl)
+    fill_rect(r.x, r.y, 1i32, r.h - 1i32, tl)
+    fill_rect(r.x + 1i32, r.y + r.h - 1i32, r.w - 1i32, 1i32, br)
+    fill_rect(r.x + r.w - 1i32, r.y + 1i32, 1i32, r.h - 1i32, br)
+    fill_rect(r.x + r.w - 1i32, r.y, 1i32, 1i32, mid)
+    fill_rect(r.x, r.y + r.h - 1i32, 1i32, 1i32, mid)
+}
+
+/// Draws a classic 18x18 (or 26x26 when `large`) recessed Minecraft item slot.
+@budget(max_heap_allocs: 0)
+pub fn draw_slot_bg(x: i32, y: i32, large: bool, dark: bool) needs { marrow.Ui } {
+    let s: i32 = if large { 26i32 } else { 18i32 }
+    draw_well(irect(x, y, s, s), dark)
+}
+
+/// Draws a chunky beveled Minecraft button with centered label.
+pub fn draw_mc_button(r: IRect, label: str, hovered: bool, enabled: bool, dark: bool) needs { marrow.Ui } {
+    if r.w < 4i32 || r.h < 4i32 { return }
+    let outer: u32 = if enabled && hovered { 0xF2F2_EFFFu32 } else { COL_OUTLINE }
+    let bg: u32 = if !enabled {
+        if dark { 0x1A1A_1AFFu32 } else { 0x4A4A_4AFFu32 }
+    } else if hovered {
+        if dark { COL_BTN_DARK_HOVER } else { COL_BTN_STONE_HOVER }
+    } else {
+        if dark { COL_BTN_DARK } else { COL_BTN_STONE }
+    }
+    let hi: u32 = if !enabled { 0x2A2A_2AFFu32 } else if dark { 0x5C5C_5CFFu32 } else { COL_BTN_STONE_HI }
+    let lo: u32 = if !enabled { 0x1414_14FFu32 } else if dark { 0x1A1A_1AFFu32 } else { COL_BTN_STONE_LO }
+    fill_rect(r.x + 1i32, r.y + 1i32, r.w - 2i32, r.h - 2i32, bg)
+    fill_rect(r.x + 1i32, r.y + 1i32, r.w - 2i32, 1i32, hi)
+    fill_rect(r.x + 1i32, r.y + 1i32, 1i32, r.h - 2i32, hi)
+    fill_rect(r.x + 1i32, r.y + r.h - 2i32, r.w - 2i32, 1i32, lo)
+    fill_rect(r.x + r.w - 2i32, r.y + 1i32, 1i32, r.h - 2i32, lo)
+    draw_border(r.x, r.y, r.w, r.h, outer)
+    if !label.is_empty() {
+        let ink: u32 = if !enabled { 0x8080_80FFu32 } else if hovered { 0xFFFF_A0FFu32 } else { COL_INK_LIGHT }
+        draw_text_centered(label, r.x + r.w / 2i32, r.y + (r.h - 8i32) / 2i32, 1.0f32, ink, true)
+    }
+}
+
+/// Draws a sub-rectangle from a PNG texture in `ASSET_VFS` (pixel coordinates).
+pub fn draw_sprite_px(path: str, u: i32, v: i32, sw: i32, sh: i32, dst: IRect, tint: u32) -> bool needs { marrow.Ui } {
+    let key: u64 = prim.id_hash_full(path)
+    let src: marrow.Rect = marrow.rect(u.to_f32(), v.to_f32(), sw.to_f32(), sh.to_f32())
+    marrow.Ui.sprite(key, src, irect_to_rect(dst), tint)
+}
+
+/// Draws a 12x12, 16x16, or 20x20 sprite button from `assets/emi/textures/gui/buttons.png` with beveled fallback.
+pub fn draw_emi_sprite_btn(r: IRect, u: i32, v_base: i32, hovered: bool, enabled: bool, fb_label: str) needs { marrow.Ui } {
+    let v: i32 = if !enabled { v_base + r.h * 2i32 } else if hovered { v_base + r.h } else { v_base }
+    if !draw_sprite_px(TEX_BUTTONS, u, v, r.w, r.h, r, COL_WHITE) {
+        draw_mc_button(r, fb_label, hovered, enabled, false)
+    }
+}
+
+/// Draws text without creating a semantic UI node (fast for dense labels).
+pub fn draw_text(text: str, x: i32, y: i32, scale: f32, rgba: u32, shadow: bool) needs { marrow.Ui } {
+    if text.is_empty() { return }
+    let fl: u8 = marrow.GLYPH_FLAG_NO_NODE | (if shadow { marrow.GLYPH_FLAG_SHADOW } else { 0u8 })
+    marrow.Ui.glyph_run("", text, x.to_f32(), y.to_f32(), 0u8, scale, rgba, fl)
+}
+
+/// Draws styled text (optional italic/bold/rich/shadow).
+pub fn draw_text_styled(text: str, x: i32, y: i32, scale: f32, rgba: u32, flags: u8) needs { marrow.Ui } {
+    if text.is_empty() { return }
+    marrow.Ui.glyph_run("", text, x.to_f32(), y.to_f32(), 0u8, scale, rgba, flags | marrow.GLYPH_FLAG_NO_NODE)
+}
+
+/// Measures text width in integer GUI pixels.
+pub fn text_width(text: str, scale: f32) -> i32 needs { marrow.Ui } {
+    if text.is_empty() { return 0i32 }
+    marrow.Ui.measure_text(text, 0u8, scale, 0u8).to_i32()
+}
+
+/// Draws horizontally centered text around `cx`.
+pub fn draw_text_centered(text: str, cx: i32, y: i32, scale: f32, rgba: u32, shadow: bool) needs { marrow.Ui } {
+    let w: i32 = text_width(text, scale)
+    draw_text(text, cx - w / 2i32, y, scale, rgba, shadow)
+}
+
+/// Draws a right-aligned text string ending at `rx`.
+pub fn draw_text_right(text: str, rx: i32, y: i32, scale: f32, rgba: u32, shadow: bool) needs { marrow.Ui } {
+    let w: i32 = text_width(text, scale)
+    draw_text(text, rx - w, y, scale, rgba, shadow)
+}
+
+/// Draws a crisp pixel-art 22x15 horizontal recipe arrow, optionally filled by `progress01` (`0..1`).
+@budget(max_heap_allocs: 0)
+pub fn draw_arrow(x: i32, y: i32, progress01: f32, animated: bool) needs { marrow.Ui } {
+    let bg: u32 = 0x8B8B_8BFFu32
+    let sh: u32 = 0x5A5A_5AFFu32
+    // Empty silhouette (shaft + stepped triangular head).
+    fill_rect(x, y + 5i32, 15i32, 5i32, bg)
+    fill_rect(x, y + 5i32, 15i32, 1i32, sh)
+    let k: i32 = 0i32
+    while k < 7i32 {
+        let hh: i32 = 15i32 - k * 2i32
+        fill_rect(x + 15i32 + k, y + k, 1i32, hh, bg)
+        fill_rect(x + 15i32 + k, y + k, 1i32, 1i32, sh)
+        k += 1i32
+    }
+    if animated {
+        let fw: i32 = clamp_i32((progress01 * 22.0f32).to_i32(), 0i32, 22i32)
+        if fw > 0i32 {
+            let sw: i32 = if fw < 15i32 { fw } else { 15i32 }
+            fill_rect(x, y + 5i32, sw, 4i32, COL_WHITE)
+            fill_rect(x, y + 9i32, sw, 1i32, 0xD0D0_D0FFu32)
+            let j: i32 = 0i32
+            while j < 7i32 && 15i32 + j < fw {
+                let hh: i32 = 15i32 - j * 2i32
+                fill_rect(x + 15i32 + j, y + j, 1i32, hh, COL_WHITE)
+                j += 1i32
+            }
+        }
+    }
+}
+
+/// Draws a crisp pixel-art 14x14 furnace flame, filled bottom-up by `level01` (`0..1`).
+@budget(max_heap_allocs: 0)
+pub fn draw_flame(x: i32, y: i32, level01: f32) needs { marrow.Ui } {
+    // 3 empty flame tongues in muted grey.
+    let cols: [i32; 3] = [2i32, 6i32, 10i32]
+    let hs: [i32; 3] = [9i32, 13i32, 10i32]
+    for i in 0u64..3u64 {
+        let cx: i32 = x + cols[i]
+        let hh: i32 = hs[i]
+        fill_rect(cx, y + 13i32 - hh, 2i32, hh, 0x7A7A_7AFFu32)
+        fill_rect(cx - 1i32, y + 10i32, 4i32, 3i32, 0x7A7A_7AFFu32)
+    }
+    let lit_h: i32 = clamp_i32((level01 * 13.0f32).to_i32(), 0i32, 13i32)
+    if lit_h > 0i32 {
+        let top_cut: i32 = y + 13i32 - lit_h
+        for i in 0u64..3u64 {
+            let cx: i32 = x + cols[i]
+            let ty0: i32 = y + 13i32 - hs[i]
+            let ty: i32 = if ty0 > top_cut { ty0 } else { top_cut }
+            let bh: i32 = y + 13i32 - ty
+            if bh > 0i32 {
+                fill_rect(cx, ty, 2i32, bh, 0xFF7B_00FFu32)
+                if bh > 3i32 {
+                    fill_rect(cx, ty + 2i32, 2i32, bh - 2i32, 0xFFD8_3BFFu32)
+                }
+            }
+            if top_cut <= y + 11i32 {
+                fill_rect(cx - 1i32, y + 11i32, 4i32, 2i32, 0xFF55_00FFu32)
+                fill_rect(cx, y + 11i32, 2i32, 2i32, 0xFFF2_75FFu32)
+            }
+        }
+    }
+}
+
+/// Draws a crisp pixel-art 11x11 `+` symbol (for anvil/world interaction).
+@budget(max_heap_allocs: 0)
+pub fn draw_plus(x: i32, y: i32) needs { marrow.Ui } {
+    fill_rect(x + 4i32, y, 3i32, 11i32, 0x6E6E_6EFFu32)
+    fill_rect(x, y + 4i32, 11i32, 3i32, 0x6E6E_6EFFu32)
+    fill_rect(x + 4i32, y, 3i32, 1i32, 0x4C4C_4CFFu32)
+    fill_rect(x, y + 4i32, 4i32, 1i32, 0x4C4C_4CFFu32)
+    fill_rect(x + 7i32, y + 4i32, 4i32, 1i32, 0x4C4C_4CFFu32)
+}
+
+/// Draws a crisp 12x9 crossed-arrows shapeless badge.
+@budget(max_heap_allocs: 0)
+pub fn draw_shapeless_icon(x: i32, y: i32) needs { marrow.Ui } {
+    let c: u32 = 0x6868_68FFu32
+    fill_rect(x, y + 1i32, 3i32, 2i32, c)
+    fill_rect(x + 3i32, y + 3i32, 2i32, 2i32, c)
+    fill_rect(x + 5i32, y + 5i32, 4i32, 2i32, c)
+    fill_rect(x, y + 5i32, 3i32, 2i32, c)
+    fill_rect(x + 5i32, y + 1i32, 4i32, 2i32, c)
+    fill_rect(x + 9i32, y, 2i32, 4i32, c)
+    fill_rect(x + 9i32, y + 4i32, 2i32, 4i32, c)
+}
+
+/// Draws a crisp 12x12 pixel icon representing a `SidebarType`.
+@budget(max_heap_allocs: 0)
+pub fn draw_sidebar_type_icon(t: SidebarType, x: i32, y: i32, col: u32) needs { marrow.Ui } {
+    match t {
+        .Index => {
+            // Magnifying glass.
+            draw_border(x + 2i32, y + 2i32, 6i32, 6i32, col)
+            fill_rect(x + 7i32, y + 7i32, 2i32, 2i32, col)
+            fill_rect(x + 9i32, y + 9i32, 2i32, 2i32, col)
+        }
+        .Craftables => {
+            // 3x3 crafting grid.
+            draw_border(x + 1i32, y + 1i32, 10i32, 10i32, col)
+            fill_rect(x + 4i32, y + 2i32, 1i32, 8i32, col)
+            fill_rect(x + 7i32, y + 2i32, 1i32, 8i32, col)
+            fill_rect(x + 2i32, y + 4i32, 8i32, 1i32, col)
+            fill_rect(x + 2i32, y + 7i32, 8i32, 1i32, col)
+        }
+        .Favorites => {
+            // Pixel star.
+            fill_rect(x + 5i32, y + 1i32, 2i32, 10i32, col)
+            fill_rect(x + 1i32, y + 4i32, 10i32, 2i32, col)
+            fill_rect(x + 3i32, y + 3i32, 6i32, 5i32, col)
+            fill_rect(x + 2i32, y + 8i32, 2i32, 2i32, col)
+            fill_rect(x + 8i32, y + 8i32, 2i32, 2i32, col)
+        }
+        .LookupHistory => {
+            // Clock.
+            draw_border(x + 2i32, y + 2i32, 8i32, 8i32, col)
+            fill_rect(x + 5i32, y + 3i32, 1i32, 4i32, col)
+            fill_rect(x + 5i32, y + 6i32, 3i32, 1i32, col)
+        }
+        .CraftHistory => {
+            draw_border(x + 1i32, y + 1i32, 8i32, 8i32, col)
+            fill_rect(x + 4i32, y + 2i32, 1i32, 6i32, col)
+            fill_rect(x + 7i32, y + 7i32, 4i32, 4i32, col)
+        }
+        .Chess => {
+            // Knight silhouette.
+            fill_rect(x + 3i32, y + 9i32, 6i32, 2i32, col)
+            fill_rect(x + 4i32, y + 4i32, 4i32, 5i32, col)
+            fill_rect(x + 3i32, y + 2i32, 5i32, 3i32, col)
+            fill_rect(x + 2i32, y + 4i32, 2i32, 2i32, col)
+        }
+        .Empty => {
+            fill_rect(x + 2i32, y + 2i32, 3i32, 1i32, col)
+            fill_rect(x + 7i32, y + 2i32, 3i32, 1i32, col)
+            fill_rect(x + 2i32, y + 9i32, 3i32, 1i32, col)
+            fill_rect(x + 7i32, y + 9i32, 3i32, 1i32, col)
+        }
+        .None => {}
+    }
+}
+
+/// Draws a catalog entry (item, subtype, or tinted fluid) inside `(x, y, size, size)`.
+pub fn draw_entry_icon(
+    cat: EmiCatalog,
+    entry_idx: u32,
+    x: i32,
+    y: i32,
+    size: i32,
+    tint_rgba: u32,
+    exact_size: bool,
+) needs { marrow.Ui } {
+    if entry_idx.to_u64() >= cat.entries.len() || size <= 0i32 { return }
+    let u: u64 = entry_idx.to_u64()
+    if cat.entries[u].kind == .Fluid {
+        let is_lava: bool = cat.entries[u].base_id.contains("lava")
+        let tex: str = if is_lava { TEX_LAVA_STILL } else { TEX_WATER_STILL }
+        let ft: u32 = if is_lava { COL_WHITE } else { cat.entries[u].fluid_tint }
+        if !draw_sprite_px(tex, 0i32, 0i32, 16i32, 16i32, irect(x, y, size, size), ft) {
+            fill_rect(x, y, size, size, ft)
+            fill_rect(x, y, size, 2i32, 0xFFFF_FF44u32)
+        }
+        return
+    }
+    let iv: marrow.ItemView = marrow.ItemView {
+        id: ""
+        nbt_hash: 0u64
+        count: 1u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: cat.entries[u].glint
+        is_fluid: false
+        key: cat.entries[u].hash
+        count_i64: 1i64
+    }
+    let fl: u8 = marrow.UI_ITEM_FLAG_NO_DECORATIONS | marrow.UI_ITEM_FLAG_NO_POP
+        | (if exact_size { marrow.UI_ITEM_FLAG_EXACT_SIZE } else { 0u8 })
+    marrow.Ui.item_ex("", iv, marrow.rect(x.to_f32(), y.to_f32(), size.to_f32(), size.to_f32()), tint_rgba, fl)
+}
+
+/// Draws a catalog entry with optional count label and EMI corner badges (tag, catalyst, remainder, chance).
+pub fn draw_stack_decorated(
+    cat: EmiCatalog,
+    entry_idx: u32,
+    x: i32,
+    y: i32,
+    amount: i64,
+    is_tag: bool,
+    catalyst: bool,
+    has_rem: bool,
+    chance_bps: u16,
+    show_one: bool,
+) needs { marrow.Ui } {
+    if entry_idx.to_u64() >= cat.entries.len() { return }
+    draw_entry_icon(cat, entry_idx, x, y, 16i32, COL_WHITE, false)
+    // Top-left 3x3 pixel badge: tag (green-cyan), catalyst (amber), remainder (blue).
+    if is_tag {
+        fill_rect(x, y, 3i32, 3i32, 0x0000_00AAu32)
+        fill_rect(x, y, 2i32, 2i32, 0x55FF_AAFFu32)
+    }
+    if catalyst {
+        fill_rect(x + 13i32, y, 3i32, 3i32, 0x0000_00AAu32)
+        fill_rect(x + 14i32, y, 2i32, 2i32, COL_WARN)
+    } else if has_rem {
+        fill_rect(x + 13i32, y, 3i32, 3i32, 0x0000_00AAu32)
+        fill_rect(x + 14i32, y, 2i32, 2i32, COL_CYAN)
+    } else if chance_bps > 0u16 && chance_bps < 10000u16 {
+        fill_rect(x + 13i32, y, 3i32, 3i32, 0x0000_00AAu32)
+        fill_rect(x + 14i32, y, 2i32, 2i32, COL_EMI_PINK)
+    }
+    let is_fl: bool = cat.entries[entry_idx.to_u64()].kind == .Fluid
+    if !is_fl && (amount > 1i64 || (show_one && amount == 1i64)) {
+        let lbl: str = format_compact_count(amount)
+        draw_text_right(lbl, x + 17i32, y + 9i32, 1.0f32, COL_WHITE, true)
+    }
+}
+
+/// Renders `tip` in `UiLayer.Tooltip` (call only inside `HOOK_HUD_2D`).
+pub fn render_pending_tooltip(
+    tip: PendingTooltip,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    cfg: EmiConfig,
+    mx: i32,
+    my: i32,
+    vw: i32,
+    vh: i32,
+    mut scratch: Vec<u8>,
+) needs { marrow.Ui } {
+    if !tip.active { return }
+    let lines: Vec<TipLine> = Vec.new<TipLine>()
+    if tip.entry_idx != NONE_U32 && tip.entry_idx.to_u64() < cat.entries.len() {
+        let u: u64 = tip.entry_idx.to_u64()
+        let got_vanilla: bool = false
+        if cat.entries[u].kind == .Item && !cat.entries[u].is_subtype {
+            if scratch.len() < 4096u64 { scratch = Vec.filled<u8>(4096u64, 0u8) }
+            let n: i64 = marrow.Ui.item_tooltip_lines(cat.entries[u].base_hash, 0u32, mut scratch.items.slice_mut(0u64, 4096u64))
+            if n >= 4i64 {
+                let raw: [u8] = scratch.view_of()[0u64..n.to_u64()]
+                if marrow.decode_tooltip_lines_header(raw) is .Some((cnt, _)) {
+                    let off: u64 = 4u64
+                    for _ in 0u16..cnt {
+                        let .Some((sp, next_off)) = marrow.decode_tooltip_line_at(raw, off) else { break }
+                        off = next_off
+                        let txt: str = std.text.from_utf8_slice(raw[sp.text_off..(sp.text_off + sp.text_len)]) ?? ""
+                        let fl: u8 = marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_RICH
+                            | (if (sp.style_flags & marrow.TOOLTIP_STYLE_ITALIC) != 0u8 { marrow.GLYPH_FLAG_ITALIC } else { 0u8 })
+                            | (if (sp.style_flags & marrow.TOOLTIP_STYLE_BOLD) != 0u8 { marrow.GLYPH_FLAG_BOLD } else { 0u8 })
+                        let col: u32 = if (sp.rgba & 0xFFu32) == 0u32 { COL_WHITE } else { sp.rgba }
+                        lines.push(TipLine { text: dr_strip_hex_section(txt), rgba: col, flags: fl })
+                        got_vanilla = true
+                    }
+                }
+            }
+        }
+        if !got_vanilla {
+            lines.push(TipLine { text: cat.entries[u].name.clone(), rgba: COL_WHITE, flags: marrow.GLYPH_FLAG_SHADOW })
+            if !cat.entries[u].subtitle.is_empty() {
+                lines.push(TipLine { text: cat.entries[u].subtitle.clone(), rgba: 0xAAAA_AAFFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+            }
+        }
+        if cat.entries[u].kind == .Fluid && tip.fluid_mb > 0i64 {
+            lines.push(TipLine { text: format_fluid_amount(tip.fluid_mb, cfg.fluid_unit), rgba: 0xAAAA_AAFFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+        }
+        if tip.tag_hash != 0u64 {
+            let tl: str = catalog_tag_label(cat, tip.tag_hash)
+            if !tl.is_empty() {
+                let mc: u64 = if cat.tag_by_hash.lookup(tip.tag_hash) is .Some(ti) { cat.tags[ti.to_u64()].members.len() } else { 0u64 }
+                lines.push(TipLine { text: "Accepts $tl ($mc)", rgba: 0x55FF_AAFFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+            }
+        }
+        if tip.catalyst {
+            lines.push(TipLine { text: "Catalyst (not consumed)", rgba: COL_WARN, flags: marrow.GLYPH_FLAG_SHADOW })
+        } else if tip.chance_bps > 0u16 && tip.chance_bps < 10000u16 {
+            let pct: u32 = tip.chance_bps.to_u32() / 100u32
+            let rem: u32 = tip.chance_bps.to_u32() % 100u32
+            let cs: str = if rem == 0u32 { "Chance: $pct%" } else { "Chance: $pct.${rem / 10u32}%" }
+            lines.push(TipLine { text: cs, rgba: COL_EMI_PINK, flags: marrow.GLYPH_FLAG_SHADOW })
+        }
+        if tip.remainder_entry != NONE_U32 && tip.remainder_entry != tip.entry_idx && tip.remainder_entry.to_u64() < cat.entries.len() {
+            lines.push(TipLine { text: "Leaves: ${cat.entries[tip.remainder_entry.to_u64()].name}", rgba: COL_CYAN, flags: marrow.GLYPH_FLAG_SHADOW })
+        }
+        if tip.is_output && tip.recipe_idx.to_u64() < rx.recipes.len() {
+            let ru: u64 = tip.recipe_idx.to_u64()
+            if cfg.show_cost_per_batch && rx.recipes[ru].in_len > 0u16 && rx.recipes[ru].supports_tree {
+                lines.push(TipLine { text: "Inputs: ${rx.recipes[ru].in_len} slot(s) per batch", rgba: 0x9A9A_9AFFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+            }
+            if cfg.show_recipe_ids || cfg.dev_mode {
+                lines.push(TipLine { text: "Recipe: ${rx.recipes[ru].id}", rgba: 0x7777_77FFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+            }
+        }
+        if cfg.dev_mode {
+            lines.push(TipLine { text: cat.entries[u].id.clone(), rgba: 0x6666_66FFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+        }
+        if cfg.append_mod_id {
+            let mn: str = catalog_mod_name(cat, cat.entries[u].ns)
+            lines.push(TipLine { text: mn, rgba: COL_MOD_BLUE, flags: marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_ITALIC })
+        }
+    }
+    for i in 0u64..tip.lines.len() {
+        lines.push(TipLine { text: tip.lines[i].text.clone(), rgba: tip.lines[i].rgba, flags: tip.lines[i].flags | marrow.GLYPH_FLAG_SHADOW })
+    }
+    if lines.is_empty() { return }
+    let max_w: i32 = 0i32
+    for i in 0u64..lines.len() {
+        let w: i32 = marrow.Ui.measure_text(lines[i].text, 0u8, 1.0f32, lines[i].flags).to_i32()
+        if w > max_w { max_w = w }
+    }
+    let pad_x: i32 = 4i32
+    let pad_y: i32 = 4i32
+    let bw: i32 = max_w + pad_x * 2i32
+    let bh: i32 = (lines.len().to_i32()) * 10i32 + (if lines.len() > 1u64 { 2i32 } else { 0i32 }) + pad_y * 2i32 - 2i32
+    let tx: i32 = mx + 12i32
+    let ty: i32 = my - 12i32
+    if tx + bw + 4i32 > vw { tx = mx - 12i32 - bw }
+    if tx < 4i32 { tx = 4i32 }
+    if ty + bh + 4i32 > vh { ty = vh - bh - 4i32 }
+    if ty < 4i32 { ty = 4i32 }
+    marrow.Ui.push_layer(.Tooltip)
+    fill_rect(tx + 1i32, ty, bw - 2i32, bh, COL_TIP_BG)
+    fill_rect(tx, ty + 1i32, bw, bh - 2i32, COL_TIP_BG)
+    fill_rect(tx + 1i32, ty + 1i32, bw - 2i32, 1i32, COL_TIP_BORDER_HI)
+    fill_rect(tx + 1i32, ty + bh - 2i32, bw - 2i32, 1i32, COL_TIP_BORDER_LO)
+    fill_rect(tx + 1i32, ty + 2i32, 1i32, bh - 4i32, COL_TIP_BORDER_HI)
+    fill_rect(tx + bw - 2i32, ty + 2i32, 1i32, bh - 4i32, COL_TIP_BORDER_LO)
+    let cy: i32 = ty + pad_y
+    for i in 0u64..lines.len() {
+        draw_text_styled(lines[i].text, tx + pad_x, cy, 1.0f32, lines[i].rgba, lines[i].flags)
+        cy += if i == 0u64 && lines.len() > 1u64 { 12i32 } else { 10i32 }
+    }
+    marrow.Ui.pop_layer()
+}
+
+/// Converts `§#RRGGBB` (if emitted by `Mc264TooltipBridge`) into `§x§R§R§G§G§B§B` for `style.blood`.
+priv fn dr_strip_hex_section(s: str) -> str {
+    if !s.contains("#") { return s.clone() }
+    let n: u64 = s.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 9u64 <= n && s.byte(i) == 0xC2u8 && s.byte(i + 1u64) == 0xA7u8 && s.byte(i + 2u64) == 35u8 {
+            b.push_byte(0xC2u8)
+            b.push_byte(0xA7u8)
+            b.push_byte(120u8)
+            for k in 0u64..6u64 {
+                b.push_byte(0xC2u8)
+                b.push_byte(0xA7u8)
+                b.push_byte(s.byte(i + 3u64 + k))
+            }
+            i += 9u64
+        } else {
+            b.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Draws a sharp-cornered Minecraft toast in the top-right when EMI is toggled hidden (`DisabledToast`).
+pub fn draw_disabled_toast(vw: i32, bind_text: str) needs { marrow.Ui } {
+    let w: i32 = 168i32
+    let h: i32 = 30i32
+    let r: IRect = irect(vw - w - 4i32, 4i32, w, h)
+    marrow.Ui.push_layer(.Tooltip)
+    draw_dark_panel(r)
+    draw_text("EMI is now hidden", r.x + 8i32, r.y + 6i32, 1.0f32, COL_WARN, true)
+    draw_text("Press $bind_text to restore", r.x + 8i32, r.y + 16i32, 1.0f32, COL_INK_MUTED, true)
+    marrow.Ui.pop_layer()
+}
+
+/// Draws a crisp pixel-art scrollbar inside `track`.
+@budget(max_heap_allocs: 0)
+pub fn draw_scrollbar(track: IRect, scroll: i32, max_scroll: i32, view_h: i32, content_h: i32) needs { marrow.Ui } {
+    fill_irect(track, 0x0A0A_0AFFu32)
+    draw_border(track.x, track.y, track.w, track.h, 0x3030_30FFu32)
+    if max_scroll <= 0i32 || content_h <= view_h || track.h < 12i32 { return }
+    let inner_h: i32 = track.h - 2i32
+    let thumb_h: i32 = clamp_i32((inner_h * view_h) / content_h, 12i32, inner_h)
+    let travel: i32 = inner_h - thumb_h
+    let ty: i32 = track.y + 1i32 + (if travel > 0i32 { (travel * clamp_i32(scroll, 0i32, max_scroll)) / max_scroll } else { 0i32 })
+    fill_rect(track.x + 1i32, ty, track.w - 2i32, thumb_h, 0x7A7A_7AFFu32)
+    fill_rect(track.x + 1i32, ty, track.w - 3i32, 1i32, 0xB8B8_B8FFu32)
+    fill_rect(track.x + 1i32, ty + thumb_h - 1i32, track.w - 2i32, 1i32, 0x3A3A_3AFFu32)
+}

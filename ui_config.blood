@@ -1,0 +1,534 @@
+namespace emi
+
+// Searchable, collapsible `ConfigScreen` (with `config.png` jump buttons, sidebar
+// pages/subpanels editor, live `EmiBind` key/mouse capture, Reload, Presets, Done)
+// and `ConfigPresetScreen` (all 7 upstream presets).
+
+/// One logical row in `ConfigScreen`.
+@derive(Copy, Eq)
+pub struct CfgRow {
+    /// Group index (`0..=10`).
+    pub group: u8
+    /// `true` when this row is a collapsible group header.
+    pub is_header: bool
+    /// Unique row action ID.
+    pub id: u16
+}
+
+/// Runtime state of `ConfigScreen` / `ConfigPresetScreen`.
+pub struct ConfigScreenState {
+    /// Filter query text.
+    pub query: str
+    /// Whether the config search box is focused.
+    pub search_focused: bool
+    /// Vertical scroll offset in GUI pixels.
+    pub scroll: i32
+    /// Maximum vertical scroll offset.
+    pub max_scroll: i32
+    /// Collapsed flags for the 11 groups.
+    pub collapsed: [bool; 11]
+    /// `BIND_*` index currently capturing a key/mouse press, or `-1`.
+    pub capturing_bind: i32
+    /// Computed list well rect.
+    pub well: IRect
+    /// Computed search box rect.
+    pub search_rect: IRect
+    /// Computed Done button rect.
+    pub btn_done: IRect
+    /// Computed Presets button rect.
+    pub btn_presets: IRect
+    /// Computed Reload button rect.
+    pub btn_reload: IRect
+    /// Visible rows built during the last render.
+    pub rows: Vec<CfgRow>
+    /// Row Y positions matching `rows`.
+    pub row_ys: Vec<i32>
+    /// Hover tooltip text (empty if none).
+    pub hover_tip: str
+}
+
+/// Creates a fresh `ConfigScreenState`.
+pub fn config_screen_new() -> ConfigScreenState {
+    ConfigScreenState {
+        query: ""
+        search_focused: false
+        scroll: 0i32
+        max_scroll: 0i32
+        collapsed: [false, false, false, false, true, true, true, true, false, true, true]
+        capturing_bind: -1i32
+        well: irect_empty()
+        search_rect: irect_empty()
+        btn_done: irect_empty()
+        btn_presets: irect_empty()
+        btn_reload: irect_empty()
+        rows: Vec.new<CfgRow>()
+        row_ys: Vec.new<i32>()
+        hover_tip: ""
+    }
+}
+
+/// Returns display name for config group `0..=10`.
+pub fn cfg_group_name(g: u8) -> str {
+    if g == 0u8 { "General" }
+    else if g == 1u8 { "Search" }
+    else if g == 2u8 { "UI & Recipe Screen" }
+    else if g == 3u8 { "Recipe Buttons" }
+    else if g == 4u8 { "Left Sidebar" }
+    else if g == 5u8 { "Right Sidebar" }
+    else if g == 6u8 { "Top Sidebar" }
+    else if g == 7u8 { "Bottom Sidebar" }
+    else if g == 8u8 { "Keybinds" }
+    else if g == 9u8 { "Craft & Cheat Binds" }
+    else { "Developer" }
+}
+
+priv fn uc_row_label(id: u16) -> str {
+    if id == 1u16 { "Enabled" }
+    else if id == 2u16 { "Cheat Mode" }
+    else if id == 3u16 { "Help Level" }
+    else if id == 4u16 { "Index Source" }
+    else if id == 10u16 { "Search Sidebar" }
+    else if id == 11u16 { "Search Tooltips by Default" }
+    else if id == 12u16 { "Search Mod Name by Default" }
+    else if id == 13u16 { "Search Tags by Default" }
+    else if id == 20u16 { "Recipe Book Action" }
+    else if id == 21u16 { "Effect Location" }
+    else if id == 22u16 { "Show Hover Overlay" }
+    else if id == 23u16 { "Append Mod Name" }
+    else if id == 24u16 { "Append Item Mod Name" }
+    else if id == 25u16 { "Miscraft Prevention" }
+    else if id == 26u16 { "Fluid Unit" }
+    else if id == 27u16 { "Center Search Bar" }
+    else if id == 28u16 { "Search Sidebar Focus" }
+    else if id == 29u16 { "Empty Search Focus" }
+    else if id == 30u16 { "EMI Button Visibility" }
+    else if id == 31u16 { "Tree Button Visibility" }
+    else if id == 32u16 { "Max Recipe Screen Height" }
+    else if id == 33u16 { "Min Recipe Screen Width" }
+    else if id == 34u16 { "Vertical Margin" }
+    else if id == 35u16 { "Workstation Location" }
+    else if id == 36u16 { "Show Cost per Batch" }
+    else if id == 40u16 { "Default Recipe Button" }
+    else if id == 41u16 { "Recipe Tree Button" }
+    else if id == 42u16 { "Recipe Fill (+) Button" }
+    else if id == 43u16 { "Recipe Screenshot Button" }
+    else if id >= 100u16 && id < 140u16 {
+        let sub: u16 = id % 10u16
+        if sub == 0u16 { "Pages (LMB add, RMB pop)" }
+        else if sub == 1u16 { "Subpanel (LMB cycle, RMB clear)" }
+        else if sub == 2u16 { "Max Columns" }
+        else if sub == 3u16 { "Max Rows" }
+        else if sub == 4u16 { "Margins (px)" }
+        else if sub == 5u16 { "Alignment" }
+        else if sub == 6u16 { "Header" }
+        else { "Theme" }
+    } else if id >= 200u16 && id < 226u16 {
+        bind_label((id - 200u16).to_u64())
+    } else if id == 300u16 { "Dev Mode" }
+    else if id == 301u16 { "Edit Mode (Hide Stacks)" }
+    else if id == 302u16 { "Show Recipe IDs" }
+    else if id == 303u16 { "Highlight Defaulted" }
+    else if id == 304u16 { "Highlight Exclusion Areas" }
+    else if id == 305u16 { "Log Untranslated Tags" }
+    else if id == 306u16 { "Log Non-Tag Ingredients" }
+    else { "Show Recipe Decorators" }
+}
+
+priv fn uc_row_value(cfg: EmiConfig, cs: ConfigScreenState, id: u16) -> str {
+    if id == 1u16 { uc_bool(cfg.enabled) }
+    else if id == 2u16 { cheat_mode_label(cfg.cheat_mode) }
+    else if id == 3u16 { help_level_label(cfg.help_level) }
+    else if id == 4u16 { index_source_label(cfg.index_source) }
+    else if id == 10u16 { sidebar_side_label(cfg.search_sidebar) }
+    else if id == 11u16 { uc_bool(cfg.search_tooltip_default) }
+    else if id == 12u16 { uc_bool(cfg.search_mod_default) }
+    else if id == 13u16 { uc_bool(cfg.search_tags_default) }
+    else if id == 20u16 { rb_action_label(cfg.recipe_book_action) }
+    else if id == 21u16 { effect_loc_label(cfg.effect_location) }
+    else if id == 22u16 { uc_bool(cfg.show_hover_overlay) }
+    else if id == 23u16 { uc_bool(cfg.append_mod_id) }
+    else if id == 24u16 { uc_bool(cfg.append_item_mod_id) }
+    else if id == 25u16 { uc_bool(cfg.miscraft_prevention) }
+    else if id == 26u16 { fluid_unit_label(cfg.fluid_unit) }
+    else if id == 27u16 { uc_bool(cfg.center_search_bar) }
+    else if id == 28u16 { sidebar_type_label(cfg.search_sidebar_focus) }
+    else if id == 29u16 { sidebar_type_label(cfg.empty_search_sidebar_focus) }
+    else if id == 30u16 { btn_vis_label(cfg.config_btn_vis) }
+    else if id == 31u16 { btn_vis_label(cfg.tree_btn_vis) }
+    else if id == 32u16 { "${cfg.max_recipe_height} px" }
+    else if id == 33u16 { "${cfg.min_recipe_width} px" }
+    else if id == 34u16 { "${cfg.vertical_margin} px" }
+    else if id == 35u16 { sidebar_side_label(cfg.workstation_location) }
+    else if id == 36u16 { uc_bool(cfg.show_cost_per_batch) }
+    else if id == 40u16 { uc_bool(cfg.recipe_default_btn) }
+    else if id == 41u16 { uc_bool(cfg.recipe_tree_btn) }
+    else if id == 42u16 { uc_bool(cfg.recipe_fill_btn) }
+    else if id == 43u16 { uc_bool(cfg.recipe_screenshot_btn) }
+    else if id >= 100u16 && id < 140u16 {
+        let sidx: u16 = (id - 100u16) / 10u16
+        let sub: u16 = id % 10u16
+        let sc: SidebarCfg = if sidx == 0u16 { sidebar_cfg_clone(cfg.left) }
+            else if sidx == 1u16 { sidebar_cfg_clone(cfg.right) }
+            else if sidx == 2u16 { sidebar_cfg_clone(cfg.top) }
+            else { sidebar_cfg_clone(cfg.bottom) }
+        if sub == 0u16 {
+            if sc.pages.is_empty() { return "None" }
+            let s: str = ""
+            for i in 0u64..sc.pages.len() {
+                if i > 0u64 { s.push(", ") }
+                s.push(sidebar_type_label(sc.pages[i]))
+            }
+            s
+        } else if sub == 1u16 {
+            if sc.subpanels.is_empty() { "None" }
+            else { "${sidebar_type_label(sc.subpanels[0u64].kind)} (${sc.subpanels[0u64].rows}r)" }
+        } else if sub == 2u16 { "${sc.max_cols}" }
+        else if sub == 3u16 { "${sc.max_rows}" }
+        else if sub == 4u16 { "${sc.margins.top} px" }
+        else if sub == 5u16 { align_label(sc.align) }
+        else if sub == 6u16 { match sc.header { .Visible => "Visible", .Invisible => "Hidden" } }
+        else { sidebar_theme_label(sc.theme) }
+    } else if id >= 200u16 && id < 226u16 {
+        let bi: i32 = (id - 200u16).to_i32()
+        if cs.capturing_bind == bi { "> Press key <" }
+        else { format_bind(cfg.binds[bi.to_u64()]) }
+    } else if id == 300u16 { uc_bool(cfg.dev_mode) }
+    else if id == 301u16 { uc_bool(cfg.edit_mode) }
+    else if id == 302u16 { uc_bool(cfg.show_recipe_ids) }
+    else if id == 303u16 { uc_bool(cfg.highlight_defaulted) }
+    else if id == 304u16 { uc_bool(cfg.highlight_exclusion_areas) }
+    else if id == 305u16 { uc_bool(cfg.log_untranslated_tags) }
+    else if id == 306u16 { uc_bool(cfg.log_non_tag_ingredients) }
+    else { uc_bool(cfg.show_recipe_decorators) }
+}
+
+priv fn uc_bool(v: bool) -> str {
+    if v { "[ON]" } else { "[OFF]" }
+}
+
+priv fn uc_all_ids_for_group(g: u8) -> Vec<u16> {
+    if g == 0u8 { [1u16, 2u16, 3u16, 4u16] }
+    else if g == 1u8 { [10u16, 11u16, 12u16, 13u16] }
+    else if g == 2u8 { [20u16, 21u16, 22u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16, 32u16, 33u16, 34u16, 35u16, 36u16] }
+    else if g == 3u8 { [40u16, 41u16, 42u16, 43u16] }
+    else if g >= 4u8 && g <= 7u8 {
+        let base: u16 = 100u16 + (g - 4u8).to_u16() * 10u16
+        [base, base + 1u16, base + 2u16, base + 3u16, base + 4u16, base + 5u16, base + 6u16, base + 7u16]
+    } else if g == 8u8 {
+        [200u16, 201u16, 202u16, 203u16, 204u16, 205u16, 206u16, 207u16, 208u16, 209u16, 210u16, 211u16, 223u16, 224u16, 225u16]
+    } else if g == 9u8 {
+        [212u16, 213u16, 214u16, 215u16, 216u16, 217u16, 218u16, 219u16, 220u16, 221u16, 222u16]
+    } else {
+        [300u16, 301u16, 302u16, 303u16, 304u16, 305u16, 306u16, 307u16]
+    }
+}
+
+/// Renders `ConfigScreen` (inside `HOOK_HUD_2D` so `Ui.text_edit` works cleanly).
+pub fn render_config_screen(
+    mut cs: ConfigScreenState,
+    cfg: EmiConfig,
+    vw: i32,
+    vh: i32,
+    mx: i32,
+    my: i32,
+) needs { marrow.Ui } {
+    cs.hover_tip = ""
+    fill_rect(0i32, 0i32, vw, vh, 0x0C0C_0EF0u32)
+    let pw: i32 = clamp_i32(vw - 40i32, 280i32, 460i32)
+    let ph: i32 = clamp_i32(vh - 20i32, 180i32, 420i32)
+    let p: IRect = irect((vw - pw) / 2i32, (vh - ph) / 2i32, pw, ph)
+    draw_dark_panel(p)
+    draw_text_centered("EMI Config", p.x + p.w / 2i32, p.y + 7i32, 1.0f32, COL_INK_LIGHT, true)
+
+    // Search box + top-right Presets / Reload.
+    let sr: IRect = irect(p.x + 28i32, p.y + 20i32, p.w - 38i32, 16i32)
+    cs.search_rect = sr
+    let ir: marrow.InputResult = marrow.Ui.text_edit(WIDGET_CFG_SEARCH_ID, cs.query, "Search config...", 64u32, irect_to_rect(sr), 0u8)
+    cs.search_focused = ir.focused
+    if ir.changed {
+        cs.query = ir.value
+        cs.scroll = 0i32
+    }
+
+    // Left jump-icon rail (using original `config.png`).
+    let rail_x: i32 = p.x + 6i32
+    let rail_y: i32 = p.y + 40i32
+    let uvs: [(i32, i32); 11] = [
+        (0i32, 0i32), (16i32, 0i32), (0i32, 16i32), (0i32, 16i32),
+        (16i32, 16i32), (32i32, 16i32), (48i32, 16i32), (64i32, 16i32),
+        (0i32, 32i32), (16i32, 32i32), (0i32, 48i32),
+    ]
+    for g in 0u64..11u64 {
+        let jy: i32 = rail_y + g.to_i32() * 18i32
+        if jy + 16i32 > p.y + p.h - 28i32 { break }
+        let jr: IRect = irect(rail_x, jy, 18i32, 17i32)
+        let hov: bool = irect_contains(jr, mx, my)
+        fill_irect(jr, if hov { 0x4444_4AFFu32 } else { 0x1A1A_1EFFu32 })
+        draw_border(jr.x, jr.y, jr.w, jr.h, if hov { COL_WHITE } else { 0x3838_3EFFu32 })
+        let _ = draw_sprite_px(TEX_CONFIG, uvs[g].0, uvs[g].1, 16i32, 16i32, irect(jr.x + 1i32, jr.y, 16i32, 16i32), COL_WHITE)
+        if hov { cs.hover_tip = cfg_group_name(g.to_u8()) }
+    }
+
+    // Recessed single list well.
+    let well: IRect = irect(p.x + 28i32, p.y + 40i32, p.w - 46i32, p.h - 70i32)
+    cs.well = well
+    draw_well(well, true)
+
+    // Build filtered row list.
+    cs.rows.clear()
+    cs.row_ys.clear()
+    let ql: str = ascii_lower(cs.query.trim())
+    let filtering: bool = !ql.is_empty()
+    for g in 0u8..11u8 {
+        let ids: Vec<u16> = uc_all_ids_for_group(g)
+        let matched: Vec<u16> = Vec.new<u16>()
+        for i in 0u64..ids.len() {
+            if !filtering || contains_ci(uc_row_label(ids[i]), ql) || contains_ci(cfg_group_name(g), ql) {
+                matched.push(ids[i])
+            }
+        }
+        if matched.is_empty() { continue }
+        cs.rows.push(CfgRow { group: g, is_header: true, id: 0u16 })
+        if filtering || !cs.collapsed[g.to_u64()] {
+            for i in 0u64..matched.len() {
+                cs.rows.push(CfgRow { group: g, is_header: false, id: matched[i] })
+            }
+        }
+    }
+    let row_h: i32 = 18i32
+    let content_h: i32 = cs.rows.len().to_i32() * row_h + 4i32
+    cs.max_scroll = if content_h > well.h - 2i32 { content_h - (well.h - 2i32) } else { 0i32 }
+    cs.scroll = clamp_i32(cs.scroll, 0i32, cs.max_scroll)
+
+    marrow.Ui.push_clip(irect_to_rect(irect(well.x + 1i32, well.y + 1i32, well.w - 2i32, well.h - 2i32)))
+    for i in 0u64..cs.rows.len() {
+        let ry: i32 = well.y + 2i32 + i.to_i32() * row_h - cs.scroll
+        cs.row_ys.push(ry)
+        if ry + row_h < well.y || ry > well.y + well.h { continue }
+        let row: CfgRow = cs.rows[i]
+        let rr: IRect = irect(well.x + 2i32, ry, well.w - 4i32, row_h)
+        let hov: bool = irect_contains(well, mx, my) && irect_contains(rr, mx, my)
+        if row.is_header {
+            fill_irect(rr, if hov { 0x3030_36FFu32 } else { 0x2424_28FFu32 })
+            let arrow: str = if !filtering && cs.collapsed[row.group.to_u64()] { "[+]" } else { "[-]" }
+            draw_text("$arrow ${cfg_group_name(row.group)}", rr.x + 4i32, rr.y + 5i32, 1.0f32, COL_EMI_BLUE, true)
+        } else {
+            if hov { fill_irect(rr, 0xFFFF_FF12u32) }
+            let lbl: str = uc_row_label(row.id)
+            draw_text(lbl, rr.x + 8i32, rr.y + 5i32, 1.0f32, COL_INK_LIGHT, true)
+            let val: str = uc_row_value(cfg, cs, row.id)
+            let bw: i32 = clamp_i32(rr.w / 3i32 + 12i32, 86i32, 148i32)
+            let br: IRect = irect(rr.x + rr.w - bw - 2i32, rr.y + 1i32, bw, row_h - 2i32)
+            let bhov: bool = irect_contains(well, mx, my) && irect_contains(br, mx, my)
+            let is_cap: bool = row.id >= 200u16 && row.id < 226u16 && cs.capturing_bind == (row.id - 200u16).to_i32()
+            draw_mc_button(br, val, bhov || is_cap, true, true)
+            if hov {
+                if row.id == 20u16 || row.id == 21u16 {
+                    cs.hover_tip = "Saved; vanilla hook pending GAP-EMI-01"
+                } else if row.id == 43u16 {
+                    cs.hover_tip = "Saved; PNG export pending GAP-EMI-02"
+                } else if row.id >= 200u16 && row.id < 226u16 {
+                    cs.hover_tip = "LMB: rebind (Esc clears) | RMB: reset default"
+                } else if row.id == 32u16 || row.id == 33u16 || row.id == 34u16 || (row.id >= 100u16 && row.id < 140u16 && (row.id % 10u16 >= 2u16 && row.id % 10u16 <= 4u16)) {
+                    cs.hover_tip = "LMB: increase | RMB: decrease"
+                }
+            }
+        }
+    }
+    marrow.Ui.pop_clip()
+
+    // Scrollbar.
+    draw_scrollbar(irect(well.x + well.w + 2i32, well.y, 6i32, well.h), cs.scroll, cs.max_scroll, well.h, content_h)
+
+    // Footer buttons: Presets, Reload, Done.
+    let fy: i32 = p.y + p.h - 24i32
+    cs.btn_presets = irect(p.x + 10i32, fy, 74i32, 18i32)
+    cs.btn_reload = irect(p.x + 90i32, fy, 74i32, 18i32)
+    cs.btn_done = irect(p.x + p.w - 84i32, fy, 74i32, 18i32)
+    draw_mc_button(cs.btn_presets, "Presets", irect_contains(cs.btn_presets, mx, my), true, true)
+    draw_mc_button(cs.btn_reload, "Reload", irect_contains(cs.btn_reload, mx, my), true, true)
+    draw_mc_button(cs.btn_done, "Done", irect_contains(cs.btn_done, mx, my), true, true)
+}
+
+/// Applies a click on `ConfigScreen`. Returns `0`=none, `1`=changed, `2`=done, `3`=presets, `4`=reload, `5`=rebuild_index.
+pub fn config_screen_click(mut cs: ConfigScreenState, mut cfg: EmiConfig, vw: i32, vh: i32, mx: i32, my: i32, button: i32) -> u8 {
+    if irect_contains(cs.btn_done, mx, my) && button == 0i32 { return 2u8 }
+    if irect_contains(cs.btn_presets, mx, my) && button == 0i32 { return 3u8 }
+    if irect_contains(cs.btn_reload, mx, my) && button == 0i32 { return 4u8 }
+    // Left jump rail.
+    let pw: i32 = clamp_i32(vw - 40i32, 280i32, 460i32)
+    let ph: i32 = clamp_i32(vh - 20i32, 180i32, 420i32)
+    let px: i32 = (vw - pw) / 2i32
+    let py: i32 = (vh - ph) / 2i32
+    for g in 0u64..11u64 {
+        let jr: IRect = irect(px + 6i32, py + 40i32 + g.to_i32() * 18i32, 18i32, 17i32)
+        if irect_contains(jr, mx, my) {
+            cs.collapsed[g] = false
+            for i in 0u64..cs.rows.len() {
+                if cs.rows[i].is_header && cs.rows[i].group == g.to_u8() {
+                    cs.scroll = i.to_i32() * 18i32
+                    break
+                }
+            }
+            return 0u8
+        }
+    }
+    if !irect_contains(cs.well, mx, my) { return 0u8 }
+    let rmb: bool = button == 1i32
+    let delta: i32 = if rmb { -1i32 } else { 1i32 }
+    for i in 0u64..cs.rows.len() {
+        if i >= cs.row_ys.len() { break }
+        let ry: i32 = cs.row_ys[i]
+        if my < ry || my >= ry + 18i32 { continue }
+        let row: CfgRow = cs.rows[i]
+        if row.is_header {
+            cs.collapsed[row.group.to_u64()] = !cs.collapsed[row.group.to_u64()]
+            return 0u8
+        }
+        return uc_mutate(mut cs, mut cfg, row.id, delta, rmb)
+    }
+    0u8
+}
+
+priv fn uc_mutate(mut cs: ConfigScreenState, mut cfg: EmiConfig, id: u16, d: i32, rmb: bool) -> u8 {
+    if id == 1u16 { cfg.enabled = !cfg.enabled }
+    else if id == 2u16 { cfg.cheat_mode = match cfg.cheat_mode { .Creative => .True, .True => .False, .False => .Creative } }
+    else if id == 3u16 { cfg.help_level = match cfg.help_level { .Normal => .Verbose, .Verbose => .None, .None => .Normal } }
+    else if id == 4u16 {
+        cfg.index_source = match cfg.index_source { .Creative => .Registered, .Registered => .CreativePlusRegistered, .CreativePlusRegistered => .Creative }
+        return 5u8
+    }
+    else if id == 10u16 { cfg.search_sidebar = match cfg.search_sidebar { .Right => .Left, .Left => .Top, .Top => .Bottom, .Bottom => .Right, .None => .Right } }
+    else if id == 11u16 {
+        cfg.search_tooltip_default = !cfg.search_tooltip_default
+        return 5u8
+    }
+    else if id == 12u16 {
+        cfg.search_mod_default = !cfg.search_mod_default
+        return 5u8
+    }
+    else if id == 13u16 {
+        cfg.search_tags_default = !cfg.search_tags_default
+        return 5u8
+    }
+    else if id == 20u16 { cfg.recipe_book_action = match cfg.recipe_book_action { .Default => .ToggleCraftables, .ToggleCraftables => .ToggleVisibility, .ToggleVisibility => .Default } }
+    else if id == 21u16 { cfg.effect_location = match cfg.effect_location { .Top => .LeftCompressed, .LeftCompressed => .RightCompressed, .RightCompressed => .Left, .Left => .Right, .Right => .Hidden, .Hidden => .Top } }
+    else if id == 22u16 { cfg.show_hover_overlay = !cfg.show_hover_overlay }
+    else if id == 23u16 { cfg.append_mod_id = !cfg.append_mod_id }
+    else if id == 24u16 { cfg.append_item_mod_id = !cfg.append_item_mod_id }
+    else if id == 25u16 { cfg.miscraft_prevention = !cfg.miscraft_prevention }
+    else if id == 26u16 { cfg.fluid_unit = match cfg.fluid_unit { .Millibuckets => .Liters, .Liters => .Droplets, .Droplets => .Millibuckets } }
+    else if id == 27u16 { cfg.center_search_bar = !cfg.center_search_bar }
+    else if id == 28u16 { cfg.search_sidebar_focus = sidebar_type_next(cfg.search_sidebar_focus, true) }
+    else if id == 29u16 { cfg.empty_search_sidebar_focus = sidebar_type_next(cfg.empty_search_sidebar_focus, true) }
+    else if id == 30u16 { cfg.config_btn_vis = match cfg.config_btn_vis { .Shown => .Auto, .Auto => .Hidden, .Hidden => .Shown } }
+    else if id == 31u16 { cfg.tree_btn_vis = match cfg.tree_btn_vis { .Auto => .Shown, .Shown => .Hidden, .Hidden => .Auto } }
+    else if id == 32u16 { cfg.max_recipe_height = clamp_i32(cfg.max_recipe_height + d * 16i32, 140i32, 600i32) }
+    else if id == 33u16 { cfg.min_recipe_width = clamp_i32(cfg.min_recipe_width + d * 16i32, 176i32, 400i32) }
+    else if id == 34u16 { cfg.vertical_margin = clamp_i32(cfg.vertical_margin + d * 4i32, 0i32, 80i32) }
+    else if id == 35u16 { cfg.workstation_location = match cfg.workstation_location { .Bottom => .Left, .Left => .Right, .Right => .None, .None => .Bottom, .Top => .Bottom } }
+    else if id == 36u16 { cfg.show_cost_per_batch = !cfg.show_cost_per_batch }
+    else if id == 40u16 { cfg.recipe_default_btn = !cfg.recipe_default_btn }
+    else if id == 41u16 { cfg.recipe_tree_btn = !cfg.recipe_tree_btn }
+    else if id == 42u16 { cfg.recipe_fill_btn = !cfg.recipe_fill_btn }
+    else if id == 43u16 { cfg.recipe_screenshot_btn = !cfg.recipe_screenshot_btn }
+    else if id >= 100u16 && id < 140u16 {
+        let sidx: u16 = (id - 100u16) / 10u16
+        let sub: u16 = id % 10u16
+        if sidx == 0u16 { uc_mut_sidebar(mut cfg.left, sub, d, rmb) }
+        else if sidx == 1u16 { uc_mut_sidebar(mut cfg.right, sub, d, rmb) }
+        else if sidx == 2u16 { uc_mut_sidebar(mut cfg.top, sub, d, rmb) }
+        else { uc_mut_sidebar(mut cfg.bottom, sub, d, rmb) }
+    } else if id >= 200u16 && id < 226u16 {
+        let bi: u64 = (id - 200u16).to_u64()
+        if rmb {
+            let defs: [EmiBind; 26] = default_binds()
+            cfg.binds[bi] = defs[bi]
+            cs.capturing_bind = -1i32
+        } else {
+            cs.capturing_bind = bi.to_i32()
+            return 0u8
+        }
+    } else if id == 300u16 { cfg.dev_mode = !cfg.dev_mode }
+    else if id == 301u16 {
+        cfg.edit_mode = !cfg.edit_mode
+        return 5u8
+    }
+    else if id == 302u16 { cfg.show_recipe_ids = !cfg.show_recipe_ids }
+    else if id == 303u16 { cfg.highlight_defaulted = !cfg.highlight_defaulted }
+    else if id == 304u16 { cfg.highlight_exclusion_areas = !cfg.highlight_exclusion_areas }
+    else if id == 305u16 { cfg.log_untranslated_tags = !cfg.log_untranslated_tags }
+    else if id == 306u16 { cfg.log_non_tag_ingredients = !cfg.log_non_tag_ingredients }
+    else { cfg.show_recipe_decorators = !cfg.show_recipe_decorators }
+    1u8
+}
+
+priv fn uc_mut_sidebar(mut sc: SidebarCfg, sub: u16, d: i32, rmb: bool) {
+    if sub == 0u16 {
+        if rmb {
+            if !sc.pages.is_empty() { let _ = sc.pages.pop() ?? .None }
+        } else {
+            let order: [SidebarType; 7] = [.Index, .Craftables, .Favorites, .LookupHistory, .CraftHistory, .Chess, .Empty]
+            for i in 0u64..7u64 {
+                if !sc.pages.contains(order[i]) {
+                    sc.pages.push(order[i])
+                    return
+                }
+            }
+        }
+    } else if sub == 1u16 {
+        if rmb {
+            sc.subpanels.clear()
+        } else if sc.subpanels.is_empty() {
+            sc.subpanels.push(SubpanelSpec { kind: .LookupHistory, rows: 2i32 })
+        } else {
+            let nxt: SidebarType = sidebar_type_next(sc.subpanels[0u64].kind, false)
+            sc.subpanels[0u64].kind = nxt
+        }
+    } else if sub == 2u16 { sc.max_cols = clamp_i32(sc.max_cols + d, 1i32, 32i32) }
+    else if sub == 3u16 { sc.max_rows = clamp_i32(sc.max_rows + d, 1i32, 100i32) }
+    else if sub == 4u16 {
+        let m: i32 = clamp_i32(sc.margins.top + d * 2i32, 0i32, 32i32)
+        sc.margins = Margins { top: m, right: m, bottom: m, left: m }
+    } else if sub == 5u16 { sc.align = align_next(sc.align) }
+    else if sub == 6u16 { sc.header = match sc.header { .Visible => .Invisible, .Invisible => .Visible } }
+    else { sc.theme = match sc.theme { .Transparent => .Modern, .Modern => .Vanilla, .Vanilla => .Transparent } }
+}
+
+/// Renders `ConfigPresetScreen` (all 7 upstream presets).
+pub fn render_presets_screen(vw: i32, vh: i32, mx: i32, my: i32) needs { marrow.Ui } {
+    fill_rect(0i32, 0i32, vw, vh, 0x0C0C_0EF0u32)
+    let pw: i32 = clamp_i32(vw - 40i32, 280i32, 480i32)
+    let ph: i32 = 220i32
+    let p: IRect = irect((vw - pw) / 2i32, (vh - ph) / 2i32, pw, ph)
+    draw_dark_panel(p)
+    draw_text_centered("EMI Config Presets", p.x + p.w / 2i32, p.y + 8i32, 1.0f32, COL_INK_LIGHT, true)
+    let well: IRect = irect(p.x + 10i32, p.y + 24i32, p.w - 20i32, 162i32)
+    draw_well(well, true)
+    marrow.Ui.push_clip(irect_to_rect(irect(well.x + 1i32, well.y + 1i32, well.w - 2i32, well.h - 2i32)))
+    for i in 0u32..7u32 {
+        let (nm, desc): (str, str) = preset_info(i)
+        let ry: i32 = well.y + 4i32 + i.to_i32() * 22i32
+        let br: IRect = irect(well.x + 4i32, ry, 128i32, 18i32)
+        draw_mc_button(br, nm, irect_contains(br, mx, my), true, true)
+        draw_text(desc, br.x + br.w + 6i32, ry + 5i32, 1.0f32, COL_INK_MUTED, true)
+    }
+    marrow.Ui.pop_clip()
+    let back: IRect = irect(p.x + (p.w - 80i32) / 2i32, p.y + p.h - 24i32, 80i32, 18i32)
+    draw_mc_button(back, "Back", irect_contains(back, mx, my), true, true)
+}
+
+/// Handles a click on `ConfigPresetScreen`. Returns `0..=6` for preset, `100` for Back, `255` for none.
+pub fn presets_screen_click(vw: i32, vh: i32, mx: i32, my: i32) -> u8 {
+    let pw: i32 = clamp_i32(vw - 40i32, 280i32, 480i32)
+    let ph: i32 = 220i32
+    let p: IRect = irect((vw - pw) / 2i32, (vh - ph) / 2i32, pw, ph)
+    let well: IRect = irect(p.x + 10i32, p.y + 24i32, p.w - 20i32, 162i32)
+    for i in 0u32..7u32 {
+        let br: IRect = irect(well.x + 4i32, well.y + 4i32 + i.to_i32() * 22i32, 128i32, 18i32)
+        if irect_contains(br, mx, my) { return i.to_u8() }
+    }
+    let back: IRect = irect(p.x + (p.w - 80i32) / 2i32, p.y + p.h - 24i32, 80i32, 18i32)
+    if irect_contains(back, mx, my) { return 100u8 }
+    255u8
+}

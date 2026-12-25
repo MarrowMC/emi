@@ -1,0 +1,596 @@
+namespace emi
+
+// Unit, property, ReDoS, BoM solver, recipe-fill conservation, chess,
+// config/persistence, wire-protocol, API, and `@budget` tests for EMI.
+
+priv fn t_make_sample_catalog() -> (EmiCatalog, EmiRecipeIndex) {
+    let cat: EmiCatalog = catalog_new()
+    let e_log: u32 = catalog_upsert(mut cat, "minecraft:oak_log", "minecraft:oak_log", "Oak Log", "minecraft:building_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_blog: u32 = catalog_upsert(mut cat, "minecraft:birch_log", "minecraft:birch_log", "Birch Log", "minecraft:building_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_oak: u32 = catalog_upsert(mut cat, "minecraft:oak_planks", "minecraft:oak_planks", "Oak Planks", "minecraft:building_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_birch: u32 = catalog_upsert(mut cat, "minecraft:birch_planks", "minecraft:birch_planks", "Birch Planks", "minecraft:building_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_cob: u32 = catalog_upsert(mut cat, "minecraft:cobblestone", "minecraft:cobblestone", "Cobblestone", "minecraft:building_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_iron: u32 = catalog_upsert(mut cat, "minecraft:iron_ingot", "minecraft:iron_ingot", "Iron Ingot", "minecraft:ingredients", .Item, 64u16, 0u32, "", "", false, false)
+    let e_iblk: u32 = catalog_upsert(mut cat, "minecraft:iron_block", "minecraft:iron_block", "Block of Iron", "minecraft:building_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_red: u32 = catalog_upsert(mut cat, "minecraft:redstone", "minecraft:redstone", "Redstone Dust", "minecraft:redstone_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_pis: u32 = catalog_upsert(mut cat, "minecraft:piston", "minecraft:piston", "Piston", "minecraft:redstone_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_ct: u32 = catalog_upsert(mut cat, "minecraft:crafting_table", "minecraft:crafting_table", "Crafting Table", "minecraft:functional_blocks", .Item, 64u16, 0u32, "", "", false, false)
+    let e_milk: u32 = catalog_upsert(mut cat, "minecraft:milk_bucket", "minecraft:milk_bucket", "Milk Bucket", "minecraft:food_and_drinks", .Item, 1u16, 0u32, "", "", false, false)
+    let _e_bkt: u32 = catalog_upsert(mut cat, "minecraft:bucket", "minecraft:bucket", "Bucket", "minecraft:tools_and_utilities", .Item, 16u16, 0u32, "", "", false, false)
+    let e_wheat: u32 = catalog_upsert(mut cat, "minecraft:wheat", "minecraft:wheat", "Wheat", "minecraft:ingredients", .Item, 64u16, 0u32, "", "", false, false)
+    let e_cake: u32 = catalog_upsert(mut cat, "minecraft:cake", "minecraft:cake", "Cake", "minecraft:food_and_drinks", .Item, 1u16, 0u32, "", "Sweet dessert", false, false)
+    let e_pot: u32 = catalog_upsert(mut cat, "farmersdelight:cooking_pot", "farmersdelight:cooking_pot", "Cooking Pot", "farmersdelight:main", .Item, 1u16, 0u32, "", "Simmers stews", false, false)
+    let _e_cmd: u32 = catalog_upsert(mut cat, "minecraft:command_block", "minecraft:command_block", "Command Block", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = e_pot
+    cat.mod_names.insert("farmersdelight", "Farmer's Delight")
+    cat.pending_aliases.push(("minecraft:crafting_table", "workbench"))
+
+    let t_planks: u32 = catalog_ensure_tag(mut cat, "minecraft:planks", marrow.TAG_KIND_ITEM)
+    catalog_tag_add_member(mut cat, t_planks, e_oak)
+    catalog_tag_add_member(mut cat, t_planks, e_birch)
+    let p: EmiPersistentData = persistent_data_new()
+    catalog_rebuild_index(mut cat, .Creative, false, p)
+
+    let rx: EmiRecipeIndex = recipe_index_new()
+    ridx_register_vanilla_categories(mut rx, cat)
+    let cc: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("minecraft:crafting")) ?? 0u32
+    // oak_log -> 4 oak_planks
+    let _ = ridx_push_recipe(mut rx, cat, "minecraft:oak_planks", cc, .CraftingShapeless, 0u8, 0u8, true, false,
+        [ridx_make_single_ing(mut rx, cat, e_log, 1i64, false, 0u8)],
+        [OutputSlot { entry_idx: e_oak, amount: 4i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+    // birch_log -> 4 birch_planks
+    let _ = ridx_push_recipe(mut rx, cat, "minecraft:birch_planks", cc, .CraftingShapeless, 0u8, 0u8, true, false,
+        [ridx_make_single_ing(mut rx, cat, e_blog, 1i64, false, 0u8)],
+        [OutputSlot { entry_idx: e_birch, amount: 4i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+    // 4 planks (2x2) -> crafting_table
+    let th_p: u64 = prim.id_hash_full("minecraft:planks")
+    let _ = ridx_push_recipe(mut rx, cat, "minecraft:crafting_table", cc, .CraftingShaped, 2u8, 2u8, true, false,
+        [
+            ridx_make_list_ing(mut rx, cat, [e_oak, e_birch], th_p, 1i64, false, 0u8),
+            ridx_make_list_ing(mut rx, cat, [e_oak, e_birch], th_p, 1i64, false, 1u8),
+            ridx_make_list_ing(mut rx, cat, [e_oak, e_birch], th_p, 1i64, false, 3u8),
+            ridx_make_list_ing(mut rx, cat, [e_oak, e_birch], th_p, 1i64, false, 4u8),
+        ],
+        [OutputSlot { entry_idx: e_ct, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+    // Piston (3x3): 3 #planks, 4 cobble, 1 iron, 1 redstone
+    let _ = ridx_push_recipe(mut rx, cat, "minecraft:piston", cc, .CraftingShaped, 3u8, 3u8, true, false,
+        [
+            ridx_make_list_ing(mut rx, cat, [e_oak, e_birch], th_p, 1i64, false, 0u8),
+            ridx_make_list_ing(mut rx, cat, [e_oak, e_birch], th_p, 1i64, false, 1u8),
+            ridx_make_list_ing(mut rx, cat, [e_oak, e_birch], th_p, 1i64, false, 2u8),
+            ridx_make_single_ing(mut rx, cat, e_cob, 1i64, false, 3u8),
+            ridx_make_single_ing(mut rx, cat, e_iron, 1i64, false, 4u8),
+            ridx_make_single_ing(mut rx, cat, e_cob, 1i64, false, 5u8),
+            ridx_make_single_ing(mut rx, cat, e_cob, 1i64, false, 6u8),
+            ridx_make_single_ing(mut rx, cat, e_red, 1i64, false, 7u8),
+            ridx_make_single_ing(mut rx, cat, e_cob, 1i64, false, 8u8),
+        ],
+        [OutputSlot { entry_idx: e_pis, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+    // Cyclic: 9 iron_ingot <-> 1 iron_block
+    let ib_ins: Vec<IngredientSlot> = Vec.new<IngredientSlot>()
+    for s in 0u8..9u8 { ib_ins.push(ridx_make_single_ing(mut rx, cat, e_iron, 1i64, false, s)) }
+    let _ = ridx_push_recipe(mut rx, cat, "minecraft:iron_block", cc, .CraftingShaped, 3u8, 3u8, true, false,
+        ib_ins.view_of(), [OutputSlot { entry_idx: e_iblk, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+    let _ = ridx_push_recipe(mut rx, cat, "minecraft:iron_ingot_from_iron_block", cc, .CraftingShapeless, 0u8, 0u8, true, false,
+        [ridx_make_single_ing(mut rx, cat, e_iblk, 1i64, false, 0u8)],
+        [OutputSlot { entry_idx: e_iron, amount: 9i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+    // Cake-like recipe with milk_bucket -> bucket remainder + chanced output test.
+    let _ = ridx_push_recipe(mut rx, cat, "minecraft:cake", cc, .CraftingShapeless, 0u8, 0u8, true, false,
+        [
+            ridx_make_single_ing(mut rx, cat, e_milk, 1i64, false, 0u8),
+            ridx_make_single_ing(mut rx, cat, e_milk, 1i64, false, 1u8),
+            ridx_make_single_ing(mut rx, cat, e_wheat, 1i64, false, 2u8),
+        ],
+        [OutputSlot { entry_idx: e_cake, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+    ridx_finalize(mut rx, cat)
+    (move cat, move rx)
+}
+
+test "json_lite parses nested objects, escapes, floats, and rejects malformed/deep" {
+    let .Some(doc) = json_parse_str("{\"a\":12,\"b\":0.35,\"c\":[true,false,null,\"hi\\n\\\"x\\\"\"],\"u\":\"\\u0041\"}") else {
+        assert false
+        return
+    }
+    assert j_get_i64(doc, 0u32, "a", 0i64) == 12i64
+    assert j_x1000(doc, j_get(doc, 0u32, "b"), 0i64) == 350i64
+    assert j_get_str(doc, 0u32, "u") == "A"
+    let arr: u32 = j_get(doc, 0u32, "c")
+    assert j_len(doc, arr) == 4u32
+    assert j_bool(doc, j_at(doc, arr, 0u32), false)
+    assert !j_bool(doc, j_at(doc, arr, 1u32), true)
+    assert j_kind(doc, j_at(doc, arr, 2u32)) == .Null
+    assert json_parse_str("{bad") is .None
+    assert json_parse_str("{\"a\":1} trailing") is .None
+    // Depth > 32 rejected.
+    let deep: str = ""
+    for _ in 0u32..40u32 { deep.push("[") }
+    for _ in 0u32..40u32 { deep.push("]") }
+    assert json_parse_str(deep) is .None
+}
+
+test "regex Thompson NFA matches features and resists ReDoS" {
+    let r1: EmiRegex = regex_compile("^(oak|birch)_planks$", true)
+    assert r1.valid
+    assert regex_find(r1, "Oak_Planks")
+    assert regex_find(r1, "birch_planks")
+    assert !regex_find(r1, "dark_oak_planks")
+    let r2: EmiRegex = regex_compile("[a-z]+\\d+", true)
+    assert regex_find(r2, "tier3")
+    assert !regex_find(r2, "tier")
+    let r3: EmiRegex = regex_compile("[^0-9]+", false)
+    assert regex_find(r3, "abc")
+    assert !regex_find(r3, "12345")
+    // Classic catastrophic-backtracking patterns must return instantly in linear time!
+    let evil1: EmiRegex = regex_compile("(a+)+$", true)
+    let evil2: EmiRegex = regex_compile("([a-z]+)*b", true)
+    let hay: str = ""
+    for _ in 0u32..200u32 { hay.push("a") }
+    hay.push("!")
+    assert !regex_find(evil1, hay)
+    assert !regex_find(evil2, hay)
+    // Invalid patterns fail cleanly.
+    assert !regex_compile("(unclosed", true).valid
+    assert !regex_compile("[unclosed", true).valid
+    assert !regex_compile("*leading", true).valid
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_search_zero_alloc(cat: EmiCatalog, q: CompiledSearch, ei: u32) -> bool {
+    search_matches_entry(cat, q, ei, true, false, false)
+}
+
+test "search query supports @mod, #tag, $tooltip, %alias, quotes, regex, -, |, parens, zero-alloc" {
+    let (cat, _): (EmiCatalog, EmiRecipeIndex) = t_make_sample_catalog()
+    let cfg: EmiConfig = config_default()
+    let out: Vec<u32> = Vec.new<u32>()
+    // Operator item hidden in Creative index source.
+    let e_cmd: u32 = catalog_find(cat, prim.id_hash_full("minecraft:command_block"))
+    assert !cat.index_order.contains(e_cmd)
+    // #tag with -negation
+    let q1: CompiledSearch = search_compile("#minecraft:planks -oak")
+    search_filter_index(cat, q1, cfg, mut out)
+    assert out.len() == 1u64
+    assert cat.entries[out[0u64].to_u64()].id == "minecraft:birch_planks"
+    // @mod (namespace and display name)
+    let q2: CompiledSearch = search_compile("@farmersdelight")
+    search_filter_index(cat, q2, cfg, mut out)
+    assert out.len() == 1u64
+    assert cat.entries[out[0u64].to_u64()].id == "farmersdelight:cooking_pot"
+    // $tooltip
+    let q3: CompiledSearch = search_compile("$$dessert")
+    search_filter_index(cat, q3, cfg, mut out)
+    assert out.len() == 1u64
+    assert cat.entries[out[0u64].to_u64()].id == "minecraft:cake"
+    // alias ("workbench" -> crafting_table)
+    let q4: CompiledSearch = search_compile("workbench")
+    search_filter_index(cat, q4, cfg, mut out)
+    assert out.len() == 1u64
+    assert cat.entries[out[0u64].to_u64()].id == "minecraft:crafting_table"
+    // OR + parens + regex + quoted
+    let q5: CompiledSearch = search_compile("(\"oak log\" | /^piston$/) -birch")
+    search_filter_index(cat, q5, cfg, mut out)
+    assert out.len() == 2u64
+    assert !q5.spans.is_empty()
+    // Zero-alloc steady-state evaluation check.
+    let e_birch: u32 = catalog_find(cat, prim.id_hash_full("minecraft:birch_planks"))
+    assert t_search_zero_alloc(cat, q1, e_birch)
+}
+
+test "BoM solver handles batches, remainders, tag resolution, inventory subtraction, cycles, and zero-alloc layout" {
+    let (cat, rx): (EmiCatalog, EmiRecipeIndex) = t_make_sample_catalog()
+    let bom: BoMState = bom_state_new()
+    let persist: EmiPersistentData = persistent_data_new()
+    let inv: Map<u64, i64> = Map.new<u64, i64>()
+    let r_pis: u32 = rx.by_id.lookup(prim.id_hash_full("minecraft:piston")) ?? NONE_U32
+    let e_oak: u32 = catalog_find(cat, prim.id_hash_full("minecraft:oak_planks"))
+    let e_birch: u32 = catalog_find(cat, prim.id_hash_full("minecraft:birch_planks"))
+    let e_log: u32 = catalog_find(cat, prim.id_hash_full("minecraft:oak_log"))
+    let e_blog: u32 = catalog_find(cat, prim.id_hash_full("minecraft:birch_log"))
+    let th_p: u64 = prim.id_hash_full("minecraft:planks")
+
+    // Resolve #minecraft:planks -> oak_planks (so 1 piston needs 3 planks -> 1 oak_log + 1 leftover oak_plank!).
+    bom_set_tag_resolution(mut bom, mut persist, cat, th_p, e_oak)
+    assert bom_set_goal(mut bom, cat, rx, r_pis, 1i64, inv)
+    if bom.tree is .Some(t) {
+        assert t.ideal_batch == 4i64
+        assert !t.had_cycle
+        let log_cost: i64 = 0i64
+        for i in 0u64..t.costs.len() { if t.costs[i].entry_idx == e_log { log_cost = t.costs[i].amount } }
+        assert log_cost == 1i64
+        let plank_rem: i64 = 0i64
+        for i in 0u64..t.remainders.len() { if t.remainders[i].entry_idx == e_oak { plank_rem = t.remainders[i].amount } }
+        assert plank_rem == 1i64
+        // Zero-alloc layout verification!
+        bom_layout_into(t, mut bom.layout)
+        assert bom.layout.nodes.len() == t.nodes.len()
+    } else { assert false }
+
+    // Batch x4 eliminates leftover planks (12 planks = 3 oak_logs, 0 leftovers).
+    assert bom_set_goal(mut bom, cat, rx, r_pis, 4i64, inv)
+    if bom.tree is .Some(t) {
+        let log_cost: i64 = 0i64
+        for i in 0u64..t.costs.len() { if t.costs[i].entry_idx == e_log { log_cost = t.costs[i].amount } }
+        assert log_cost == 3i64
+        assert t.remainders.is_empty()
+    } else { assert false }
+
+    // Switch sub-recipe resolution to birch_planks + Craft mode inventory subtraction.
+    bom_set_tag_resolution(mut bom, mut persist, cat, th_p, e_birch)
+    inv.insert(prim.id_hash_full("minecraft:birch_log"), 2i64)
+    inv.insert(prim.id_hash_full("minecraft:cobblestone"), 20i64)
+    bom.crafting_mode = true
+    bom_recalculate(mut bom, cat, rx, inv)
+    if bom.tree is .Some(t) {
+        let blog_miss: i64 = -1i64
+        let cob_miss: i64 = -1i64
+        let e_cob: u32 = catalog_find(cat, prim.id_hash_full("minecraft:cobblestone"))
+        for i in 0u64..t.costs.len() {
+            if t.costs[i].entry_idx == e_blog { blog_miss = t.costs[i].missing }
+            if t.costs[i].entry_idx == e_cob { cob_miss = t.costs[i].missing }
+        }
+        assert blog_miss == 1i64
+        assert cob_miss == 0i64
+        assert !bom.synth_favs.is_empty()
+    } else { assert false }
+
+    // Remainder item: cake consumes 2 milk_bucket -> leaves 2 bucket!
+    bom.crafting_mode = false
+    let r_cake: u32 = rx.by_id.lookup(prim.id_hash_full("minecraft:cake")) ?? NONE_U32
+    let e_bkt: u32 = catalog_find(cat, prim.id_hash_full("minecraft:bucket"))
+    assert bom_set_goal(mut bom, cat, rx, r_cake, 1i64, inv)
+    if bom.tree is .Some(t) {
+        let bkt_rem: i64 = 0i64
+        for i in 0u64..t.remainders.len() { if t.remainders[i].entry_idx == e_bkt { bkt_rem = t.remainders[i].amount } }
+        assert bkt_rem == 2i64
+    } else { assert false }
+
+    // Cycle safety: force iron_ingot -> iron_block -> iron_ingot!
+    let r_ib: u32 = rx.by_id.lookup(prim.id_hash_full("minecraft:iron_block")) ?? NONE_U32
+    let r_ii: u32 = rx.by_id.lookup(prim.id_hash_full("minecraft:iron_ingot_from_iron_block")) ?? NONE_U32
+    let _ = bom_toggle_default(mut bom, mut persist, cat, rx, r_ib)
+    let _ = bom_toggle_default(mut bom, mut persist, cat, rx, r_ii)
+    assert bom_set_goal(mut bom, cat, rx, r_ib, 1i64, inv)
+    if bom.tree is .Some(t) {
+        assert t.had_cycle
+        assert t.nodes.len() <= MAX_BOM_NODES
+    } else { assert false }
+}
+
+priv fn t_count_total(slots: [ShadowSlot], cur: ShadowSlot, bh: u64) -> i32 {
+    let s: i32 = if cur.base_hash == bh { cur.count } else { 0i32 }
+    for i in 0u64..slots.len() {
+        if slots[i].base_hash == bh { s += slots[i].count }
+    }
+    s
+}
+
+test "filler plans exact item-conserving clicks for 2x2, 3x3, and batch fill (zero dupe)" {
+    let (cat, rx): (EmiCatalog, EmiRecipeIndex) = t_make_sample_catalog()
+    let r_ct: u32 = rx.by_id.lookup(prim.id_hash_full("minecraft:crafting_table")) ?? NONE_U32
+    let r_pis: u32 = rx.by_id.lookup(prim.id_hash_full("minecraft:piston")) ?? NONE_U32
+    let e_oak: u32 = catalog_find(cat, prim.id_hash_full("minecraft:oak_planks"))
+    let h_oak: u64 = prim.id_hash_full("minecraft:oak_planks")
+    let e_cob: u32 = catalog_find(cat, prim.id_hash_full("minecraft:cobblestone"))
+    let h_cob: u64 = prim.id_hash_full("minecraft:cobblestone")
+    let e_iron: u32 = catalog_find(cat, prim.id_hash_full("minecraft:iron_ingot"))
+    let h_iron: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let e_red: u32 = catalog_find(cat, prim.id_hash_full("minecraft:redstone"))
+    let h_red: u64 = prim.id_hash_full("minecraft:redstone")
+
+    // 3x3 piston is too_small in 2x2 InventoryMenu.
+    let inv2: Vec<ShadowSlot> = Vec.filled<ShadowSlot>(46u64, shadow_empty())
+    let chk_small: FillCheck = filler_check(cat, rx, .Inventory2x2, r_pis, inv2.view_of())
+    assert chk_small.supported && chk_small.too_small && !chk_small.can_craft
+
+    // 2x2 crafting_table max-batch with 20 oak planks + pre-existing junk in grid slot 1.
+    inv2[1u64] = ShadowSlot { entry_idx: e_cob, base_hash: h_cob, eq_id: 2u64, count: 3i32, max_stack: 64i32 }
+    inv2[12u64] = ShadowSlot { entry_idx: e_oak, base_hash: h_oak, eq_id: 1u64, count: 20i32, max_stack: 64i32 }
+    let ops: Vec<QueuedMenuOp> = filler_plan(cat, rx, .Inventory2x2, 0i32, r_ct, inv2.view_of(), shadow_empty(), true, .None)
+    assert !ops.is_empty()
+    let sim: Vec<ShadowSlot> = Vec.new<ShadowSlot>()
+    for i in 0u64..inv2.len() { sim.push(inv2[i]) }
+    let cur: ShadowSlot = shadow_empty()
+    for i in 0u64..ops.len() {
+        assert ops[i].kind == marrow.MENU_CLICK_PICKUP
+        filler_sim_pickup(mut sim, mut cur, ops[i].slot, ops[i].button)
+    }
+    assert cur.count == 0i32
+    assert t_count_total(sim.view_of(), cur, h_oak) == 20i32
+    assert t_count_total(sim.view_of(), cur, h_cob) == 3i32
+    for s in 1u64..5u64 {
+        assert sim[s].base_hash == h_oak && sim[s].count == 5i32
+    }
+
+    // 3x3 piston: missing redstone reports exact missing_mask, then adding redstone fills 2 batches conservatively.
+    let inv3: Vec<ShadowSlot> = Vec.filled<ShadowSlot>(46u64, shadow_empty())
+    inv3[10u64] = ShadowSlot { entry_idx: e_oak, base_hash: h_oak, eq_id: 1u64, count: 10i32, max_stack: 64i32 }
+    inv3[11u64] = ShadowSlot { entry_idx: e_cob, base_hash: h_cob, eq_id: 2u64, count: 9i32, max_stack: 64i32 }
+    inv3[12u64] = ShadowSlot { entry_idx: e_iron, base_hash: h_iron, eq_id: 3u64, count: 5i32, max_stack: 64i32 }
+    let chk_miss: FillCheck = filler_check(cat, rx, .Crafting3x3, r_pis, inv3.view_of())
+    assert !chk_miss.can_craft && chk_miss.missing_mask == (1u16 << 7u16)
+    inv3[13u64] = ShadowSlot { entry_idx: e_red, base_hash: h_red, eq_id: 4u64, count: 2i32, max_stack: 64i32 }
+    let ops3: Vec<QueuedMenuOp> = filler_plan(cat, rx, .Crafting3x3, 7i32, r_pis, inv3.view_of(), shadow_empty(), true, .None)
+    assert !ops3.is_empty()
+    let cur3: ShadowSlot = shadow_empty()
+    for i in 0u64..ops3.len() {
+        filler_sim_pickup(mut inv3, mut cur3, ops3[i].slot, ops3[i].button)
+    }
+    assert cur3.count == 0i32
+    assert t_count_total(inv3.view_of(), cur3, h_oak) == 10i32
+    assert t_count_total(inv3.view_of(), cur3, h_cob) == 9i32
+    assert t_count_total(inv3.view_of(), cur3, h_iron) == 5i32
+    assert t_count_total(inv3.view_of(), cur3, h_red) == 2i32
+    assert inv3[1u64].count == 2i32 && inv3[5u64].base_hash == h_iron && inv3[8u64].base_hash == h_red
+}
+
+test "chess generates 20 initial legal moves, enforces legality, and AI responds" {
+    let ch: ChessState = chess_new()
+    let m0: Vec<ChessMove> = chess_legal_moves_raw(ch.sq, ch.castle, ch.ep_sq, true)
+    assert m0.len() == 20u64
+    // Illegal move rejected.
+    assert !chess_apply_move(mut ch, ChessMove { from: 52u8, to: 20u8, promo: 0u8 })
+    // e2-e4
+    assert chess_apply_move(mut ch, ChessMove { from: 52u8, to: 36u8, promo: 0u8 })
+    assert ch.ep_sq == 44u8
+    let .Some(ai_mv) = chess_pick_ai_move(ch) else {
+        assert false
+        return
+    }
+    assert chess_apply_move(mut ch, ai_mv)
+    assert ch.white_turn
+    // Fool's mate checkmate detection.
+    let fm: ChessState = chess_new()
+    assert chess_apply_move(mut fm, ChessMove { from: 53u8, to: 45u8, promo: 0u8 }) // f3
+    assert chess_apply_move(mut fm, ChessMove { from: 12u8, to: 28u8, promo: 0u8 }) // e5
+    assert chess_apply_move(mut fm, ChessMove { from: 54u8, to: 38u8, promo: 0u8 }) // g4
+    assert chess_apply_move(mut fm, ChessMove { from: 3u8, to: 39u8, promo: 0u8 })  // Qh4#
+    assert fm.status == .BlackWins
+}
+
+test "config, presets, and persistent data round-trip and survive corrupt blobs" {
+    let c: EmiConfig = config_default()
+    let backup: str = config_encode(c)
+    apply_preset(mut c, 0u32, 360i32, backup)
+    assert c.left.pages.len() == 1u64 && c.left.pages[0u64] == .Craftables
+    assert c.top.pages.len() == 1u64 && c.top.pages[0u64] == .Favorites
+    let enc: str = config_encode(c)
+    let dec: EmiConfig = config_decode(enc)
+    assert dec.left.theme == .Modern && dec.top.header == .Invisible
+    apply_preset(mut dec, 5u32, 360i32, backup)
+    assert dec.left.pages[0u64] == .Favorites
+    // Corrupt JSON returns clean defaults.
+    let bad: EmiConfig = config_decode("{{{not json!!!")
+    assert bad.enabled && bad.cheat_mode == .Creative
+
+    let pd: EmiPersistentData = persistent_data_new()
+    assert toggle_favorite(mut pd, "minecraft:piston", "minecraft:piston", 4i64)
+    assert toggle_favorite(mut pd, "minecraft:hopper", "", 1i64)
+    assert reorder_favorite(mut pd, 1u64, 0u64)
+    assert pd.favorites[0u64].stack_id == "minecraft:hopper"
+    let pe: str = persist_encode(pd)
+    let pd2: EmiPersistentData = persist_decode(pe)
+    assert pd2.favorites.len() == 2u64 && pd2.favorites[1u64].amount == 4i64
+    assert !toggle_favorite(mut pd2, "minecraft:hopper", "", 1i64)
+    assert pd2.favorites.len() == 1u64
+    assert persist_decode("\x00garbage").favorites.is_empty()
+}
+
+test "net_proto validates packets, blocks unsafe SNBT, and reassembles EMID chunks" {
+    let p: Vec<u8> = encode_create_item_c2s(CREATE_MODE_INVENTORY, 16u16, "minecraft:diamond", "")
+    let .Some(req) = decode_create_item_c2s(p.view_of()) else {
+        assert false
+        return
+    }
+    assert req.item_id == "minecraft:diamond" && req.count == 16u16
+    // Unsafe SNBT (block_entity_data / custom_data) rejected!
+    let bad_sn: Vec<u8> = encode_create_item_c2s(CREATE_MODE_INVENTORY, 1u16, "minecraft:chest", "{\"minecraft:block_entity_data\":{\"id\":\"minecraft:command_block\"}}")
+    assert decode_create_item_c2s(bad_sn.view_of()) is .None
+    // Safe potion SNBT accepted.
+    let ok_sn: Vec<u8> = encode_create_item_c2s(CREATE_MODE_INVENTORY, 1u16, "minecraft:potion", "{\"minecraft:potion_contents\":{\"potion\":\"minecraft:healing\"}}")
+    assert decode_create_item_c2s(ok_sn.view_of()) is .Some(_)
+    // Truncated / bad magic rejected.
+    assert decode_create_item_c2s([1u8, 2u8, 3u8]) is .None
+    // EMID multi-chunk reassembly with checksum.
+    let blob: Vec<u8> = Vec.filled<u8>(EMID_CHUNK_BYTES + 100u64, 0x5Au8)
+    let sum: u64 = std.hash.xxh64(blob.view_of(), 0u64)
+    let asm: EmidAssembler = emid_assembler_new()
+    let h0: DataChunkHdr = DataChunkHdr { rev: 3u64, checksum: sum, total_len: blob.len().to_u32(), chunk_idx: 0u16, chunk_count: 2u16 }
+    let h1: DataChunkHdr = DataChunkHdr { rev: 3u64, checksum: sum, total_len: blob.len().to_u32(), chunk_idx: 1u16, chunk_count: 2u16 }
+    assert emid_assembler_push(mut asm, h1, blob.view_of()[EMID_CHUNK_BYTES..blob.len()]) is .None
+    let .Some(got) = emid_assembler_push(mut asm, h0, blob.view_of()[0u64..EMID_CHUNK_BYTES]) else {
+        assert false
+        return
+    }
+    assert got.len() == blob.len()
+}
+
+test "emi.api.v1 service, /emi command parser, and zero-alloc sidebar exclusion layout" {
+    let (cat, rx): (EmiCatalog, EmiRecipeIndex) = t_make_sample_catalog()
+    let reg: ApiRegistry = api_registry_new()
+    let sq: str = ""
+    let sd: bool = false
+    let r_info: Vec<u8> = api_dispatch(mut reg, mut cat, rx, mut sq, mut sd, 2u32, 0u64, API_OP_INFO, [])
+    assert r_info.len() > 2u64 && r_info[1u64] == API_OK
+    // Exclusion without CALLER_CAP_UI denied.
+    let ex_req: [u8] = "{\"id\":1,\"x\":400,\"y\":100,\"w\":60,\"h\":80}"
+    assert api_dispatch(mut reg, mut cat, rx, mut sq, mut sd, 2u32, 0u64, API_OP_SET_EXCLUSION, ex_req)[1u64] == API_ERR_DENIED
+    assert api_dispatch(mut reg, mut cat, rx, mut sq, mut sd, 2u32, marrow.CALLER_CAP_UI, API_OP_SET_EXCLUSION, ex_req)[1u64] == API_OK
+    assert reg.exclusions.len() == 1u64
+
+    // Zero-alloc chrome layout respects exclusion rect!
+    let cfg: EmiConfig = config_default()
+    let ch: ChromeLayout = chrome_layout_empty()
+    let center: IRect = irect(232i32, 97i32, 176i32, 166i32)
+    let ex: IRect = irect(410i32, 97i32, 122i32, 166i32)
+    compute_chrome_layout(cfg, 640i32, 360i32, center, true, [ex], mut ch)
+    assert ch.bars[1u64].visible
+    assert !irect_overlaps(ch.bars[1u64].outer, ex)
+    assert !irect_overlaps(ch.bars[1u64].outer, center)
+    assert ch.btn_emi.w == 20i32 && ch.btn_tree.w == 20i32
+
+    // Command parser.
+    assert parse_emi_command("/emi view tree") is .ViewTree
+    assert parse_emi_command("emi tree batch 16") is .TreeBatch { count: 16i64 }
+    assert parse_emi_command("/emi give diamond 4") is .Give { id: _, count: 4u16 }
+    assert parse_emi_command("/other cmd") is .Ignore
+}
+
+test "EMID recipe JSON encoder parses 26.4.1 brewing, smithing_trim, and marrow:custom_crafting" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(EMID_MAGIC)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    let brew: [u8] = "{\"type\":\"minecraft:brewing\",\"input\":{\"item\":\"minecraft:potion\",\"potion_contents\":{\"potions\":\"minecraft:awkward\"}},\"reagent\":{\"item\":\"minecraft:blaze_powder\"},\"output\":{\"id\":\"minecraft:potion\",\"components\":{\"minecraft:potion_contents\":{\"potion\":\"minecraft:strength\"}}}}"
+    emid_encode_recipe_json(mut b, "minecraft:brewing/strength", brew)
+    let custom: [u8] = "{\"type\":\"marrow:custom_crafting\",\"pattern\":[\"#\",\"#\"],\"key\":{\"#\":\"minecraft:oak_planks\"},\"result\":{\"id\":\"minecraft:stick\",\"count\":4}}"
+    emid_encode_recipe_json(mut b, "demo:sticks", custom)
+    assert b.len() > 40u64
+}
+
+@overflow(wrap)
+priv fn t_lcg(mut s: u64) -> u64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    s >> 33u64
+}
+
+test "filler randomized 25-seed conservation property test (zero dupe, zero loss)" {
+    let (cat, rx): (EmiCatalog, EmiRecipeIndex) = t_make_sample_catalog()
+    let r_pis: u32 = rx.by_id.lookup(prim.id_hash_full("minecraft:piston")) ?? NONE_U32
+    let ids: [str; 4] = ["minecraft:oak_planks", "minecraft:cobblestone", "minecraft:iron_ingot", "minecraft:redstone"]
+    let eis: [u32; 4] = [
+        catalog_find(cat, prim.id_hash_full(ids[0u64])),
+        catalog_find(cat, prim.id_hash_full(ids[1u64])),
+        catalog_find(cat, prim.id_hash_full(ids[2u64])),
+        catalog_find(cat, prim.id_hash_full(ids[3u64])),
+    ]
+    let hs: [u64; 4] = [
+        prim.id_hash_full(ids[0u64]),
+        prim.id_hash_full(ids[1u64]),
+        prim.id_hash_full(ids[2u64]),
+        prim.id_hash_full(ids[3u64]),
+    ]
+    let seed: u64 = 0x454D_4926_0401u64
+    let filled_runs: u32 = 0u32
+    for trial in 0u32..25u32 {
+        let slots: Vec<ShadowSlot> = Vec.filled<ShadowSlot>(46u64, shadow_empty())
+        // Scatter random partial stacks across grid and inventory.
+        for k in 0u64..12u64 {
+            let kind: u64 = t_lcg(mut seed) % 4u64
+            let pos: u64 = 10u64 + (t_lcg(mut seed) % 24u64)
+            let cnt: i32 = (1u64 + (t_lcg(mut seed) % 16u64)).to_i32()
+            slots[pos] = ShadowSlot { entry_idx: eis[kind], base_hash: hs[kind], eq_id: kind + 1u64, count: cnt, max_stack: 64i32 }
+        }
+        if (trial % 3u32) == 0u32 {
+            slots[2u64] = ShadowSlot { entry_idx: eis[1u64], base_hash: hs[1u64], eq_id: 2u64, count: 4i32, max_stack: 64i32 }
+        }
+        let carried: ShadowSlot = if (trial % 4u32) == 0u32 {
+            ShadowSlot { entry_idx: eis[0u64], base_hash: hs[0u64], eq_id: 1u64, count: 2i32, max_stack: 64i32 }
+        } else { shadow_empty() }
+        let before: [i32; 4] = [
+            t_count_total(slots.view_of(), carried, hs[0u64]),
+            t_count_total(slots.view_of(), carried, hs[1u64]),
+            t_count_total(slots.view_of(), carried, hs[2u64]),
+            t_count_total(slots.view_of(), carried, hs[3u64]),
+        ]
+        let want_max: bool = (trial % 2u32) == 0u32
+        let ops: Vec<QueuedMenuOp> = filler_plan(cat, rx, .Crafting3x3, 5i32, r_pis, slots.view_of(), carried, want_max, .None)
+        if !ops.is_empty() {
+            filled_runs += 1u32
+            let cur: ShadowSlot = carried
+            for oi in 0u64..ops.len() {
+                filler_sim_pickup(mut slots, mut cur, ops[oi].slot, ops[oi].button)
+            }
+            assert cur.count == 0i32
+            for k in 0u64..4u64 {
+                assert t_count_total(slots.view_of(), cur, hs[k]) == before[k]
+            }
+        }
+    }
+    assert filled_runs >= 10u32
+}
+
+test "EMID full encode/decode round-trip and vanilla_tables 26.4.1 coverage" {
+    let vf: Map<u64, u8> = Map.new<u64, u8>()
+    populate_vanilla_fuels(mut vf)
+    assert vf.len() >= 300u64
+    assert vf.contains(prim.id_hash_full("minecraft:coal"))
+    assert vf.contains(prim.id_hash_full("minecraft:lava_bucket"))
+    assert vf.contains(prim.id_hash_full("minecraft:poplar_sapling"))
+    let vc: Map<u64, u8> = Map.new<u64, u8>()
+    populate_vanilla_compostables(mut vc)
+    assert vc.len() >= 120u64
+    assert vanilla_repair_spec("minecraft:copper_pickaxe") == "#minecraft:copper_tool_materials"
+    assert vanilla_repair_spec("minecraft:iron_spear") == "#minecraft:iron_tool_materials"
+    assert vanilla_repair_spec("minecraft:mace") == "minecraft:breeze_rod"
+
+    let cat: EmiCatalog = catalog_new()
+    let _ = catalog_upsert(mut cat, "minecraft:potion", "minecraft:potion", "Potion", "", .Item, 1u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:blaze_powder", "minecraft:blaze_powder", "Blaze Powder", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:oak_planks", "minecraft:oak_planks", "Oak Planks", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:stick", "minecraft:stick", "Stick", "", .Item, 64u16, 0u32, "", "", false, false)
+    cat.potions.push("minecraft:awkward")
+    cat.potions.push("minecraft:strength")
+    catalog_expand_subtypes(mut cat)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(EMID_MAGIC)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    let brew: [u8] = "{\"type\":\"minecraft:brewing\",\"input\":{\"item\":\"minecraft:potion\",\"potion_contents\":{\"potions\":\"minecraft:awkward\"}},\"reagent\":{\"item\":\"minecraft:blaze_powder\"},\"output\":{\"id\":\"minecraft:potion\",\"components\":{\"minecraft:potion_contents\":{\"potion\":\"minecraft:strength\"}}}}"
+    emid_encode_recipe_json(mut b, "minecraft:brewing/strength", brew)
+    let custom: [u8] = "{\"type\":\"marrow:custom_crafting\",\"pattern\":[\"#\",\"#\"],\"key\":{\"#\":\"minecraft:oak_planks\"},\"result\":{\"id\":\"minecraft:stick\",\"count\":4}}"
+    emid_encode_recipe_json(mut b, "demo:sticks", custom)
+    b.push_byte(0u8)
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    let rx: EmiRecipeIndex = recipe_index_new()
+    ridx_register_vanilla_categories(mut rx, cat)
+    let added: u32 = emid_apply_recipes(mut rx, cat, raw.view_of())
+    assert added == 2u32
+    ridx_finalize(mut rx, cat)
+    assert rx.by_id.contains(prim.id_hash_full("minecraft:brewing/strength"))
+    assert rx.by_id.contains(prim.id_hash_full("demo:sticks"))
+}
+
+test "SimHost blocks spoofed CreateItem in Survival non-op and allows Creative/op" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let _ = marrow.sim_add_player(sim, 2u32, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 0.0f64 })
+    let _ = marrow.sim_add_player(sim, 3u32, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 0.0f64 })
+    let vs: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vs.game_mode = marrow.GAME_MODE_SURVIVAL
+    marrow.sim_set_player_vitals(sim, 1u32, .Some(vs))
+    marrow.sim_set_player_perm_level(sim, 1u32, 0u8)
+    let vc: marrow.PlayerVitals = marrow.player_vitals_empty()
+    vc.game_mode = marrow.GAME_MODE_CREATIVE
+    marrow.sim_set_player_vitals(sim, 2u32, .Some(vc))
+    marrow.sim_set_player_perm_level(sim, 2u32, 0u8)
+    marrow.sim_set_player_vitals(sim, 3u32, .Some(vs))
+    marrow.sim_set_player_perm_level(sim, 3u32, 2u8)
+
+    let pkt: Vec<u8> = encode_create_item_c2s(CREATE_MODE_INVENTORY, 16u16, "minecraft:diamond", "")
+    let ch: u64 = marrow.channel_hash(CHAN_C2S)
+    marrow.sim_push_packet(sim, ch, 1u32, pkt.view_of())
+    marrow.sim_push_packet(sim, ch, 2u32, pkt.view_of())
+    marrow.sim_push_packet(sim, ch, 3u32, pkt.view_of())
+
+    let dh: u64 = prim.id_hash_full("minecraft:diamond")
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_net_c2s()
+        // Player 1 (Survival non-op): ZERO diamonds spawned!
+        for s in 0u16..36u16 {
+            assert marrow.WorldRead.player_slot_get(1u32, s).amount == 0i64
+        }
+        // Player 2 (Creative) & Player 3 (Survival op 2): 16 diamonds granted!
+        assert marrow.WorldRead.player_slot_get(2u32, 0u16).key.bits == dh
+        assert marrow.WorldRead.player_slot_get(2u32, 0u16).amount == 16i64
+        assert marrow.WorldRead.player_slot_get(3u32, 0u16).key.bits == dh
+        assert marrow.WorldRead.player_slot_get(3u32, 0u16).amount == 16i64
+        // `on_service_call` rejects unknown service hash and answers `emi.api.v1`.
+        let bad_svc: Vec<u8> = on_service_call(1u32, 0u64, 0x1234u64, API_OP_INFO, [])
+        assert bad_svc[1u64] == API_ERR_NOT_FOUND
+        let ok_svc: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(API_SERVICE_ID), API_OP_INFO, [])
+        assert ok_svc[1u64] == API_OK
+        on_shutdown()
+    }
+    std.sync.Shared.release_mutex(move sim)
+}

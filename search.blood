@@ -1,0 +1,454 @@
+namespace emi
+
+// EMI search query tokenizer, compiler (with parentheses, `-` negation, `|` OR,
+// implicit/`&` AND, `@mod`, `#tag`, `$tooltip`, `%alias`, `"exact"`, `/regex/`),
+// zero-allocation evaluator, and syntax-highlighting `TextStyleSpan` builder.
+
+/// Query field selector.
+@derive(Copy, Eq)
+pub enum QueryField {
+    /// Default (name, path, aliases, plus config-enabled tooltip/mod/tags).
+    Default
+    /// `@mod` (mod display name or namespace).
+    Mod
+    /// `$tooltip` (tooltip lines / subtitle).
+    Tooltip
+    /// `#tag` (item/fluid tag ID, e.g. `#planks` or `#minecraft:planks`).
+    Tag
+    /// `%alias` (aliases and creative tab ID).
+    Alias
+}
+
+/// One leaf search predicate.
+pub struct SearchTerm {
+    /// Target field.
+    pub field: QueryField
+    /// Lowercased literal substring (when `!is_regex`).
+    pub text: str
+    /// `true` when compiled as a Thompson NFA regex.
+    pub is_regex: bool
+    /// Compiled regex (used when `is_regex`).
+    pub rx: EmiRegex
+    /// `true` when prefixed with `-`.
+    pub negated: bool
+}
+
+/// RPN bytecode op for zero-alloc boolean evaluation (supports arbitrary `(...)` nesting).
+@derive(Copy, Eq)
+pub enum SearchOp {
+    /// Push evaluation of `terms[idx]`.
+    Term { idx: u16 }
+    /// Pop 2, push `a && b`.
+    And
+    /// Pop 2, push `a || b`.
+    Or
+    /// Pop 1, push `!a`.
+    Not
+}
+
+/// Compiled EMI search query (with cached syntax-highlight spans).
+pub struct CompiledSearch {
+    /// Original query string.
+    pub raw: str
+    /// `true` when the query has no active predicates (matches everything).
+    pub is_empty: bool
+    /// `true` when all regex terms compiled cleanly.
+    pub valid: bool
+    /// Leaf predicates.
+    pub terms: Vec<SearchTerm>
+    /// RPN evaluation program (max 128 ops).
+    pub ops: Vec<SearchOp>
+    /// Syntax-highlighting spans for `Ui.text_edit_set_spans`.
+    pub spans: Vec<marrow.TextStyleSpan>
+}
+
+/// Returns an empty `CompiledSearch` matching everything.
+pub fn search_empty() -> CompiledSearch {
+    CompiledSearch {
+        raw: ""
+        is_empty: true
+        valid: true
+        terms: Vec.new<SearchTerm>()
+        ops: Vec.new<SearchOp>()
+        spans: Vec.new<marrow.TextStyleSpan>()
+    }
+}
+
+priv const SR_TOK_TERM: u8 = 0u8
+priv const SR_TOK_OR: u8 = 1u8
+priv const SR_TOK_AND: u8 = 2u8
+priv const SR_TOK_LP: u8 = 3u8
+priv const SR_TOK_RP: u8 = 4u8
+priv const SR_TOK_NOT: u8 = 5u8
+
+@derive(Copy, Eq)
+priv struct SrTok {
+    priv kind: u8
+    priv term_idx: u16
+}
+
+priv fn sr_field_color(f: QueryField, is_rx: bool) -> u32 {
+    match f {
+        .Default => if is_rx { 0xFF55_55FFu32 } else { 0xFFFF_FFFFu32 }
+        .Mod => if is_rx { 0x9B5C_DBFFu32 } else { 0x5555_FFFFu32 }
+        .Tooltip => if is_rx { 0xBDF4_86FFu32 } else { 0xFFFF_55FFu32 }
+        .Tag => if is_rx { 0x41EA_CEFFu32 } else { 0x55FF_55FFu32 }
+        .Alias => if is_rx { 0xF4BD_86FFu32 } else { 0xFFAA_55FFu32 }
+    }
+}
+
+priv fn sr_push_span(mut spans: Vec<marrow.TextStyleSpan>, s: u64, e: u64, rgba: u32) {
+    if e > s && spans.len() < 128u64 {
+        spans.push(marrow.TextStyleSpan { start: s.to_u32(), end: e.to_u32(), rgba: rgba, flags: 0u8 })
+    }
+}
+
+/// Compiles `query` into a `CompiledSearch` with ReDoS-safe regexes and syntax-highlight spans.
+pub fn search_compile(query: str) -> CompiledSearch {
+    let n: u64 = query.len()
+    let terms: Vec<SearchTerm> = Vec.new<SearchTerm>()
+    let toks: Vec<SrTok> = Vec.new<SrTok>()
+    let spans: Vec<marrow.TextStyleSpan> = Vec.new<marrow.TextStyleSpan>()
+    let valid: bool = true
+    let i: u64 = 0u64
+    while i < n && toks.len() < 96u64 {
+        let c: u8 = query.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+            continue
+        }
+        if c == 124u8 {
+            sr_push_span(mut spans, i, i + 1u64, 0xFFAA_00FFu32)
+            toks.push(SrTok { kind: SR_TOK_OR, term_idx: 0u16 })
+            i += 1u64
+            continue
+        }
+        if c == 38u8 {
+            sr_push_span(mut spans, i, i + 1u64, 0xAAAA_AAFFu32)
+            toks.push(SrTok { kind: SR_TOK_AND, term_idx: 0u16 })
+            i += 1u64
+            continue
+        }
+        if c == 40u8 {
+            sr_push_span(mut spans, i, i + 1u64, 0xBBBB_BBFFu32)
+            toks.push(SrTok { kind: SR_TOK_LP, term_idx: 0u16 })
+            i += 1u64
+            continue
+        }
+        if c == 41u8 {
+            sr_push_span(mut spans, i, i + 1u64, 0xBBBB_BBFFu32)
+            toks.push(SrTok { kind: SR_TOK_RP, term_idx: 0u16 })
+            i += 1u64
+            continue
+        }
+        let tok_start: u64 = i
+        let neg: bool = false
+        if c == 45u8 {
+            neg = true
+            sr_push_span(mut spans, i, i + 1u64, 0xFF55_55FFu32)
+            i += 1u64
+            if i < n && query.byte(i) == 40u8 {
+                toks.push(SrTok { kind: SR_TOK_NOT, term_idx: 0u16 })
+                continue
+            }
+        }
+        let body_start: u64 = i
+        let field: QueryField = .Default
+        if i < n {
+            let p: u8 = query.byte(i)
+            if p == 64u8 {
+                field = .Mod
+                i += 1u64
+            }
+            else if p == 36u8 {
+                field = .Tooltip
+                i += 1u64
+            }
+            else if p == 35u8 {
+                field = .Tag
+                i += 1u64
+            }
+            else if p == 37u8 {
+                field = .Alias
+                i += 1u64
+            }
+        }
+        if i >= n || query.byte(i) == 32u8 || query.byte(i) == 124u8 || query.byte(i) == 41u8 {
+            if i > body_start {
+                sr_push_span(mut spans, body_start, i, sr_field_color(field, false))
+            }
+            let _ = tok_start
+            continue
+        }
+        let is_rx: bool = false
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let lead: u8 = query.byte(i)
+        if lead == 47u8 {
+            // `/regex/`
+            let slash0: u64 = i
+            i += 1u64
+            let closed: bool = false
+            while i < n {
+                let ch: u8 = query.byte(i)
+                if ch == 92u8 && i + 1u64 < n {
+                    let nx: u8 = query.byte(i + 1u64)
+                    if nx == 47u8 {
+                        buf.push_byte(47u8)
+                    } else {
+                        buf.push_byte(92u8)
+                        buf.push_byte(nx)
+                    }
+                    i += 2u64
+                } else if ch == 47u8 {
+                    i += 1u64
+                    closed = true
+                    break
+                } else {
+                    buf.push_byte(ch)
+                    i += 1u64
+                }
+            }
+            is_rx = closed && !buf.is_empty()
+            if !closed { valid = false }
+            let col: u32 = sr_field_color(field, true)
+            sr_push_span(mut spans, body_start, slash0 + 1u64, 0xCC37_37FFu32)
+            if closed {
+                sr_push_span(mut spans, slash0 + 1u64, i - 1u64, col)
+                sr_push_span(mut spans, i - 1u64, i, 0xCC37_37FFu32)
+            } else {
+                sr_push_span(mut spans, slash0 + 1u64, i, 0xFF55_55FFu32)
+            }
+        } else if lead == 34u8 {
+            // `"quoted phrase"`
+            i += 1u64
+            while i < n {
+                let ch: u8 = query.byte(i)
+                if ch == 92u8 && i + 1u64 < n {
+                    buf.push_byte(query.byte(i + 1u64))
+                    i += 2u64
+                } else if ch == 34u8 {
+                    i += 1u64
+                    break
+                } else {
+                    buf.push_byte(ch)
+                    i += 1u64
+                }
+            }
+            sr_push_span(mut spans, body_start, i, sr_field_color(field, false))
+        } else {
+            while i < n {
+                let ch: u8 = query.byte(i)
+                if ch == 32u8 || ch == 9u8 || ch == 124u8 || ch == 38u8 || ch == 40u8 || ch == 41u8 {
+                    break
+                }
+                buf.push_byte(ch)
+                i += 1u64
+            }
+            sr_push_span(mut spans, body_start, i, sr_field_color(field, false))
+        }
+        let val: str = buf.to_str() ?? ""
+        if val.is_empty() { continue }
+        let rx: EmiRegex = if is_rx {
+            let r: EmiRegex = regex_compile(val, true)
+            if !r.valid { valid = false }
+            r
+        } else {
+            regex_invalid()
+        }
+        let tidx: u16 = terms.len().to_u16()
+        terms.push(SearchTerm {
+            field: field
+            text: ascii_lower(val)
+            is_regex: is_rx
+            rx: move rx
+            negated: neg
+        })
+        toks.push(SrTok { kind: SR_TOK_TERM, term_idx: tidx })
+    }
+    if terms.is_empty() {
+        return CompiledSearch {
+            raw: query.clone()
+            is_empty: true
+            valid: valid
+            terms: move terms
+            ops: Vec.new<SearchOp>()
+            spans: move spans
+        }
+    }
+    // Insert implicit AND between adjacent operands/parens, then shunting-yard to RPN.
+    let norm: Vec<SrTok> = Vec.with_capacity<SrTok>(toks.len() * 2u64)
+    for k in 0u64..toks.len() {
+        let cur: SrTok = toks[k]
+        if k > 0u64 {
+            let prev: SrTok = toks[k - 1u64]
+            let prev_val: bool = prev.kind == SR_TOK_TERM || prev.kind == SR_TOK_RP
+            let cur_val: bool = cur.kind == SR_TOK_TERM || cur.kind == SR_TOK_LP || cur.kind == SR_TOK_NOT
+            if prev_val && cur_val {
+                norm.push(SrTok { kind: SR_TOK_AND, term_idx: 0u16 })
+            }
+        }
+        norm.push(cur)
+    }
+    let ops: Vec<SearchOp> = Vec.with_capacity<SearchOp>(norm.len())
+    let stack: Vec<u8> = Vec.new<u8>()
+    for k in 0u64..norm.len() {
+        let t: SrTok = norm[k]
+        if t.kind == SR_TOK_TERM {
+            ops.push(.Term { idx: t.term_idx })
+        } else if t.kind == SR_TOK_LP || t.kind == SR_TOK_NOT {
+            stack.push(t.kind)
+        } else if t.kind == SR_TOK_RP {
+            while !stack.is_empty() {
+                let top: u8 = stack[stack.len() - 1u64]
+                let _ = stack.pop() ?? 0u8
+                if top == SR_TOK_LP { break }
+                sr_emit_op(mut ops, top)
+            }
+            if !stack.is_empty() && stack[stack.len() - 1u64] == SR_TOK_NOT {
+                let _ = stack.pop() ?? 0u8
+                ops.push(.Not)
+            }
+        } else if t.kind == SR_TOK_AND || t.kind == SR_TOK_OR {
+            let prec: u8 = if t.kind == SR_TOK_AND { 2u8 } else { 1u8 }
+            while !stack.is_empty() {
+                let top: u8 = stack[stack.len() - 1u64]
+                let tp: u8 = if top == SR_TOK_NOT { 3u8 } else if top == SR_TOK_AND { 2u8 } else if top == SR_TOK_OR { 1u8 } else { 0u8 }
+                if tp >= prec {
+                    let _ = stack.pop() ?? 0u8
+                    sr_emit_op(mut ops, top)
+                } else {
+                    break
+                }
+            }
+            stack.push(t.kind)
+        }
+    }
+    while !stack.is_empty() {
+        let top: u8 = stack.pop() ?? 0u8
+        if top != SR_TOK_LP { sr_emit_op(mut ops, top) }
+    }
+    CompiledSearch {
+        raw: query.clone()
+        is_empty: false
+        valid: valid
+        terms: move terms
+        ops: move ops
+        spans: move spans
+    }
+}
+
+priv fn sr_emit_op(mut ops: Vec<SearchOp>, tok: u8) {
+    if tok == SR_TOK_AND { ops.push(.And) }
+    else if tok == SR_TOK_OR { ops.push(.Or) }
+    else if tok == SR_TOK_NOT { ops.push(.Not) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sr_match_str(term: SearchTerm, hay_lower: str) -> bool {
+    if hay_lower.is_empty() { return false }
+    if term.is_regex {
+        regex_find(term.rx, hay_lower)
+    } else {
+        hay_lower.contains(term.text)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sr_match_tags(cat: EmiCatalog, entry_idx: u32, term: SearchTerm) -> bool {
+    let u: u64 = entry_idx.to_u64()
+    let off: u64 = cat.entries[u].tag_off.to_u64()
+    let len: u64 = cat.entries[u].tag_len.to_u64()
+    let i: u64 = 0u64
+    while i < len {
+        let ti: u64 = cat.entry_tag_pool[off + i].to_u64()
+        if ti < cat.tags.len() && sr_match_str(term, cat.tags[ti].id_lower) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sr_eval_term(cat: EmiCatalog, entry_idx: u32, term: SearchTerm, def_tip: bool, def_mod: bool, def_tag: bool) -> bool {
+    let u: u64 = entry_idx.to_u64()
+    let hit: bool = match term.field {
+        .Default => {
+            sr_match_str(term, cat.entries[u].name_lower)
+                || sr_match_str(term, cat.entries[u].path_lower)
+                || sr_match_str(term, cat.entries[u].alias_lower)
+                || (def_tip && sr_match_str(term, cat.entries[u].tooltip_lower))
+                || (def_mod && (sr_match_str(term, cat.entries[u].ns) || sr_match_str(term, cat.entries[u].mod_lower)))
+                || (def_tag && sr_match_tags(cat, entry_idx, term))
+        }
+        .Mod => sr_match_str(term, cat.entries[u].ns) || sr_match_str(term, cat.entries[u].mod_lower)
+        .Tooltip => sr_match_str(term, cat.entries[u].tooltip_lower)
+        .Tag => sr_match_tags(cat, entry_idx, term)
+        .Alias => sr_match_str(term, cat.entries[u].alias_lower) || sr_match_str(term, cat.entries[u].tab_id)
+    }
+    if term.negated { !hit } else { hit }
+}
+
+/// Evaluates `q` against `cat.entries[entry_idx]` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn search_matches_entry(
+    cat: EmiCatalog,
+    q: CompiledSearch,
+    entry_idx: u32,
+    def_tip: bool,
+    def_mod: bool,
+    def_tag: bool,
+) -> bool {
+    if q.is_empty { return true }
+    if entry_idx.to_u64() >= cat.entries.len() { return false }
+    let stk: [bool; 64] = [false; 64]
+    let sp: u64 = 0u64
+    let i: u64 = 0u64
+    while i < q.ops.len() {
+        match q.ops[i] {
+            .Term { idx } => {
+                let v: bool = if idx.to_u64() < q.terms.len() {
+                    sr_eval_term(cat, entry_idx, q.terms[idx.to_u64()], def_tip, def_mod, def_tag)
+                } else { false }
+                if sp < 64u64 {
+                    stk[sp] = v
+                    sp += 1u64
+                }
+            }
+            .And => {
+                if sp >= 2u64 {
+                    let b: bool = stk[sp - 1u64]
+                    let a: bool = stk[sp - 2u64]
+                    sp -= 1u64
+                    stk[sp - 1u64] = a && b
+                }
+            }
+            .Or => {
+                if sp >= 2u64 {
+                    let b: bool = stk[sp - 1u64]
+                    let a: bool = stk[sp - 2u64]
+                    sp -= 1u64
+                    stk[sp - 1u64] = a || b
+                }
+            }
+            .Not => {
+                if sp >= 1u64 {
+                    stk[sp - 1u64] = !stk[sp - 1u64]
+                }
+            }
+        }
+        i += 1u64
+    }
+    if sp == 0u64 { true } else { stk[sp - 1u64] }
+}
+
+/// Filters `cat.index_order` by `q` into `out` (reusing `out`'s existing capacity).
+pub fn search_filter_index(cat: EmiCatalog, q: CompiledSearch, cfg: EmiConfig, mut out: Vec<u32>) {
+    out.clear()
+    for i in 0u64..cat.index_order.len() {
+        let ei: u32 = cat.index_order[i]
+        if search_matches_entry(cat, q, ei, cfg.search_tooltip_default, cfg.search_mod_default, cfg.search_tags_default) {
+            out.push(ei)
+        }
+    }
+}

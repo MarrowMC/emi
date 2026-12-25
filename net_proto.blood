@@ -1,0 +1,382 @@
+namespace emi
+
+// Bounded, validated binary wire protocol for `emi:c2s` and `emi:s2c`.
+// Every packet begins with magic `EMI1` (0x31494D45 LE) + version (1) + opcode (u8).
+
+/// Little-endian packet magic `"EMI1"`.
+pub const NET_MAGIC: u32 = 0x3149_4D45u32
+/// Wire protocol version.
+pub const NET_VERSION: u8 = 1u8
+/// Common packet header length in bytes.
+pub const NET_HDR_BYTES: u64 = 6u64
+/// Maximum single `Net.send_*` payload size (safely under Marrow's 32 KiB channel cap).
+pub const NET_MAX_PKT_BYTES: u64 = 16_384u64
+/// Chunk payload size for `PKT_DATA_CHUNK_S2C`.
+pub const EMID_CHUNK_BYTES: u64 = 12_288u64
+/// Maximum total `EMID` datapack snapshot size (2 MiB).
+pub const EMID_MAX_BYTES: u64 = 2_097_152u64
+/// Maximum chunks in one `EMID` snapshot.
+pub const EMID_MAX_CHUNKS: u16 = 256u16
+/// Little-endian magic for `EMID` datapack snapshot blob.
+pub const EMID_MAGIC: u32 = 0x4449_4D45u32
+
+/// S2C: server handshake + current `can_cheat` permission flag.
+pub const PKT_PING_S2C: u8 = 1u8
+/// C2S: request item creation (or cursor deletion when `item_id` is empty and `mode == 1`).
+pub const PKT_CREATE_ITEM_C2S: u8 = 2u8
+/// S2C: `/emi` command dispatch to the invoking player's client.
+pub const PKT_COMMAND_S2C: u8 = 3u8
+/// C2S: request latest `EMID` datapack snapshot from server.
+pub const PKT_DATA_REQ_C2S: u8 = 4u8
+/// S2C: one chunk of the `EMID` datapack snapshot.
+pub const PKT_DATA_CHUNK_S2C: u8 = 5u8
+/// C2S: chess invite/move/resign forwarded to target player.
+pub const PKT_CHESS_C2S: u8 = 6u8
+/// S2C: chess invite/move/resign from opponent player.
+pub const PKT_CHESS_S2C: u8 = 7u8
+
+/// `PKT_COMMAND_S2C` sub-op: open `RecipeScreen` for recipe ID.
+pub const CMD_VIEW_RECIPE: u8 = 0x01u8
+/// `PKT_COMMAND_S2C` sub-op: open `BoMScreen`.
+pub const CMD_VIEW_TREE: u8 = 0x02u8
+/// `PKT_COMMAND_S2C` sub-op: set BoM goal recipe ID.
+pub const CMD_TREE_GOAL: u8 = 0x11u8
+/// `PKT_COMMAND_S2C` sub-op: set BoM default/resolution recipe ID.
+pub const CMD_TREE_RESOLUTION: u8 = 0x12u8
+/// `PKT_COMMAND_S2C` sub-op: set BoM batch multiplier (`arg_i64`).
+pub const CMD_TREE_BATCH: u8 = 0x13u8
+/// `PKT_COMMAND_S2C` sub-op: reload client EMI catalog/data.
+pub const CMD_RELOAD: u8 = 0x20u8
+/// `PKT_COMMAND_S2C` sub-op: open `ConfigScreen`.
+pub const CMD_OPEN_CONFIG: u8 = 0x21u8
+
+/// `PKT_CREATE_ITEM_C2S` mode: insert into player inventory.
+pub const CREATE_MODE_INVENTORY: u8 = 0u8
+/// `PKT_CREATE_ITEM_C2S` mode: set (or clear if empty) player cursor stack.
+pub const CREATE_MODE_CURSOR: u8 = 1u8
+
+/// Decoded `PKT_CREATE_ITEM_C2S`.
+pub struct CreateItemReq {
+    /// `CREATE_MODE_INVENTORY` or `CREATE_MODE_CURSOR`.
+    pub mode: u8
+    /// Requested count (`0` only for cursor delete; else `1..=99`).
+    pub count: u16
+    /// Base registry item ID (empty only for cursor delete).
+    pub item_id: str
+    /// Optional `DataComponentPatch` SNBT (validated server-side against strict allowlist).
+    pub snbt: str
+}
+
+/// Decoded `PKT_COMMAND_S2C`.
+pub struct CommandS2c {
+    /// `CMD_*` sub-opcode.
+    pub sub: u8
+    /// Numeric argument (used by `CMD_TREE_BATCH`).
+    pub arg_num: i64
+    /// Identifier argument (used by `VIEW_RECIPE`, `TREE_GOAL`, `TREE_RESOLUTION`).
+    pub id: str
+}
+
+/// Decoded `PKT_DATA_CHUNK_S2C` header.
+@derive(Copy, Eq)
+pub struct DataChunkHdr {
+    /// Server datapack revision.
+    pub rev: u64
+    /// `xxh64` of the complete `EMID` payload.
+    pub checksum: u64
+    /// Total byte length of the complete `EMID` payload.
+    pub total_len: u32
+    /// Zero-based chunk index.
+    pub chunk_idx: u16
+    /// Total number of chunks.
+    pub chunk_count: u16
+}
+
+/// Decoded `PKT_CHESS_*` packet.
+@derive(Copy, Eq)
+pub struct ChessPkt {
+    /// `0` = invite, `1` = accept, `2` = move, `3` = resign.
+    pub kind: u8
+    /// Peer player entity ID.
+    pub peer_id: u32
+    /// Move origin square (`0..63`).
+    pub from: u8
+    /// Move destination square (`0..63`).
+    pub to: u8
+    /// Promotion piece (`0` or `2..=5`).
+    pub promo: u8
+}
+
+/// Reassembly buffer for inbound `PKT_DATA_CHUNK_S2C` snapshots.
+pub struct EmidAssembler {
+    /// Revision currently being assembled (`0` when idle).
+    pub rev: u64
+    /// Expected `xxh64` checksum.
+    pub checksum: u64
+    /// Expected total byte length.
+    pub total_len: u32
+    /// Expected chunk count.
+    pub chunk_count: u16
+    /// Received chunk count.
+    pub received: u16
+    /// Per-chunk received flags.
+    pub seen: Vec<bool>
+    /// Output byte buffer.
+    pub buf: Vec<u8>
+}
+
+/// Creates an empty `EmidAssembler`.
+pub fn emid_assembler_new() -> EmidAssembler {
+    EmidAssembler {
+        rev: 0u64
+        checksum: 0u64
+        total_len: 0u32
+        chunk_count: 0u16
+        received: 0u16
+        seen: Vec.new<bool>()
+        buf: Vec.new<u8>()
+    }
+}
+
+/// Feeds one `PKT_DATA_CHUNK_S2C` into `a`; returns the verified `EMID` blob once complete.
+pub fn emid_assembler_push(mut a: EmidAssembler, hdr: DataChunkHdr, data: [u8]) -> Option<Vec<u8>> {
+    if hdr.rev == 0u64 || hdr.chunk_count == 0u16 || hdr.chunk_count > EMID_MAX_CHUNKS { return .None }
+    if hdr.chunk_idx >= hdr.chunk_count { return .None }
+    let tlen: u64 = hdr.total_len.to_u64()
+    if tlen < 8u64 || tlen > EMID_MAX_BYTES { return .None }
+    let expected_chunks: u64 = (tlen + EMID_CHUNK_BYTES - 1u64) / EMID_CHUNK_BYTES
+    if expected_chunks != hdr.chunk_count.to_u64() { return .None }
+    let off: u64 = hdr.chunk_idx.to_u64() * EMID_CHUNK_BYTES
+    let want: u64 = if off + EMID_CHUNK_BYTES <= tlen { EMID_CHUNK_BYTES } else { tlen - off }
+    if data.len() != want { return .None }
+    if a.rev != hdr.rev || a.checksum != hdr.checksum || a.total_len != hdr.total_len || a.chunk_count != hdr.chunk_count {
+        a.rev = hdr.rev
+        a.checksum = hdr.checksum
+        a.total_len = hdr.total_len
+        a.chunk_count = hdr.chunk_count
+        a.received = 0u16
+        a.seen = Vec.filled<bool>(hdr.chunk_count.to_u64(), false)
+        a.buf = Vec.filled<u8>(tlen, 0u8)
+    }
+    let ci: u64 = hdr.chunk_idx.to_u64()
+    if !a.seen[ci] {
+        for i in 0u64..want {
+            a.buf[off + i] = data[i]
+        }
+        a.seen[ci] = true
+        a.received += 1u16
+    }
+    if a.received == a.chunk_count {
+        let got: u64 = std.hash.xxh64(a.buf.view_of(), 0u64)
+        let out: Vec<u8> = std.mem.take<Vec<u8>>(mut a.buf)
+        a.seen.clear()
+        a.rev = 0u64
+        a.received = 0u16
+        if got == hdr.checksum {
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+priv fn np_push_hdr(mut b: std.bytes.Bytes, op: u8) {
+    b.push_u32_le(NET_MAGIC)
+    b.push_byte(NET_VERSION)
+    b.push_byte(op)
+}
+
+/// Validates the common 6-byte header and returns the opcode, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn net_peek_op(raw: [u8]) -> Option<u8> {
+    if raw.len() < NET_HDR_BYTES || raw.len() > NET_MAX_PKT_BYTES { return .None }
+    if wire.get_u32_le(raw, 0u64) != NET_MAGIC { return .None }
+    if raw[4u64] != NET_VERSION { return .None }
+    .Some(raw[5u64])
+}
+
+/// Encodes `PKT_PING_S2C`.
+pub fn encode_ping_s2c(can_cheat: bool, data_rev: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    np_push_hdr(mut b, PKT_PING_S2C)
+    b.push_byte(if can_cheat { 1u8 } else { 0u8 })
+    b.push_u64_le(data_rev)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `PKT_PING_S2C` -> `(can_cheat, data_rev)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_ping_s2c(raw: [u8]) -> Option<(bool, u64)> {
+    if raw.len() != 15u64 || net_peek_op(raw) != .Some(PKT_PING_S2C) { return .None }
+    if raw[6u64] > 1u8 { return .None }
+    .Some((raw[6u64] == 1u8, wire.get_u64_le(raw, 7u64)))
+}
+
+/// Encodes `PKT_DATA_REQ_C2S`.
+pub fn encode_data_req_c2s(known_rev: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(14u64)
+    np_push_hdr(mut b, PKT_DATA_REQ_C2S)
+    b.push_u64_le(known_rev)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `PKT_DATA_REQ_C2S` -> `known_rev`.
+@budget(max_heap_allocs: 0)
+pub fn decode_data_req_c2s(raw: [u8]) -> Option<u64> {
+    if raw.len() != 14u64 || net_peek_op(raw) != .Some(PKT_DATA_REQ_C2S) { return .None }
+    .Some(wire.get_u64_le(raw, 6u64))
+}
+
+/// Encodes `PKT_CREATE_ITEM_C2S`.
+pub fn encode_create_item_c2s(mode: u8, count: u16, item_id: str, snbt: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + item_id.len() + snbt.len())
+    np_push_hdr(mut b, PKT_CREATE_ITEM_C2S)
+    b.push_byte(mode)
+    b.push_u16_le(count)
+    b.push_u16_le(item_id.len().to_u16())
+    b.push_u16_le(snbt.len().to_u16())
+    b.push_str(item_id)
+    b.push_str(snbt)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and bounds-checks `PKT_CREATE_ITEM_C2S`.
+pub fn decode_create_item_c2s(raw: [u8]) -> Option<CreateItemReq> {
+    if raw.len() < 13u64 || net_peek_op(raw) != .Some(PKT_CREATE_ITEM_C2S) { return .None }
+    let mode: u8 = raw[6u64]
+    if mode != CREATE_MODE_INVENTORY && mode != CREATE_MODE_CURSOR { return .None }
+    let count: u16 = wire.get_u16_le(raw, 7u64)
+    let id_len: u64 = wire.get_u16_le(raw, 9u64).to_u64()
+    let sn_len: u64 = wire.get_u16_le(raw, 11u64).to_u64()
+    if id_len > 256u64 || sn_len > 1024u64 { return .None }
+    if 13u64 + id_len + sn_len != raw.len() { return .None }
+    if id_len == 0u64 {
+        if mode != CREATE_MODE_CURSOR || count != 0u16 || sn_len != 0u64 { return .None }
+        return .Some(CreateItemReq { mode: mode, count: 0u16, item_id: "", snbt: "" })
+    }
+    if count == 0u16 || count > 99u16 { return .None }
+    let .Ok(id) = try { std.text.from_utf8_slice(raw[13u64..(13u64 + id_len)])? } else { return .None }
+    if !is_valid_id(id) { return .None }
+    let .Ok(sn) = try { std.text.from_utf8_slice(raw[(13u64 + id_len)..raw.len()])? } else { return .None }
+    if !sn.is_empty() && !is_safe_subtype_snbt(sn) { return .None }
+    .Some(CreateItemReq { mode: mode, count: count, item_id: move id, snbt: move sn })
+}
+
+/// Strict allowlist check for client-requested subtype `DataComponentPatch` SNBT.
+/// Only permits EMI's own subtype components (never `block_entity_data`, `entity_data`, `custom_data`, or `container`).
+pub fn is_safe_subtype_snbt(snbt: str) -> bool {
+    if snbt.is_empty() { return true }
+    if snbt.len() > 512u64 { return false }
+    if !snbt.starts_with("{") || !snbt.ends_with("}") { return false }
+    if snbt.contains("block_entity_data") || snbt.contains("entity_data")
+        || snbt.contains("custom_data") || snbt.contains("container")
+        || snbt.contains("attribute_modifiers") || snbt.contains("written_book") {
+        return false
+    }
+    snbt.starts_with("{\"minecraft:potion_contents\":")
+        || snbt.starts_with("{\"minecraft:stored_enchantments\":")
+        || snbt.starts_with("{\"minecraft:base_color\":")
+        || snbt.starts_with("{\"minecraft:fireworks\":")
+        || snbt.starts_with("{\"minecraft:firework_explosion\":")
+        || snbt.starts_with("{\"minecraft:suspicious_stew_effects\":")
+        || snbt.starts_with("{\"minecraft:ominous_bottle_amplifier\":")
+        || snbt.starts_with("{\"minecraft:instrument\":")
+        || snbt.starts_with("{\"minecraft:painting/variant\":")
+}
+
+/// Encodes `PKT_COMMAND_S2C`.
+pub fn encode_command_s2c(sub: u8, arg_num: i64, id: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64 + id.len())
+    np_push_hdr(mut b, PKT_COMMAND_S2C)
+    b.push_byte(sub)
+    b.push_u64_le(arg_num.to_u64())
+    b.push_u16_le(id.len().to_u16())
+    b.push_str(id)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `PKT_COMMAND_S2C`.
+pub fn decode_command_s2c(raw: [u8]) -> Option<CommandS2c> {
+    if raw.len() < 17u64 || net_peek_op(raw) != .Some(PKT_COMMAND_S2C) { return .None }
+    let sub: u8 = raw[6u64]
+    let num: i64 = wire.get_i64_le(raw, 7u64)
+    let ilen: u64 = wire.get_u16_le(raw, 15u64).to_u64()
+    if ilen > 256u64 || 17u64 + ilen != raw.len() { return .None }
+    let .Ok(id) = try { std.text.from_utf8_slice(raw[17u64..raw.len()])? } else { return .None }
+    .Some(CommandS2c { sub: sub, arg_num: num, id: move id })
+}
+
+/// Encodes one `PKT_DATA_CHUNK_S2C` frame.
+pub fn encode_data_chunk_s2c(hdr: DataChunkHdr, data: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(30u64 + data.len())
+    np_push_hdr(mut b, PKT_DATA_CHUNK_S2C)
+    b.push_u64_le(hdr.rev)
+    b.push_u64_le(hdr.checksum)
+    b.push_u32_le(hdr.total_len)
+    b.push_u16_le(hdr.chunk_idx)
+    b.push_u16_le(hdr.chunk_count)
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes the 30-byte header of `PKT_DATA_CHUNK_S2C` (payload starts at byte `30`).
+@budget(max_heap_allocs: 0)
+pub fn decode_data_chunk_hdr(raw: [u8]) -> Option<DataChunkHdr> {
+    if raw.len() < 30u64 || net_peek_op(raw) != .Some(PKT_DATA_CHUNK_S2C) { return .None }
+    .Some(DataChunkHdr {
+        rev: wire.get_u64_le(raw, 6u64)
+        checksum: wire.get_u64_le(raw, 14u64)
+        total_len: wire.get_u32_le(raw, 22u64)
+        chunk_idx: wire.get_u16_le(raw, 26u64)
+        chunk_count: wire.get_u16_le(raw, 28u64)
+    })
+}
+
+/// Encodes `PKT_CHESS_C2S` or `PKT_CHESS_S2C`.
+pub fn encode_chess_pkt(is_s2c: bool, p: ChessPkt) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(14u64)
+    np_push_hdr(mut b, if is_s2c { PKT_CHESS_S2C } else { PKT_CHESS_C2S })
+    b.push_byte(p.kind)
+    b.push_u32_le(p.peer_id)
+    b.push_byte(p.from)
+    b.push_byte(p.to)
+    b.push_byte(p.promo)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes `PKT_CHESS_C2S` or `PKT_CHESS_S2C`.
+@budget(max_heap_allocs: 0)
+pub fn decode_chess_pkt(raw: [u8], is_s2c: bool) -> Option<ChessPkt> {
+    let want: u8 = if is_s2c { PKT_CHESS_S2C } else { PKT_CHESS_C2S }
+    if raw.len() != 14u64 || net_peek_op(raw) != .Some(want) { return .None }
+    let kind: u8 = raw[6u64]
+    if kind > 3u8 { return .None }
+    let from: u8 = raw[11u64]
+    let to: u8 = raw[12u64]
+    let promo: u8 = raw[13u64]
+    if kind == 2u8 && (from >= 64u8 || to >= 64u8 || (promo != 0u8 && (promo < 2u8 || promo > 5u8))) {
+        return .None
+    }
+    .Some(ChessPkt { kind: kind, peer_id: wire.get_u32_le(raw, 7u64), from: from, to: to, promo: promo })
+}
+
+/// Appends a length-prefixed (`u16` LE) UTF-8 string to `b` (clamped to `65535`).
+pub fn emid_push_str(mut b: std.bytes.Bytes, s: str) {
+    let n: u64 = if s.len() > 65535u64 { 65535u64 } else { s.len() }
+    b.push_u16_le(n.to_u16())
+    if n == s.len() {
+        b.push_str(s)
+    } else {
+        for i in 0u64..n { b.push_byte(s.byte(i)) }
+    }
+}
+
+/// Reads a `u16`-LE length-prefixed UTF-8 string from `raw` at `pos`, advancing `pos`.
+pub fn emid_read_str(raw: [u8], mut pos: u64) -> Option<str> {
+    if pos + 2u64 > raw.len() { return .None }
+    let n: u64 = wire.get_u16_le(raw, pos).to_u64()
+    pos += 2u64
+    if pos + n > raw.len() { return .None }
+    let .Ok(s) = try { std.text.from_utf8_slice(raw[pos..(pos + n)])? } else { return .None }
+    pos += n
+    .Some(move s)
+}

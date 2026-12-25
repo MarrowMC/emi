@@ -1,0 +1,3080 @@
+namespace emi
+
+// Standalone Marrow entrypoint for EMI (Unofficial Marrow Port of emilyploszaj/emi, MIT).
+// Uses isolated client (`state_claim_client`) and server (`state_claim_server`) domains
+// so integrated and dedicated servers share one clean, race-free architecture.
+
+/// Parsed `/emi` server command.
+pub enum EmiServerCmd {
+    /// Not an `/emi` command.
+    Ignore
+    /// `/emi` or `/emi config`.
+    Config
+    /// `/emi reload`.
+    Reload
+    /// `/emi view recipe <id>`.
+    ViewRecipe { id: str }
+    /// `/emi view tree`.
+    ViewTree
+    /// `/emi tree goal <id>`.
+    TreeGoal { id: str }
+    /// `/emi tree resolution <id>`.
+    TreeResolution { id: str }
+    /// `/emi tree batch <count>`.
+    TreeBatch { count: i64 }
+    /// `/emi give <id> [count]`.
+    Give { id: str, count: u16 }
+    /// Malformed `/emi` invocation.
+    Usage
+}
+
+/// Parses a server-side `/emi ...` command string (with or without leading `/`).
+pub fn parse_emi_command(raw_in: str) -> EmiServerCmd {
+    let t: str = raw_in.trim()
+    if t.starts_with("/") { t = t[1u64..t.len()].trim() }
+    let parts0: Vec<str> = t.split(" ")
+    let parts: Vec<str> = Vec.new<str>()
+    for i in 0u64..parts0.len() {
+        let p: str = parts0[i].trim()
+        if !p.is_empty() { parts.push(move p) }
+    }
+    if parts.is_empty() || parts[0u64] != "emi" { return .Ignore }
+    if parts.len() == 1u64 { return .Config }
+    let sub: str = parts[1u64].clone()
+    if sub == "config" && parts.len() == 2u64 { return .Config }
+    if sub == "reload" && parts.len() == 2u64 { return .Reload }
+    if sub == "view" {
+        if parts.len() == 3u64 && parts[2u64] == "tree" { return .ViewTree }
+        if parts.len() == 4u64 && parts[2u64] == "recipe" {
+            return .ViewRecipe { id: normalize_id(parts[3u64]) }
+        }
+        return .Usage
+    }
+    if sub == "tree" {
+        if parts.len() == 4u64 && parts[2u64] == "goal" {
+            return .TreeGoal { id: normalize_id(parts[3u64]) }
+        }
+        if parts.len() == 4u64 && parts[2u64] == "resolution" {
+            return .TreeResolution { id: normalize_id(parts[3u64]) }
+        }
+        if parts.len() == 4u64 && parts[2u64] == "batch" {
+            let n: i64 = std.num.parse_i64(parts[3u64]) ?? -1i64
+            if n >= 1i64 && n <= MAX_BOM_BATCHES { return .TreeBatch { count: n } }
+        }
+        return .Usage
+    }
+    if sub == "give" && (parts.len() == 3u64 || parts.len() == 4u64) {
+        let id: str = normalize_id(parts[2u64])
+        let cnt: i64 = if parts.len() == 4u64 { std.num.parse_i64(parts[3u64]) ?? -1i64 } else { 1i64 }
+        if is_valid_id(id) && cnt >= 1i64 && cnt <= 64i64 {
+            return .Give { id: move id, count: cnt.to_u16() }
+        }
+        return .Usage
+    }
+    .Usage
+}
+
+/// Outbound per-player `EMID` chunk transfer cursor on the server.
+@derive(Copy, Eq)
+pub struct PendingEmidSend {
+    /// Target player entity ID.
+    pub player_id: u32
+    /// Next chunk index to send.
+    pub next_chunk: u16
+    /// Revision being sent.
+    pub rev: u64
+}
+
+/// Lightweight cross-domain coordination state (`STATE_DOMAIN_SHARED`).
+/// Never triggers `SVC_ERR_DENIED` on server hooks or dedicated servers.
+pub struct SharedState {
+    /// Monotonic counter bumped in `on_world_load`.
+    pub world_seq: u64
+    /// Monotonic counter bumped in `on_config_reload`.
+    pub reload_seq: u64
+    /// `true` once a client hook has initialized `ClientState`.
+    pub has_client: bool
+    /// `true` once a server hook has initialized `ServerState`.
+    pub has_server: bool
+    /// Cross-mod `emi.api.v1` registry (safe to call from `on_init`, client, or server).
+    pub api: ApiRegistry
+    /// Queued `emi.api.v1` hidden stack hashes.
+    pub api_hidden: Vec<u64>
+    /// Queued `emi.api.v1` aliases.
+    pub api_aliases: Vec<(str, str)>
+    /// Pending search override from `API_OP_SET_SEARCH`.
+    pub api_search_set: bool
+    /// Latest search text mirror (for `API_OP_GET_SEARCH` / `SET_SEARCH`).
+    pub search_mirror: str
+    /// Mirrored catalog/recipe/category counts for `API_OP_INFO`.
+    pub stack_count: u64
+    /// Mirrored recipe count.
+    pub recipe_count: u64
+    /// Mirrored category count.
+    pub cat_count: u64
+    /// Monotonic version of `api` registrations.
+    pub api_seq: u64
+}
+
+/// Creates a fresh `SharedState`.
+pub fn shared_state_new() -> SharedState {
+    SharedState {
+        world_seq: 0u64
+        reload_seq: 0u64
+        has_client: false
+        has_server: false
+        api: api_registry_new()
+        api_hidden: Vec.new<u64>()
+        api_aliases: Vec.new<(str, str)>()
+        api_search_set: false
+        search_mirror: ""
+        stack_count: 0u64
+        recipe_count: 0u64
+        cat_count: 0u64
+        api_seq: 0u64
+    }
+}
+
+priv fn lb_claim_shared() -> Option<marrow.StateLease<std.Box<SharedState>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<SharedState>>() { std.Box.new<SharedState>(shared_state_new()) }
+}
+
+/// Server-domain EMI state.
+pub struct ServerState {
+    /// Cached `EMID` v1 datapack snapshot bytes.
+    pub emid: Vec<u8>
+    /// `xxh64` checksum of `emid`.
+    pub emid_hash: u64
+    /// Server `Data.data_revision()` corresponding to `emid`.
+    pub emid_rev: u64
+    /// `true` when `emid` needs to be rebuilt on the next server tick.
+    pub emid_dirty: bool
+    /// Active per-player chunked `EMID` sends (paced so net rings never overflow).
+    pub sends: Vec<PendingEmidSend>
+    /// Per-player cheat-packet rate-limit `(player_id -> (window_tick, count))`.
+    pub cheat_rate: Map<u32, (u64, u32)>
+    /// Last `can_cheat` flag sent per player.
+    pub last_cheat: Map<u32, bool>
+    /// Known valid item hashes & max stack sizes (from `VCAT`).
+    pub item_max_stack: Map<u64, u16>
+    /// Last `VCAT` signature loaded on server.
+    pub vcat_sig: u64
+    /// Reusable packet receive buffer.
+    pub recv_buf: Vec<u8>
+    /// Server tick counter.
+    pub ticks: u64
+    /// Last observed `SharedState.reload_seq`.
+    pub seen_reload_seq: u64
+}
+
+/// Creates a fresh `ServerState`.
+pub fn server_state_new() -> ServerState {
+    ServerState {
+        emid: Vec.new<u8>()
+        emid_hash: 0u64
+        emid_rev: 0u64
+        emid_dirty: true
+        sends: Vec.new<PendingEmidSend>()
+        cheat_rate: Map.new<u32, (u64, u32)>()
+        last_cheat: Map.new<u32, bool>()
+        item_max_stack: Map.new<u64, u16>()
+        vcat_sig: 0u64
+        recv_buf: Vec.filled<u8>(NET_MAX_PKT_BYTES, 0u8)
+        ticks: 0u64
+        seen_reload_seq: 0u64
+    }
+}
+
+/// Client-domain EMI state.
+pub struct ClientState {
+    /// Active configuration.
+    pub cfg: EmiConfig
+    /// JSON snapshot of `cfg` at startup (for `Restore Backup` preset).
+    pub startup_cfg_json: str
+    /// Persistent favorites, histories, defaults, hidden stacks, last search, BoM goal.
+    pub persist: EmiPersistentData
+    /// `true` when `cfg` or `persist` should be flushed to `Save`.
+    pub save_dirty: bool
+    /// `true` once initial `Save` load ran.
+    pub loaded_save: bool
+    /// Indexed stack & tag catalog.
+    pub cat: EmiCatalog
+    /// Indexed recipe store.
+    pub rx: EmiRecipeIndex
+    /// Cross-mod `emi.api.v1` registrations.
+    pub api: ApiRegistry
+    /// Cached `EMID` snapshot received from server.
+    pub emid_blob: Vec<u8>
+    /// Revision of `emid_blob`.
+    pub emid_rev: u64
+    /// Inbound `EMID` chunk assembler.
+    pub emid_asm: EmidAssembler
+    /// `true` when `EMID` was requested and awaiting completion.
+    pub emid_req_cooldown: u32
+    /// Last `MRC2` hex signature.
+    pub mrc2_sig: u64
+    /// `true` when catalog/recipes must be rebuilt.
+    pub rebuild_needed: bool
+    /// `true` when `assets/emi/**` client data overlays have been loaded.
+    pub client_data_loaded: bool
+    /// Active search bar text.
+    pub search_text: str
+    /// Compiled search query.
+    pub search: CompiledSearch
+    /// `true` when `search_text` changed and `filtered` must be recomputed.
+    pub search_dirty: bool
+    /// `true` when the main search bar currently has keyboard focus.
+    pub search_focused: bool
+    /// `true` when `Ctrl+F` requested focus on the next `HOOK_HUD_2D` frame.
+    pub want_focus_search: bool
+    /// `true` when double-click **inventory highlight mode** is active (yellow border).
+    pub highlight_mode: bool
+    /// Last search-bar click timestamp (ms) for double-click detection.
+    pub last_search_click_ms: u64
+    /// Filtered `entry_idx` list for the `Index` sidebar.
+    pub filtered: Vec<u32>
+    /// Craftable `recipe_idx` list for the `Craftables` sidebar.
+    pub craftables: Vec<u32>
+    /// Last inventory hash used to skip redundant `compute_craftables`.
+    pub inv_sig: u64
+    /// Aggregated player inventory counts (`entry_hash -> total_count`).
+    pub inv_counts: Map<u64, i64>
+    /// Active modal overlay mode.
+    pub mode: OverlayMode
+    /// `true` when EMI owns the currently open `MarrowScreen` (opened without a container screen).
+    pub owns_marrow_screen: bool
+    /// Pending `MarrowScreen` ID to open on next client tick (`0` = none).
+    pub pending_open_screen: u16
+    /// Back navigation stack.
+    pub nav_back: Vec<NavEntry>
+    /// Forward navigation stack.
+    pub nav_fwd: Vec<NavEntry>
+    /// `RecipeScreen` state.
+    pub rs: RecipeScreenState
+    /// `BoMScreen` / recipe tree state.
+    pub bom: BoMState
+    /// `ConfigScreen` state.
+    pub cs: ConfigScreenState
+    /// Playable chess state.
+    pub chess: ChessState
+    /// Computed 4-sidebar + chrome layout.
+    pub chrome: ChromeLayout
+    /// Exclusion rects collected for the current frame.
+    pub excls: Vec<IRect>
+    /// Mirrored open container state.
+    pub container_open: bool
+    /// `true` when another mod's `MarrowScreen` (e.g. `tomsstorage`, `inmis`) is open.
+    pub foreign_marrow_open: bool
+    /// Active `MarrowScreen` ID (if any).
+    pub active_marrow_id: u32
+    /// Open container's `container_id` (`-1` if none).
+    pub container_id: i32
+    /// Open container's `MenuScreenInfo`.
+    pub menu_rect: IRect
+    /// Open container's `MenuScreenInfo.flags`.
+    pub menu_flags: u32
+    /// Open container's hovered slot index (`-1` if none).
+    pub menu_hovered_slot: i32
+    /// Open container's Java menu class name.
+    pub menu_class: str
+    /// Classified recipe-fill handler for the open screen.
+    pub handler_kind: MenuHandlerKind
+    /// Mirrored `ShadowSlot`s for the open container.
+    pub shadow_slots: Vec<ShadowSlot>
+    /// Mirrored `MenuSlotMeta` rects for inventory highlight dimming.
+    pub slot_metas: Vec<marrow.MenuSlotMeta>
+    /// Number of valid entries in `shadow_slots` / `slot_metas`.
+    pub slot_count: u64
+    /// Mirrored carried cursor stack.
+    pub carried: ShadowSlot
+    /// `true` when `HUD_PHASE_CONTAINER_WIDGETS` rendered the overlay on the current frame.
+    pub drew_in_phase: bool
+    /// Pending `MenuWrite.menu_click` FIFO for recipe filling.
+    pub fill_queue: Vec<QueuedMenuOp>
+    /// Read cursor into `fill_queue`.
+    pub fill_head: u64
+    /// Deferred result-slot take after ingredient clicks finish (`(cid, slot, kind, ticks_left)`).
+    pub pending_take: (i32, i32, u32, u8)
+    /// Favorite index currently being dragged for reorder (`-1` if none).
+    pub drag_fav_idx: i32
+    /// Whether the dragged favorite moved past threshold.
+    pub drag_fav_moved: bool
+    /// Drag start X/Y.
+    pub drag_start_x: i32
+    /// Drag start Y.
+    pub drag_start_y: i32
+    /// Server handshake: whether server allows this player to cheat items.
+    pub server_can_cheat: bool
+    /// Whether the local player is currently in Creative mode.
+    pub is_creative: bool
+    /// Whether the local player currently has active status effects (for exclusion rect).
+    pub has_effects: bool
+    /// Countdown ticks for `DisabledToast` (`0` = hidden).
+    pub toast_ticks: u32
+    /// Deferred tooltip for the current frame.
+    pub tip: PendingTooltip
+    /// Reusable tooltip/IO scratch buffer.
+    pub scratch: Vec<u8>
+    /// Reusable S2C receive buffer.
+    pub recv_buf: Vec<u8>
+    /// Client tick counter.
+    pub ticks: u64
+    /// Cached `Ui.exclusions` scratch.
+    pub ui_excl_buf: Vec<marrow.Rect>
+    /// Count of valid entries in `ui_excl_buf` from the latest `HOOK_HUD_2D`.
+    pub ui_excl_len: u32
+    /// Cached `menu_slots` scratch.
+    pub raw_slots_buf: Vec<marrow.StackHandle>
+    /// Last `screen_gen` of open container (to refresh `menu_class`).
+    pub last_screen_gen: u64
+    /// Whether `emid_blob` was already applied for `emid_rev`.
+    pub applied_emid_rev: u64
+    /// Pending `/emi` command queued before catalog was ready.
+    pub pending_cmd: Option<CommandS2c>
+    /// Whether the local player has already received initial `bom_goal` restore.
+    pub bom_restored: bool
+    /// Last observed `SharedState.world_seq`.
+    pub seen_world_seq: u64
+    /// Last observed `SharedState.reload_seq`.
+    pub seen_reload_seq: u64
+    /// Last observed `SharedState.api_seq`.
+    pub seen_api_seq: u64
+}
+
+/// Creates a fresh `ClientState`.
+pub fn client_state_new() -> ClientState {
+    let cfg: EmiConfig = config_default()
+    let sj: str = config_encode(cfg)
+    ClientState {
+        cfg: move cfg
+        startup_cfg_json: move sj
+        persist: persistent_data_new()
+        save_dirty: false
+        loaded_save: false
+        cat: catalog_new()
+        rx: recipe_index_new()
+        api: api_registry_new()
+        emid_blob: Vec.new<u8>()
+        emid_rev: 0u64
+        emid_asm: emid_assembler_new()
+        emid_req_cooldown: 0u32
+        mrc2_sig: 0u64
+        rebuild_needed: true
+        client_data_loaded: false
+        search_text: ""
+        search: search_empty()
+        search_dirty: true
+        search_focused: false
+        want_focus_search: false
+        highlight_mode: false
+        last_search_click_ms: 0u64
+        filtered: Vec.new<u32>()
+        craftables: Vec.new<u32>()
+        inv_sig: 0u64
+        inv_counts: Map.new<u64, i64>()
+        mode: .None
+        owns_marrow_screen: false
+        pending_open_screen: 0u16
+        nav_back: Vec.new<NavEntry>()
+        nav_fwd: Vec.new<NavEntry>()
+        rs: recipe_screen_new()
+        bom: bom_state_new()
+        cs: config_screen_new()
+        chess: chess_new()
+        chrome: chrome_layout_empty()
+        excls: Vec.with_capacity<IRect>(MAX_EXCLUSIONS)
+        container_open: false
+        foreign_marrow_open: false
+        active_marrow_id: 0u32
+        container_id: -1i32
+        menu_rect: irect_empty()
+        menu_flags: 0u32
+        menu_hovered_slot: -1i32
+        menu_class: ""
+        handler_kind: .None
+        shadow_slots: Vec.filled<ShadowSlot>(MAX_MENU_SLOTS, shadow_empty())
+        slot_metas: Vec.filled<marrow.MenuSlotMeta>(MAX_MENU_SLOTS, lb_empty_slot_meta())
+        slot_count: 0u64
+        carried: shadow_empty()
+        drew_in_phase: false
+        fill_queue: Vec.new<QueuedMenuOp>()
+        fill_head: 0u64
+        pending_take: (-1i32, -1i32, 0u32, 0u8)
+        drag_fav_idx: -1i32
+        drag_fav_moved: false
+        drag_start_x: 0i32
+        drag_start_y: 0i32
+        server_can_cheat: false
+        is_creative: false
+        has_effects: false
+        toast_ticks: 0u32
+        tip: tooltip_empty()
+        scratch: Vec.filled<u8>(4096u64, 0u8)
+        recv_buf: Vec.filled<u8>(NET_MAX_PKT_BYTES, 0u8)
+        ticks: 0u64
+        ui_excl_buf: Vec.filled<marrow.Rect>(64u64, marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+        ui_excl_len: 0u32
+        raw_slots_buf: Vec.filled<marrow.StackHandle>(MAX_MENU_SLOTS, marrow.stack_handle_empty())
+        last_screen_gen: 0u64
+        applied_emid_rev: 0u64
+        pending_cmd: .None
+        bom_restored: false
+        seen_world_seq: 0u64
+        seen_reload_seq: 0u64
+        seen_api_seq: 0u64
+    }
+}
+
+priv fn lb_empty_slot_meta() -> marrow.MenuSlotMeta {
+    marrow.MenuSlotMeta {
+        x: 0i16, y: 0i16, w: 0u16, h: 0u16, section: 0u8, pad: 0u8,
+        container_slot: 0u16, flags: 0u32, max_stack: 64u16,
+        max_stack_carried: 64u16, max_stack_hovered: 64u16, stack_max_stack: 64u16, eq_id: 0u64,
+    }
+}
+
+priv fn lb_claim_client() -> Option<marrow.StateLease<std.Box<ClientState>>> needs { marrow.Core } {
+    marrow.state_claim_client<std.Box<ClientState>>() { std.Box.new<ClientState>(client_state_new()) }
+}
+
+priv fn lb_claim_server() -> Option<marrow.StateLease<std.Box<ServerState>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<ServerState>>() { std.Box.new<ServerState>(server_state_new()) }
+}
+
+priv fn lb_now_ms() -> u64 needs { marrow.Core } {
+    marrow.Core.monotonic_ns() / 1_000_000u64
+}
+
+priv fn lb_play_click() needs { marrow.Ui } {
+    let _ = marrow.Ui.play_client_sound(
+        prim.id_hash_full("minecraft:ui.button.click"),
+        marrow.SOUND_SOURCE_UI, 0.25f32, 1.0f32, true,
+        marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+    )
+}
+
+priv fn lb_is_our_screen_id(id: u32) -> bool {
+    id == SCREEN_ID_RECIPE.to_u32() || id == SCREEN_ID_BOM.to_u32() || id == SCREEN_ID_CONFIG.to_u32()
+}
+
+priv fn lb_load_save(mut st: ClientState) needs { marrow.Save } {
+    let raw_cfg: str = marrow.Save.cfg_get(SAVE_CFG_KEY, "")
+    if !raw_cfg.is_empty() {
+        st.cfg = config_decode(raw_cfg)
+    }
+    st.startup_cfg_json = config_encode(st.cfg)
+    let raw_data: str = marrow.Save.cfg_get(SAVE_DATA_CFG_KEY, "")
+    if raw_data.is_empty() {
+        let probe: [u8; 1] = [0u8; 1]
+        let n: i64 = marrow.Save.load_blob(SAVE_BLOB_KEY, mut probe[0u64..0u64])
+        if n > 0i64 && n <= 524_288i64 {
+            let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+            let got: i64 = marrow.Save.load_blob(SAVE_BLOB_KEY, mut buf.items.slice_mut(0u64, n.to_u64()))
+            if got == n {
+                raw_data = std.text.from_utf8_slice(buf.view_of()) ?? ""
+            }
+        }
+    }
+    if !raw_data.is_empty() {
+        st.persist = persist_decode(raw_data)
+        st.search_text = st.persist.last_search.clone()
+        st.search_dirty = true
+        st.bom.crafting_mode = st.persist.bom_crafting_mode
+    }
+    st.loaded_save = true
+    st.save_dirty = false
+}
+
+priv fn lb_flush_save(mut st: ClientState) needs { marrow.Save } {
+    if !st.save_dirty { return }
+    st.persist.last_search = st.search_text.clone()
+    st.persist.bom_crafting_mode = st.bom.crafting_mode
+    if st.bom.tree is .Some(t) {
+        st.persist.bom_goal = t.goal_id.clone()
+        st.persist.bom_batches = t.batches
+    }
+    let cj: str = config_encode(st.cfg)
+    let dj: str = persist_encode(st.persist)
+    marrow.Save.cfg_set(SAVE_CFG_KEY, cj)
+    marrow.Save.cfg_set(SAVE_DATA_CFG_KEY, dj)
+    let db: [u8] = dj
+    let _ = marrow.Save.save_blob(SAVE_BLOB_KEY, db)
+    marrow.Save.mark_dirty()
+    st.save_dirty = false
+}
+
+priv fn lb_clear_transient(mut st: ClientState) {
+    st.mode = .None
+    st.owns_marrow_screen = false
+    st.pending_open_screen = 0u16
+    st.nav_back.clear()
+    st.nav_fwd.clear()
+    st.search_focused = false
+    st.want_focus_search = false
+    st.cs.capturing_bind = -1i32
+    st.cs.search_focused = false
+    st.bom.dragging = false
+    st.drag_fav_idx = -1i32
+    st.fill_queue.clear()
+    st.fill_head = 0u64
+    st.pending_take = (-1i32, -1i32, 0u32, 0u8)
+    st.container_open = false
+    st.foreign_marrow_open = false
+    st.container_id = -1i32
+    st.slot_count = 0u64
+    st.handler_kind = .None
+    tooltip_clear(mut st.tip)
+}
+
+priv fn lb_read_asset_bytes(path: str) -> Option<Vec<u8>> needs { marrow.Assets } {
+    let h: u64 = prim.id_hash_full(path)
+    let probe: [u8; 1] = [0u8; 1]
+    let n: i64 = marrow.Assets.read_asset(h, mut probe[0u64..0u64])
+    if n <= 0i64 || n > 1_048_576i64 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    let got: i64 = marrow.Assets.read_asset(h, mut buf.items.slice_mut(0u64, n.to_u64()))
+    if got != n { return .None }
+    .Some(move buf)
+}
+
+priv fn lb_read_clot_section(sec: u8) -> Option<Vec<u8>> needs { marrow.Data } {
+    let probe: [u8; 1] = [0u8; 1]
+    let n: i64 = marrow.Data.read_clot_section(sec, mut probe[0u64..0u64])
+    if n <= 0i64 || n > 8_388_608i64 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    let got: i64 = marrow.Data.read_clot_section(sec, mut buf.items.slice_mut(0u64, n.to_u64()))
+    if got != n { return .None }
+    .Some(move buf)
+}
+
+priv fn lb_load_client_overlays(mut st: ClientState) needs { marrow.Assets, marrow.Data } {
+    st.cat.default_recipe_ids.clear()
+    st.cat.recipe_filters.clear()
+    st.cat.index_added.clear()
+    st.cat.index_removed = Set.new<u64>()
+    st.cat.index_filters.clear()
+    st.cat.index_disabled = false
+    // Bundled EMI defaults via ASSET_VFS (guaranteed available even before client RM listing).
+    if lb_read_asset_bytes("assets/emi/tag/exclusions/emi.json") is .Some(b) { catalog_apply_tag_exclusions(mut st.cat, b.view_of()) }
+    if lb_read_asset_bytes("assets/emi/aliases/emi.json") is .Some(b) { catalog_apply_aliases(mut st.cat, b.view_of()) }
+    if lb_read_asset_bytes("assets/emi/category/properties/emi.json") is .Some(b) { catalog_apply_cat_props(mut st.cat, b.view_of()) }
+    if lb_read_asset_bytes("assets/emi/recipe/defaults/emi.json") is .Some(b) { catalog_apply_recipe_defaults(mut st.cat, b.view_of()) }
+    // Also scan all stacked client resource packs under `emi:*` via `Data.list_data_resources`.
+    let dirs: [str; 6] = ["tag/exclusions", "aliases", "category/properties", "recipe/defaults", "recipe/filters", "index/stacks"]
+    for di in 0u64..6u64 {
+        let items: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_CLIENT, dirs[di], ".json")
+        for i in 0u64..items.len() {
+            if !items[i].0.starts_with("emi:") { continue }
+            for layer in 0u32..items[i].1 {
+                let .Some(raw) = data_read_one(marrow.DATA_DOMAIN_CLIENT, items[i].0, layer, 262_144u64) else { continue }
+                if di == 0u64 { catalog_apply_tag_exclusions(mut st.cat, raw.view_of()) }
+                else if di == 1u64 { catalog_apply_aliases(mut st.cat, raw.view_of()) }
+                else if di == 2u64 { catalog_apply_cat_props(mut st.cat, raw.view_of()) }
+                else if di == 3u64 { catalog_apply_recipe_defaults(mut st.cat, raw.view_of()) }
+                else if di == 4u64 { catalog_apply_recipe_filters(mut st.cat, raw.view_of()) }
+                else { catalog_apply_index_stacks(mut st.cat, raw.view_of()) }
+            }
+        }
+    }
+    st.client_data_loaded = true
+}
+
+priv fn lb_hydrate_catalog_and_recipes(mut st: ClientState) needs { marrow.Core, marrow.Data, marrow.Assets } {
+    let vcat_hex: str = marrow.Core.cfg_get_str(CFG_VCAT_HEX, "")
+    let mtag_hex: str = marrow.Core.cfg_get_str(CFG_MTAG_HEX, "")
+    let mrc2_hex: str = marrow.Core.cfg_get_str(CFG_MRC2_HEX, "")
+    let vsig: u64 = if vcat_hex.is_empty() { 0u64 } else { prim.id_hash_full(vcat_hex) }
+    let tsig: u64 = if mtag_hex.is_empty() { 0u64 } else { prim.id_hash_full(mtag_hex) }
+    let rsig: u64 = if mrc2_hex.is_empty() { 0u64 } else { prim.id_hash_full(mrc2_hex) }
+    if vsig == 0u64 { return }
+    let changed: bool = st.rebuild_needed || st.api.dirty
+        || vsig != st.cat.vcat_sig || tsig != st.cat.mtag_sig || rsig != st.mrc2_sig
+        || st.emid_rev != st.applied_emid_rev
+    if !changed { return }
+
+    if vsig != st.cat.vcat_sig || !st.cat.vcat_loaded {
+        let .Some(vb) = decode_hex(vcat_hex) else { return }
+        let keep_hidden: Set<u64> = std.mem.take<Set<u64>>(mut st.cat.api_hidden)
+        st.cat = catalog_new()
+        st.cat.api_hidden = move keep_hidden
+        let _ = catalog_load_vcat(mut st.cat, vb.view_of())
+        st.cat.vcat_sig = vsig
+        st.client_data_loaded = false
+        // Resolve mod display names for every distinct namespace.
+        let nbuf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+        for i in 0u64..st.cat.entries.len() {
+            let ns: str = st.cat.entries[i].ns.clone()
+            if !st.cat.mod_names.contains(ns) {
+                let n: i64 = marrow.Core.mod_name_for_namespace(ns, mut nbuf.items.slice_mut(0u64, 256u64))
+                if n > 0i64 && n <= 256i64 {
+                    let nm: str = std.text.from_utf8_slice(nbuf.view_of()[0u64..n.to_u64()]) ?? ""
+                    if !nm.is_empty() { st.cat.mod_names.insert(ns, nm) }
+                } else if ns == "minecraft" {
+                    st.cat.mod_names.insert(ns, "Minecraft")
+                }
+            }
+            if st.cat.entries[i].kind == .Fluid {
+                if marrow.Data.fluid_tint(st.cat.entries[i].base_hash) is .Some(rgb) {
+                    st.cat.entries[i].fluid_tint = ((rgb & 0x00FF_FFFFu32) << 8u32) | 0xFFu32
+                }
+            }
+        }
+        // Load modded MITX item extras from MCNT section 10.
+        if lb_read_clot_section(content.SECT_CONTENT_DEFS.to_u8()) is .Some(mcnt) {
+            let _ = catalog_load_mcnt_extras(mut st.cat, mcnt.view_of())
+        }
+        // Load registered potion IDs from `Data.registry_ids("minecraft:potion")`.
+        let ph: u64 = prim.id_hash_full("minecraft:potion")
+        let probe: [u8; 1] = [0u8; 1]
+        let pn: i64 = marrow.Data.registry_ids(ph, mut probe[0u64..0u64])
+        if pn > 0i64 && pn <= 262_144i64 {
+            let pbuf: Vec<u8> = Vec.filled<u8>(pn.to_u64(), 0u8)
+            let got: i64 = marrow.Data.registry_ids(ph, mut pbuf.items.slice_mut(0u64, pn.to_u64()))
+            if got > 0i64 {
+                let ps: str = std.text.from_utf8_slice(pbuf.view_of()[0u64..got.to_u64()]) ?? ""
+                let lines: Vec<str> = ps.split("\n")
+                for li in 0u64..lines.len() {
+                    let s: str = lines[li].trim()
+                    if is_valid_id(s) { st.cat.potions.push(move s) }
+                }
+            }
+        }
+    }
+    if !st.client_data_loaded {
+        lb_load_client_overlays(mut st)
+    }
+    // Apply EMID meta (fuel/compost overrides + enchantments) and expand subtypes.
+    if !st.emid_blob.is_empty() {
+        let _ = emid_apply_catalog_meta(mut st.cat, st.emid_blob.view_of())
+    }
+    catalog_expand_subtypes(mut st.cat)
+
+    // Load tags (names via `Data.tag_ids`, memberships via `MTAG` v1).
+    if tsig != st.cat.mtag_sig || !st.cat.tags_loaded {
+        st.cat.tags.clear()
+        st.cat.tag_by_hash = Map.new<u64, u32>()
+        st.cat.block_tag_by_hash = Map.new<u64, u32>()
+        let kinds: [u8; 3] = [marrow.TAG_KIND_ITEM, marrow.TAG_KIND_FLUID, marrow.TAG_KIND_BLOCK]
+        for ki in 0u64..3u64 {
+            let probe: [u8; 1] = [0u8; 1]
+            let tn: i64 = marrow.Data.tag_ids(kinds[ki], mut probe[0u64..0u64])
+            if tn > 0i64 && tn <= 1_048_576i64 {
+                let tb: Vec<u8> = Vec.filled<u8>(tn.to_u64(), 0u8)
+                let got: i64 = marrow.Data.tag_ids(kinds[ki], mut tb.items.slice_mut(0u64, tn.to_u64()))
+                if got > 0i64 {
+                    let _ = catalog_load_tag_names(mut st.cat, kinds[ki], tb.view_of()[0u64..got.to_u64()])
+                }
+            }
+        }
+        if !mtag_hex.is_empty() {
+            if decode_hex(mtag_hex) is .Some(mb) {
+                let _ = catalog_load_mtag(mut st.cat, mb.view_of())
+            }
+        }
+        st.cat.mtag_sig = tsig
+    }
+    catalog_rebuild_index(mut st.cat, st.cfg.index_source, st.cfg.edit_mode, st.persist)
+
+    // Rebuild recipe index.
+    st.rx = recipe_index_new()
+    ridx_register_vanilla_categories(mut st.rx, st.cat)
+    let has_emid: bool = !st.emid_blob.is_empty()
+    let emid_n: u32 = if has_emid { emid_apply_recipes(mut st.rx, st.cat, st.emid_blob.view_of()) } else { 0u32 }
+    // Load MRC2 (attaches `mrcp_id` for `marrow:recipe_transfer`, and adds recipes if EMID hasn't arrived yet).
+    if !mrc2_hex.is_empty() {
+        if decode_hex(mrc2_hex) is .Some(rb) {
+            let _ = ridx_load_mrcp(mut st.rx, st.cat, rb.view_of(), "mrc2", !has_emid || emid_n == 0u32)
+        }
+    }
+    if lb_read_clot_section(content.SECT_RECIPE_GRAPH.to_u8()) is .Some(crb) {
+        let _ = ridx_load_mrcp(mut st.rx, st.cat, crb.view_of(), "clot", true)
+    }
+    // Client `assets/emi/recipe/additions/*.json`.
+    let adds: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_CLIENT, "recipe/additions", ".json")
+    for i in 0u64..adds.len() {
+        if !adds[i].0.starts_with("emi:") { continue }
+        if data_read_one(marrow.DATA_DOMAIN_CLIENT, adds[i].0, adds[i].1 - 1u32, 65_536u64) is .Some(raw) {
+            ridx_apply_recipe_addition(mut st.rx, st.cat, adds[i].0, raw.view_of())
+        }
+    }
+    ridx_build_vanilla_synthetics(mut st.rx, st.cat)
+    api_replay_into(st.api, mut st.rx, st.cat)
+    ridx_finalize(mut st.rx, st.cat)
+
+    bom_reload_defaults(mut st.bom, st.cat, st.rx, st.persist)
+    if !st.bom_restored && !st.persist.bom_goal.is_empty() && has_emid {
+        if st.rx.by_id.lookup(prim.id_hash_full(st.persist.bom_goal)) is .Some(ri) {
+            let _ = bom_set_goal(mut st.bom, st.cat, st.rx, ri, st.persist.bom_batches, st.inv_counts)
+            st.bom_restored = true
+        }
+    } else if st.bom.tree is .Some(_) {
+        bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+    }
+    st.mrc2_sig = rsig
+    st.applied_emid_rev = st.emid_rev
+    st.rebuild_needed = false
+    st.api.dirty = false
+    st.search_dirty = true
+    st.inv_sig = 0u64
+    marrow.Core.log(.Info, "EMI hydrated: ${st.cat.entries.len()} stacks (${st.cat.index_order.len()} visible), ${st.cat.tags.len()} tags, ${st.rx.recipes.len()} recipes (emid=$emid_n), ${st.rx.categories.len()} categories")
+}
+
+priv fn lb_sync_menu_and_player(mut st: ClientState) needs { marrow.Ui, marrow.WorldRead } {
+    // Player gamemode & active effects.
+    let pids: [u32; 8] = [0u32; 8]
+    let pn: u32 = marrow.WorldRead.player_list(mut pids)
+    if pn > 0u32 {
+        let pid: u32 = pids[0u64]
+        if marrow.WorldRead.player_vitals(pid) is .Some(v) {
+            st.is_creative = v.game_mode == marrow.GAME_MODE_CREATIVE
+        }
+        let effs: [marrow.ActiveEffect; 4] = [marrow.active_effect_empty(); 4]
+        st.has_effects = marrow.WorldRead.player_effects(pid, mut effs) > 0u32
+    }
+    let gui_open: bool = marrow.Ui.gui_screen_open()
+    let gui_id: u32 = if gui_open { marrow.Ui.gui_screen_id() } else { 0u32 }
+    st.active_marrow_id = gui_id
+    let msi_opt: Option<marrow.MenuScreenInfo> = marrow.Ui.menu_screen_info()
+    if msi_opt is .Some(msi) {
+        let is_ms: bool = (msi.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) != 0u32
+        if is_ms && lb_is_our_screen_id(gui_id) {
+            st.container_open = false
+            st.foreign_marrow_open = false
+            st.handler_kind = .None
+            return
+        }
+        if is_ms {
+            st.container_open = false
+            st.foreign_marrow_open = true
+            st.menu_rect = irect(msi.left_pos, msi.top_pos, msi.image_width, msi.image_height)
+            st.menu_flags = msi.flags
+            st.handler_kind = classify_menu_handler("", msi.flags, true, gui_id)
+            return
+        }
+        st.container_open = true
+        st.foreign_marrow_open = false
+        st.container_id = msi.container_id
+        st.menu_rect = irect(msi.left_pos, msi.top_pos, msi.image_width, msi.image_height)
+        st.menu_flags = msi.flags
+        st.menu_hovered_slot = msi.hovered_slot
+        if msi.screen_gen != st.last_screen_gen {
+            st.last_screen_gen = msi.screen_gen
+            let tbuf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+            let tn: u32 = marrow.Ui.menu_screen_text(marrow.MENU_SCREEN_TEXT_MENU_CLASS, mut tbuf.items.slice_mut(0u64, 256u64))
+            st.menu_class = if tn > 0u32 && tn <= 256u32 { std.text.from_utf8_slice(tbuf.view_of()[0u64..tn.to_u64()]) ?? "" } else { "" }
+            st.handler_kind = classify_menu_handler(st.menu_class, msi.flags, false, 0u32)
+            st.inv_sig = 0u64
+        }
+        let sc: u32 = marrow.Ui.menu_slots(mut st.raw_slots_buf.items.slice_mut(0u64, MAX_MENU_SLOTS))
+        let mc: u32 = marrow.Ui.menu_slot_meta(mut st.slot_metas.items.slice_mut(0u64, MAX_MENU_SLOTS))
+        let n: u64 = if sc.to_u64() < MAX_MENU_SLOTS { sc.to_u64() } else { MAX_MENU_SLOTS }
+        st.slot_count = n
+        let sig: u64 = 14695981039346656037u64 ^ (n << 8u64) ^ (msi.container_id.to_u64())
+        for i in 0u64..n {
+            let h: marrow.StackHandle = st.raw_slots_buf[i]
+            let eq: u64 = if i < mc.to_u64() { st.slot_metas[i].eq_id } else { 0u64 }
+            let ms_meta: i32 = if i < mc.to_u64() && st.slot_metas[i].stack_max_stack > 0u16 { st.slot_metas[i].stack_max_stack.to_i32() } else { 64i32 }
+            if h.key.bits == 0u64 || h.amount <= 0i64 {
+                st.shadow_slots[i] = shadow_empty()
+            } else {
+                let ei: u32 = catalog_find(st.cat, h.key.bits)
+                let bh: u64 = if ei != NONE_U32 { st.cat.entries[ei.to_u64()].base_hash } else { h.key.bits }
+                let ms: i32 = if ei != NONE_U32 { st.cat.entries[ei.to_u64()].max_stack.to_i32() } else { ms_meta }
+                st.shadow_slots[i] = ShadowSlot { entry_idx: ei, base_hash: bh, eq_id: eq, count: clamp_i64(h.amount, 1i64, 99i64).to_i32(), max_stack: ms }
+                sig = lb_mix(sig, bh ^ (h.amount.to_u64() << 17u64) ^ i)
+            }
+        }
+        let ch: marrow.StackHandle = marrow.Ui.menu_carried()
+        if ch.key.bits == 0u64 || ch.amount <= 0i64 {
+            st.carried = shadow_empty()
+        } else {
+            let ei: u32 = catalog_find(st.cat, ch.key.bits)
+            let bh: u64 = if ei != NONE_U32 { st.cat.entries[ei.to_u64()].base_hash } else { ch.key.bits }
+            let ms: i32 = if msi.carried_max_stack > 0u32 { msi.carried_max_stack.to_i32() } else { 64i32 }
+            st.carried = ShadowSlot { entry_idx: ei, base_hash: bh, eq_id: msi.carried_eq_id, count: clamp_i64(ch.amount, 1i64, 99i64).to_i32(), max_stack: ms }
+        }
+        if sig != st.inv_sig && st.rx.ready {
+            st.inv_sig = sig
+            st.inv_counts = Map.new<u64, i64>()
+            for i in 0u64..n {
+                let is_pinv: bool = if i < mc.to_u64() { (st.slot_metas[i].flags & marrow.MENU_SLOT_FLAG_PLAYER_INV) != 0u32 } else { true }
+                let is_res: bool = if i < mc.to_u64() { (st.slot_metas[i].flags & marrow.MENU_SLOT_FLAG_RESULT) != 0u32 } else { false }
+                if is_pinv && !is_res && st.shadow_slots[i].count > 0i32 {
+                    let bh: u64 = st.shadow_slots[i].base_hash
+                    let prev: i64 = st.inv_counts.lookup(bh) ?? 0i64
+                    st.inv_counts.insert(bh, prev + st.shadow_slots[i].count.to_i64())
+                }
+            }
+            compute_craftables(st.cat, st.rx, st.handler_kind, st.shadow_slots.view_of()[0u64..n], mut st.craftables)
+            if st.bom.tree is .Some(_) {
+                bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+            }
+        }
+    } else {
+        let was_open: bool = st.container_open || st.foreign_marrow_open
+        st.container_open = false
+        st.foreign_marrow_open = gui_open && gui_id != 0u32 && !lb_is_our_screen_id(gui_id)
+        if st.foreign_marrow_open {
+            let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
+            let vw: i32 = vwf.to_i32()
+            let vh: i32 = vhf.to_i32()
+            st.menu_rect = irect((vw - 194i32) / 2i32, (vh - 220i32) / 2i32, 194i32, 220i32)
+            st.handler_kind = classify_menu_handler("", 0u32, true, gui_id)
+        } else {
+            st.handler_kind = .None
+            st.container_id = -1i32
+            st.slot_count = 0u64
+            st.menu_hovered_slot = -1i32
+            if was_open && !st.owns_marrow_screen && st.mode != .None {
+                // Underlying container screen closed externally; close modal overlay cleanly.
+                st.mode = .None
+                st.nav_back.clear()
+                st.nav_fwd.clear()
+                st.search_focused = false
+            }
+            if st.owns_marrow_screen && (!gui_open || !lb_is_our_screen_id(gui_id)) && st.pending_open_screen == 0u16 {
+                st.owns_marrow_screen = false
+                st.mode = .None
+                st.nav_back.clear()
+                st.nav_fwd.clear()
+            }
+            // Refresh `inv_counts` from `WorldRead.player_slot_get` when viewing standalone `BoMScreen`.
+            if st.mode == .BoM && pn > 0u32 && (st.ticks % 10u64) == 0u64 && st.rx.ready {
+                let pid: u32 = pids[0u64]
+                st.inv_counts = Map.new<u64, i64>()
+                for s in 0u16..36u16 {
+                    let h: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, s)
+                    let bh: u64 = catalog_resolve_handle(st.cat, h)
+                    if bh != 0u64 && h.amount > 0i64 {
+                        let prev: i64 = st.inv_counts.lookup(bh) ?? 0i64
+                        st.inv_counts.insert(bh, prev + h.amount)
+                    }
+                }
+                bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn lb_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * 1099511628211u64
+}
+
+priv fn lb_collect_exclusions(mut st: ClientState, vw: i32, vh: i32, read_ui_excl: bool) needs { marrow.Ui } {
+    st.excls.clear()
+    if read_ui_excl {
+        let n: u32 = marrow.Ui.exclusions(mut st.ui_excl_buf.items.slice_mut(0u64, 64u64))
+        st.ui_excl_len = if n <= 64u32 { n } else { 64u32 }
+    }
+    for i in 0u32..st.ui_excl_len {
+        if st.excls.len() >= MAX_EXCLUSIONS { break }
+        let r: marrow.Rect = st.ui_excl_buf[i.to_u64()]
+        if r.w > 0.0f32 && r.h > 0.0f32 {
+            st.excls.push(irect(r.x.to_i32(), r.y.to_i32(), r.w.to_i32(), r.h.to_i32()))
+        }
+    }
+    for i in 0u64..st.api.exclusions.len() {
+        if st.excls.len() >= MAX_EXCLUSIONS { break }
+        st.excls.push(st.api.exclusions[i].rect)
+    }
+    if st.container_open && st.mode == .None {
+        // Creative tab strips above & below CreativeModeInventoryScreen.
+        if (st.menu_flags & marrow.MENU_SCREEN_FLAG_CREATIVE) != 0u32 {
+            st.excls.push(irect(st.menu_rect.x, st.menu_rect.y - 28i32, st.menu_rect.w, 28i32))
+            st.excls.push(irect(st.menu_rect.x, st.menu_rect.y + st.menu_rect.h, st.menu_rect.w, 28i32))
+        }
+        // Vanilla `EffectsInInventory` column to the right of InventoryScreen/CreativeScreen when active.
+        if st.has_effects && ((st.menu_flags & (marrow.MENU_SCREEN_FLAG_INVENTORY_SCREEN | marrow.MENU_SCREEN_FLAG_CREATIVE)) != 0u32) {
+            let ex_x: i32 = st.menu_rect.x + st.menu_rect.w + 2i32
+            let room: i32 = vw - ex_x
+            let ew: i32 = if room >= 124i32 { 122i32 } else { 34i32 }
+            st.excls.push(irect(ex_x, st.menu_rect.y, ew, st.menu_rect.h))
+        }
+        // Reserve small strip for shifted `InventoryScreen` recipe book when `left_pos` is pushed right of center.
+        let expected_left: i32 = (vw - st.menu_rect.w) / 2i32
+        if st.menu_rect.x >= expected_left + 60i32 {
+            st.excls.push(irect(st.menu_rect.x - 150i32, st.menu_rect.y, 148i32, 166i32))
+        }
+    }
+    if st.mode == .Recipe {
+        let p: IRect = recipe_screen_panel_rect(st.cfg, vw, vh)
+        st.excls.push(irect(p.x, p.y - 24i32, p.w, 24i32))
+        if st.cfg.workstation_location == .Left {
+            st.excls.push(irect(p.x - 24i32, p.y, 24i32, p.h))
+        } else if st.cfg.workstation_location == .Right {
+            st.excls.push(irect(p.x + p.w, p.y, 24i32, p.h))
+        } else if st.cfg.workstation_location == .Bottom {
+            st.excls.push(irect(p.x, p.y + p.h, p.w, 24i32))
+        }
+        if !st.nav_back.is_empty() {
+            st.excls.push(irect(p.x - 22i32, p.y, 22i32, 20i32))
+        }
+    }
+}
+
+priv fn lb_ensure_screen_for_mode(mut st: ClientState, mode: OverlayMode, allow_over_menu: bool) needs { marrow.Ui } {
+    st.mode = mode
+    if st.container_open || st.foreign_marrow_open || st.owns_marrow_screen { return }
+    let sid: u16 = match mode {
+        .Recipe => SCREEN_ID_RECIPE
+        .BoM => SCREEN_ID_BOM
+        .Config => SCREEN_ID_CONFIG
+        .Presets => SCREEN_ID_CONFIG
+        .None => 0u16
+    }
+    if sid == 0u16 { return }
+    let fl: u32 = if allow_over_menu { marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG } else { 0u32 }
+    if marrow.Ui.open_local_screen_ex(sid, fl) {
+        st.owns_marrow_screen = true
+    } else if !allow_over_menu && marrow.Ui.open_local_screen(sid) {
+        st.owns_marrow_screen = true
+    } else {
+        st.pending_open_screen = sid
+    }
+}
+
+priv fn lb_close_overlay(mut st: ClientState) needs { marrow.Ui } {
+    st.mode = .None
+    st.nav_back.clear()
+    st.nav_fwd.clear()
+    st.cs.capturing_bind = -1i32
+    st.cs.search_focused = false
+    st.bom.dragging = false
+    if st.search_focused {
+        marrow.Ui.set_focus(0u64)
+        st.search_focused = false
+    }
+    if st.owns_marrow_screen {
+        st.owns_marrow_screen = false
+        let _ = marrow.Ui.close_local_screen()
+    }
+}
+
+priv fn lb_current_nav(st: ClientState) -> Option<NavEntry> {
+    if st.mode == .Recipe {
+        let n: NavEntry = st.rs.nav
+        n.tab = st.rs.tab
+        n.page = st.rs.page
+        return .Some(n)
+    }
+    if st.mode == .BoM {
+        return .Some(NavEntry { kind: .BoM, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 })
+    }
+    .None
+}
+
+priv fn lb_navigate(mut st: ClientState, nav: NavEntry, push_hist: bool) -> bool needs { marrow.Ui } {
+    let prev: Option<NavEntry> = if push_hist { lb_current_nav(st) } else { .None }
+    if nav.kind == .BoM {
+        if prev is .Some(p) {
+            if st.nav_back.len() < MAX_NAV_HISTORY { st.nav_back.push(p) }
+            st.nav_fwd.clear()
+        }
+        lb_ensure_screen_for_mode(mut st, .BoM, false)
+        return true
+    }
+    if !recipe_screen_open(mut st.rs, st.cat, st.rx, nav) { return false }
+    if prev is .Some(p) {
+        if st.nav_back.len() < MAX_NAV_HISTORY { st.nav_back.push(p) }
+        st.nav_fwd.clear()
+    }
+    if nav.kind == .RecipesFor || nav.kind == .UsesFor {
+        let ei: u32 = catalog_find(st.cat, nav.target_hash)
+        if ei != NONE_U32 {
+            record_lookup_history(mut st.persist, st.cat.entries[ei.to_u64()].id)
+            st.save_dirty = true
+        }
+    }
+    lb_ensure_screen_for_mode(mut st, .Recipe, false)
+    true
+}
+
+priv fn lb_nav_back(mut st: ClientState) needs { marrow.Ui } {
+    if st.nav_back.is_empty() {
+        lb_close_overlay(mut st)
+        return
+    }
+    if lb_current_nav(st) is .Some(cur) {
+        if st.nav_fwd.len() < MAX_NAV_HISTORY { st.nav_fwd.push(cur) }
+    }
+    let prev: NavEntry = st.nav_back.pop() ?? NavEntry { kind: .AllRecipes, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }
+    let _ = lb_navigate(mut st, prev, false)
+}
+
+priv fn lb_nav_fwd(mut st: ClientState) needs { marrow.Ui } {
+    if st.nav_fwd.is_empty() { return }
+    if lb_current_nav(st) is .Some(cur) {
+        if st.nav_back.len() < MAX_NAV_HISTORY { st.nav_back.push(cur) }
+    }
+    let nxt: NavEntry = st.nav_fwd.pop() ?? NavEntry { kind: .AllRecipes, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }
+    let _ = lb_navigate(mut st, nxt, false)
+}
+
+priv fn lb_trigger_fill(mut st: ClientState, recipe_idx: u32, want_max: bool, dest: CraftDest) -> bool needs { marrow.Ui, marrow.MenuWrite, marrow.Net } {
+    if recipe_idx.to_u64() >= st.rx.recipes.len() { return false }
+    let ru: u64 = recipe_idx.to_u64()
+    if st.handler_kind == .TomsCraftingTerminal {
+        let mid: u32 = st.rx.recipes[ru].mrcp_id
+        if mid == 0u32 { return false }
+        let pkt: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+            player_entity_id: 0u64
+            screen_id: TS_SCREEN_CRAFTING_TERMINAL
+            screen_rev: 0u32
+            recipe_id: mid
+            category_hash: 0u64
+            mode: if want_max { .CraftAll } else { .CraftOne }
+            allow_partial_ghost: false
+        }
+        let w: net.BitWriter = net.BitWriter.new()
+        net.encode_jei_transfer_c2s_v2(pkt, mut w)
+        let ok: bool = marrow.Net.send_server(marrow.channel_hash(CHAN_RECIPE_TRANSFER), w.flush_view())
+        if ok && st.mode == .Recipe { lb_close_overlay(mut st) }
+        return ok
+    }
+    if !st.container_open || st.container_id < 0i32 { return false }
+    let ops: Vec<QueuedMenuOp> = filler_plan(
+        st.cat, st.rx, st.handler_kind, st.container_id, recipe_idx,
+        st.shadow_slots.view_of()[0u64..st.slot_count], st.carried, want_max, .None,
+    )
+    if ops.is_empty() { return false }
+    st.fill_queue = move ops
+    st.fill_head = 0u64
+    let (_, _, out_slot): (i32, i32, i32) = handler_inv_range(st.handler_kind)
+    if out_slot >= 0i32 && (st.handler_kind == .Inventory2x2 || st.handler_kind == .Crafting3x3 || st.handler_kind == .Smithing || st.handler_kind == .Anvil) {
+        if dest == .Inventory {
+            st.pending_take = (st.container_id, out_slot, marrow.MENU_CLICK_QUICK_MOVE, 12u8)
+        } else if dest == .Cursor {
+            st.pending_take = (st.container_id, out_slot, marrow.MENU_CLICK_PICKUP, 12u8)
+        } else {
+            st.pending_take = (-1i32, -1i32, 0u32, 0u8)
+        }
+    }
+    if st.rx.recipes[ru].out_len > 0u16 {
+        let oe: u32 = st.rx.out_pool[st.rx.recipes[ru].out_off.to_u64()].entry_idx
+        if oe.to_u64() < st.cat.entries.len() {
+            record_craft_history(mut st.persist, st.cat.entries[oe.to_u64()].id, st.rx.recipes[ru].id)
+            st.save_dirty = true
+        }
+    }
+    if st.mode == .Recipe {
+        lb_close_overlay(mut st)
+    }
+    lb_drain_fill_queue(mut st)
+    lb_play_click()
+    true
+}
+
+priv fn lb_drain_fill_queue(mut st: ClientState) needs { marrow.MenuWrite } {
+    if !st.container_open {
+        st.fill_queue.clear()
+        st.fill_head = 0u64
+        st.pending_take = (-1i32, -1i32, 0u32, 0u8)
+        return
+    }
+    while st.fill_head < st.fill_queue.len() {
+        let op: QueuedMenuOp = st.fill_queue[st.fill_head]
+        if op.container_id != st.container_id {
+            st.fill_queue.clear()
+            st.fill_head = 0u64
+            st.pending_take = (-1i32, -1i32, 0u32, 0u8)
+            return
+        }
+        let ok: bool = if op.is_button {
+            marrow.MenuWrite.menu_button(op.container_id, op.slot)
+        } else {
+            marrow.MenuWrite.menu_click(op.container_id, op.slot, op.button, op.kind)
+        }
+        if !ok { break }
+        st.fill_head += 1u64
+    }
+    if st.fill_head >= st.fill_queue.len() && !st.fill_queue.is_empty() {
+        st.fill_queue.clear()
+        st.fill_head = 0u64
+    }
+    // Once all ingredient clicks are sent, wait for the server-computed result slot to appear, then take it.
+    if st.fill_queue.is_empty() && st.pending_take.3 > 0u8 {
+        let (cid, os, kind, left): (i32, i32, u32, u8) = st.pending_take
+        if cid != st.container_id || os < 0i32 || os.to_u64() >= st.slot_count {
+            st.pending_take = (-1i32, -1i32, 0u32, 0u8)
+        } else if st.shadow_slots[os.to_u64()].count > 0i32 {
+            if marrow.MenuWrite.menu_click(cid, os, 0i32, kind) {
+                st.pending_take = (-1i32, -1i32, 0u32, 0u8)
+            }
+        } else {
+            st.pending_take = (cid, os, kind, left - 1u8)
+        }
+    }
+}
+
+priv fn lb_send_cheat(st: ClientState, entry_idx: u32, full_stack: bool, to_cursor: bool) -> bool needs { marrow.Net, marrow.Ui } {
+    if !is_cheat_active(st.cfg, st.is_creative, st.server_can_cheat) { return false }
+    if entry_idx.to_u64() >= st.cat.entries.len() { return false }
+    let u: u64 = entry_idx.to_u64()
+    if st.cat.entries[u].kind != .Item { return false }
+    let cnt: u16 = if full_stack { st.cat.entries[u].max_stack } else { 1u16 }
+    let mode: u8 = if to_cursor { CREATE_MODE_CURSOR } else { CREATE_MODE_INVENTORY }
+    let pkt: Vec<u8> = encode_create_item_c2s(mode, cnt, st.cat.entries[u].base_id, st.cat.entries[u].snbt)
+    let ok: bool = marrow.Net.send_server(marrow.channel_hash(CHAN_C2S), pkt.view_of())
+    if ok { lb_play_click() }
+    ok
+}
+
+priv fn lb_toggle_hide(mut st: ClientState, entry_idx: u32, by_id: bool) {
+    if entry_idx.to_u64() >= st.cat.entries.len() { return }
+    let key: str = if by_id { st.cat.entries[entry_idx.to_u64()].base_id.clone() } else { st.cat.entries[entry_idx.to_u64()].id.clone() }
+    if by_id {
+        if st.persist.hidden_ids.contains(key) {
+            let out: Vec<str> = Vec.new<str>()
+            for i in 0u64..st.persist.hidden_ids.len() { if st.persist.hidden_ids[i] != key { out.push(st.persist.hidden_ids[i].clone()) } }
+            st.persist.hidden_ids = move out
+        } else { st.persist.hidden_ids.push(key) }
+    } else {
+        if st.persist.hidden_stacks.contains(key) {
+            let out: Vec<str> = Vec.new<str>()
+            for i in 0u64..st.persist.hidden_stacks.len() { if st.persist.hidden_stacks[i] != key { out.push(st.persist.hidden_stacks[i].clone()) } }
+            st.persist.hidden_stacks = move out
+        } else { st.persist.hidden_stacks.push(key) }
+    }
+    catalog_rebuild_index(mut st.cat, st.cfg.index_source, st.cfg.edit_mode, st.persist)
+    st.search_dirty = true
+    st.save_dirty = true
+}
+
+priv fn lb_hovered_stack(st: ClientState, mx: i32, my: i32, vw: i32, vh: i32) -> (u32, u64, u32, bool) {
+    if st.mode == .BoM {
+        match bom_hit_test(st.bom, vw, vh, mx, my) {
+            .Node { node_idx } => {
+                if st.bom.tree is .Some(t) {
+                    if node_idx.to_u64() < t.nodes.len() {
+                        let nd: BomNode = t.nodes[node_idx.to_u64()]
+                        return (nd.entry_idx, nd.tag_hash, nd.recipe_idx, false)
+                    }
+                }
+            }
+            .Cost { idx, is_rem } => {
+                if st.bom.tree is .Some(t) {
+                    let ce: BomCostEntry = if is_rem { t.remainders[idx.to_u64()] } else { t.costs[idx.to_u64()] }
+                    return (ce.entry_idx, ce.tag_hash, NONE_U32, false)
+                }
+            }
+            _ => {}
+        }
+        return (NONE_U32, 0u64, NONE_U32, false)
+    }
+    if st.mode == .Recipe {
+        match recipe_screen_hit(st.rs, mx, my) {
+            .Slot { entry_idx, tag_hash, fluid_mb: _, recipe_idx, is_output, rem_entry: _, chance_bps: _, catalyst: _ } => {
+                return (entry_idx, tag_hash, recipe_idx, is_output)
+            }
+            .Workstation { cat_idx: _, entry_idx } => return (entry_idx, 0u64, NONE_U32, false)
+            .ResolvePick { entry_idx } => return (entry_idx, 0u64, NONE_U32, false)
+            _ => {}
+        }
+    }
+    if st.mode == .None || st.mode == .Recipe {
+        match hit_test_chrome(st.cfg, st.chrome, st.cat, st.rx, st.bom, st.filtered.view_of(), st.craftables.view_of(), st.persist, mx, my) {
+            .Slot { side: _, kind: _, list_idx: _, entry_idx, recipe_idx, is_synth: _ } => {
+                return (entry_idx, 0u64, recipe_idx, false)
+            }
+            _ => {}
+        }
+    }
+    if st.mode == .None && st.container_open && st.menu_hovered_slot >= 0i32 && st.menu_hovered_slot.to_u64() < st.slot_count {
+        let sh: ShadowSlot = st.shadow_slots[st.menu_hovered_slot.to_u64()]
+        if sh.count > 0i32 && sh.entry_idx != NONE_U32 {
+            return (sh.entry_idx, 0u64, NONE_U32, false)
+        }
+    }
+    (NONE_U32, 0u64, NONE_U32, false)
+}
+
+priv fn lb_update_search(mut st: ClientState) {
+    if !st.search_dirty { return }
+    let was_empty: bool = st.search.is_empty
+    st.search = search_compile(st.search_text)
+    search_filter_index(st.cat, st.search, st.cfg, mut st.filtered)
+    if was_empty && !st.search.is_empty && st.cfg.search_sidebar_focus != .None {
+        let _ = focus_sidebar_type(st.cfg, mut st.chrome, st.cfg.search_sidebar_focus)
+    } else if !was_empty && st.search.is_empty && st.cfg.empty_search_sidebar_focus != .None {
+        let _ = focus_sidebar_type(st.cfg, mut st.chrome, st.cfg.empty_search_sidebar_focus)
+    }
+    st.search_dirty = false
+}
+
+priv fn lb_apply_command_s2c(mut st: ClientState, cmd: CommandS2c) needs { marrow.Ui, marrow.Save } {
+    if !st.rx.ready && (cmd.sub == CMD_VIEW_RECIPE || cmd.sub == CMD_TREE_GOAL || cmd.sub == CMD_TREE_RESOLUTION) {
+        st.pending_cmd = .Some(CommandS2c { sub: cmd.sub, arg_num: cmd.arg_num, id: cmd.id.clone() })
+        return
+    }
+    if cmd.sub == CMD_OPEN_CONFIG {
+        lb_ensure_screen_for_mode(mut st, .Config, false)
+    } else if cmd.sub == CMD_RELOAD {
+        st.rebuild_needed = true
+        st.client_data_loaded = false
+        let _ = marrow.Ui.add_client_message("[EMI] Reloading catalog and recipes...", marrow.CLIENT_MSG_SYSTEM)
+    } else if cmd.sub == CMD_VIEW_TREE {
+        let _ = lb_navigate(mut st, NavEntry { kind: .BoM, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+    } else if cmd.sub == CMD_VIEW_RECIPE {
+        let rh: u64 = prim.id_hash_full(cmd.id)
+        if !lb_navigate(mut st, NavEntry { kind: .SingleRecipe, target_hash: rh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true) {
+            if !lb_navigate(mut st, NavEntry { kind: .RecipesFor, target_hash: rh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true) {
+                let _ = marrow.Ui.add_client_message("[EMI] Unknown recipe: ${cmd.id}", marrow.CLIENT_MSG_SYSTEM)
+            }
+        }
+    } else if cmd.sub == CMD_TREE_GOAL {
+        let rh: u64 = prim.id_hash_full(cmd.id)
+        let ri: u32 = match st.rx.by_id.lookup(rh) {
+            .Some(x) => x
+            .None => {
+                let ei: u32 = catalog_find(st.cat, rh)
+                if ei != NONE_U32 { bom_get_recipe_for(st.bom, st.cat, st.rx, ei) } else { NONE_U32 }
+            }
+        }
+        if ri != NONE_U32 && bom_set_goal(mut st.bom, st.cat, st.rx, ri, 1i64, st.inv_counts) {
+            st.save_dirty = true
+            lb_flush_save(mut st)
+            let _ = marrow.Ui.add_client_message("[EMI] Recipe tree goal set to ${st.rx.recipes[ri.to_u64()].id}", marrow.CLIENT_MSG_SYSTEM)
+        } else {
+            let _ = marrow.Ui.add_client_message("[EMI] No tree recipe found for ${cmd.id}", marrow.CLIENT_MSG_SYSTEM)
+        }
+    } else if cmd.sub == CMD_TREE_RESOLUTION {
+        let rh: u64 = prim.id_hash_full(cmd.id)
+        if st.rx.by_id.lookup(rh) is .Some(ri) {
+            if !bom_is_default_recipe(st.bom, st.cat, st.rx, ri) {
+                let _ = bom_toggle_default(mut st.bom, mut st.persist, st.cat, st.rx, ri)
+            }
+            bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+            st.save_dirty = true
+            lb_flush_save(mut st)
+        }
+    } else if cmd.sub == CMD_TREE_BATCH {
+        if st.bom.tree is .Some(t0) {
+            let ri: u32 = t0.goal_recipe
+            let ox: f32 = st.bom.off_x
+            let oy: f32 = st.bom.off_y
+            let _ = bom_set_goal(mut st.bom, st.cat, st.rx, ri, cmd.arg_num, st.inv_counts)
+            st.bom.off_x = ox
+            st.bom.off_y = oy
+            st.save_dirty = true
+            lb_flush_save(mut st)
+        }
+    }
+}
+
+priv fn lb_render_inv_highlight(st: ClientState) needs { marrow.Ui } {
+    if !st.highlight_mode || st.search.is_empty || !st.container_open || st.mode != .None { return }
+    for i in 0u64..st.slot_count {
+        let m: marrow.MenuSlotMeta = st.slot_metas[i]
+        if (m.flags & marrow.MENU_SLOT_FLAG_ACTIVE) == 0u32 || m.w == 0u16 || m.h == 0u16 { continue }
+        let sh: ShadowSlot = st.shadow_slots[i]
+        let ok: bool = sh.count > 0i32 && sh.entry_idx != NONE_U32
+            && search_matches_entry(st.cat, st.search, sh.entry_idx, st.cfg.search_tooltip_default, st.cfg.search_mod_default, st.cfg.search_tags_default)
+        if !ok {
+            fill_rect(m.x.to_i32(), m.y.to_i32(), m.w.to_i32(), m.h.to_i32(), COL_SEARCH_DIM)
+        } else {
+            draw_border(m.x.to_i32(), m.y.to_i32(), m.w.to_i32(), m.h.to_i32(), COL_SEARCH_GOLD)
+        }
+    }
+}
+
+priv fn lb_build_hover_tooltip(mut st: ClientState, vw: i32, vh: i32, mx: i32, my: i32) {
+    tooltip_clear(mut st.tip)
+    if st.mode == .Config {
+        if !st.cs.hover_tip.is_empty() {
+            tooltip_push(mut st.tip, st.cs.hover_tip, COL_INK_LIGHT, 0u8)
+        }
+        return
+    }
+    if st.mode == .Presets { return }
+    if st.mode == .BoM {
+        match bom_hit_test(st.bom, vw, vh, mx, my) {
+            .Node { node_idx } => {
+                if st.bom.tree is .Some(t) {
+                    if node_idx.to_u64() < t.nodes.len() {
+                        let nd: BomNode = t.nodes[node_idx.to_u64()]
+                        tooltip_set_stack(mut st.tip, nd.entry_idx, nd.tag_hash, 0i64, nd.recipe_idx, false)
+                        tooltip_push(mut st.tip, "Needed: ${nd.total_needed} (remaining: ${nd.still_needed})", COL_INK_MUTED, 0u8)
+                        if nd.cycle_cut { tooltip_push(mut st.tip, "Cycle detected; stopped expanding", COL_DANGER, 0u8) }
+                        if st.cfg.help_level != .None {
+                            if nd.tag_hash != 0u64 { tooltip_push(mut st.tip, "LMB: pick tag item", COL_EMI_GREEN, 0u8) }
+                            else if nd.recipe_idx != NONE_U32 { tooltip_push(mut st.tip, "LMB: fold/expand | Shift+LMB: change recipe", COL_EMI_BLUE, 0u8) }
+                            else if nd.has_alts { tooltip_push(mut st.tip, "LMB: choose recipe", COL_EMI_BLUE, 0u8) }
+                        }
+                    }
+                }
+            }
+            .Cost { idx, is_rem } => {
+                if st.bom.tree is .Some(t) {
+                    let ce: BomCostEntry = if is_rem { t.remainders[idx.to_u64()] } else { t.costs[idx.to_u64()] }
+                    tooltip_set_stack(mut st.tip, ce.entry_idx, ce.tag_hash, 0i64, NONE_U32, false)
+                    if is_rem {
+                        tooltip_push(mut st.tip, "Leftover: ${ce.amount}", COL_CYAN, 0u8)
+                    } else {
+                        let col: u32 = if ce.missing == 0i64 { COL_OK } else if ce.have > 0i64 { COL_WARN } else { COL_DANGER }
+                        tooltip_push(mut st.tip, "Have ${ce.have} / Need ${ce.amount} (missing ${ce.missing})", col, 0u8)
+                    }
+                }
+            }
+            .BatchBadge => {
+                if st.bom.tree is .Some(t) {
+                    tooltip_push(mut st.tip, "Batch size: x${t.batches}", COL_EMI_GREEN, 0u8)
+                    tooltip_push(mut st.tip, "LMB: ideal batch (x${t.ideal_batch})", COL_INK_MUTED, 0u8)
+                    tooltip_push(mut st.tip, "Scroll: +/-1 (Shift: +/-16)", COL_INK_MUTED, 0u8)
+                }
+            }
+            .ModeBtn => {
+                tooltip_push(mut st.tip, if st.bom.crafting_mode { "Craft Mode: subtracts inventory & adds tree steps to Favorites" } else { "View Mode: shows full raw material cost" }, COL_INK_LIGHT, 0u8)
+            }
+            .HelpBtn => {
+                tooltip_push(mut st.tip, "Recipe Tree Controls", COL_EMI_GREEN, 0u8)
+                tooltip_push(mut st.tip, "Drag: pan | Scroll: zoom", COL_INK_LIGHT, 0u8)
+                tooltip_push(mut st.tip, "LMB node: fold/expand or resolve tag", COL_INK_MUTED, 0u8)
+                tooltip_push(mut st.tip, "Shift+LMB node: pick alternate recipe", COL_INK_MUTED, 0u8)
+                tooltip_push(mut st.tip, "R / U / A: recipes / uses / favorite", COL_INK_MUTED, 0u8)
+                tooltip_push(mut st.tip, "Backspace / Esc: go back", COL_INK_MUTED, 0u8)
+            }
+            _ => {}
+        }
+        return
+    }
+    if st.mode == .Recipe {
+        match recipe_screen_hit(st.rs, mx, my) {
+            .Tab { idx } => {
+                if idx.to_u64() < st.rs.tabs.len() {
+                    let ci: u32 = st.rs.tabs[idx.to_u64()].cat_idx
+                    tooltip_push(mut st.tip, st.rx.categories[ci.to_u64()].title, COL_WHITE, 0u8)
+                    tooltip_push(mut st.tip, "${st.rs.tabs[idx.to_u64()].recipes.len()} recipe(s)", COL_INK_MUTED, 0u8)
+                    return
+                }
+            }
+            .Slot { entry_idx, tag_hash, fluid_mb, recipe_idx, is_output, rem_entry, chance_bps, catalyst } => {
+                tooltip_set_stack(mut st.tip, entry_idx, tag_hash, fluid_mb, recipe_idx, is_output)
+                st.tip.remainder_entry = rem_entry
+                st.tip.chance_bps = chance_bps
+                st.tip.catalyst = catalyst
+                return
+            }
+            .ResolvePick { entry_idx } => {
+                tooltip_set_stack(mut st.tip, entry_idx, 0u64, 0i64, NONE_U32, false)
+                tooltip_push(mut st.tip, "LMB: use in Recipe Tree", COL_EMI_GREEN, 0u8)
+                return
+            }
+            .Workstation { cat_idx, entry_idx } => {
+                tooltip_set_stack(mut st.tip, entry_idx, 0u64, 0i64, NONE_U32, false)
+                tooltip_push(mut st.tip, "LMB: all ${st.rx.categories[cat_idx.to_u64()].title} recipes", COL_INK_MUTED, 0u8)
+                return
+            }
+            .FillBtn { recipe_idx: _, can_craft, too_small } => {
+                if too_small { tooltip_push(mut st.tip, "Grid too small (needs 3x3)", COL_DANGER, 0u8) }
+                else if !can_craft { tooltip_push(mut st.tip, "Missing ingredients (shown in red)", COL_DANGER, 0u8) }
+                else {
+                    tooltip_push(mut st.tip, "Fill Recipe", COL_OK, 0u8)
+                    tooltip_push(mut st.tip, "Shift+Click: fill max batch", COL_INK_MUTED, 0u8)
+                    tooltip_push(mut st.tip, "Ctrl+Click: craft to inventory", COL_INK_MUTED, 0u8)
+                }
+                return
+            }
+            .TreeBtn { recipe_idx: _ } => {
+                tooltip_push(mut st.tip, "View Recipe Tree", COL_EMI_GREEN, 0u8)
+                return
+            }
+            .DefaultBtn { recipe_idx: _, is_default } => {
+                tooltip_push(mut st.tip, if is_default { "Default Recipe (click to clear)" } else { "Set as Default Recipe" }, COL_EMI_PINK, 0u8)
+                return
+            }
+            .Back => {
+                tooltip_push(mut st.tip, "Back (Backspace)", COL_WHITE, 0u8)
+                return
+            }
+            _ => {}
+        }
+    }
+    match hit_test_chrome(st.cfg, st.chrome, st.cat, st.rx, st.bom, st.filtered.view_of(), st.craftables.view_of(), st.persist, mx, my) {
+        .EmiButton => {
+            tooltip_push(mut st.tip, "EMI Config", COL_WHITE, 0u8)
+            if is_cheat_active(st.cfg, st.is_creative, st.server_can_cheat) {
+                tooltip_push(mut st.tip, "Cheat mode active (Ctrl+Click)", COL_DANGER, 0u8)
+            }
+            tooltip_push(mut st.tip, "Shift+Click: toggle cheat mode", COL_INK_MUTED, 0u8)
+        }
+        .TreeButton => {
+            tooltip_push(mut st.tip, "View Recipe Tree", COL_EMI_GREEN, 0u8)
+        }
+        .CycleType { side } => {
+            let rt: SidebarRuntime = st.chrome.bars[side.to_u64()]
+            tooltip_push(mut st.tip, sidebar_type_label(rt.active_type), COL_WHITE, 0u8)
+            tooltip_push(mut st.tip, "Click to cycle sidebar page", COL_INK_MUTED, 0u8)
+        }
+        .Slot { side: _, kind, list_idx: _, entry_idx, recipe_idx, is_synth } => {
+            tooltip_set_stack(mut st.tip, entry_idx, 0u64, if entry_idx.to_u64() < st.cat.entries.len() && st.cat.entries[entry_idx.to_u64()].kind == .Fluid { FLUID_BUCKET_MB } else { 0i64 }, recipe_idx, false)
+            if is_synth { tooltip_push(mut st.tip, "Recipe Tree step (click to fill)", COL_CYAN, 0u8) }
+            else if kind == .Craftables && st.cfg.help_level != .None {
+                tooltip_push(mut st.tip, "LMB: fill | Shift+LMB: max", COL_OK, 0u8)
+            } else if kind == .Favorites && recipe_idx != NONE_U32 && st.cfg.help_level != .None {
+                tooltip_push(mut st.tip, "Pinned recipe (LMB: fill, A: remove)", COL_OK, 0u8)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn lb_handle_mouse_press(mut st: ClientState, mx: i32, my: i32, button: i32, mods: u8, dbl: bool) -> bool
+    needs { marrow.Core, marrow.Ui, marrow.MenuWrite, marrow.Net, marrow.Save }
+{
+    let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
+    let vw: i32 = vwf.to_i32()
+    let vh: i32 = vhf.to_i32()
+
+    // Mouse back/forward buttons (3 / 4).
+    if (st.mode == .Recipe || st.mode == .BoM) && button == 3i32 {
+        lb_nav_back(mut st)
+        return true
+    }
+    if (st.mode == .Recipe || st.mode == .BoM) && button == 4i32 {
+        lb_nav_fwd(mut st)
+        return true
+    }
+
+    if st.mode == .Presets {
+        let r: u8 = presets_screen_click(vw, vh, mx, my)
+        if r <= 6u8 {
+            apply_preset(mut st.cfg, r.to_u32(), vh, st.startup_cfg_json)
+            st.save_dirty = true
+            lb_flush_save(mut st)
+            st.mode = .Config
+            lb_play_click()
+        } else if r == 100u8 {
+            st.mode = .Config
+            lb_play_click()
+        }
+        return true
+    }
+    if st.mode == .Config {
+        if st.cs.capturing_bind >= 0i32 {
+            let bi: u64 = st.cs.capturing_bind.to_u64()
+            if bi < BIND_COUNT {
+                st.cfg.binds[bi] = bind_one(mkey_mouse(button, mods & 0x0Fu8))
+                st.save_dirty = true
+            }
+            st.cs.capturing_bind = -1i32
+            return true
+        }
+        if irect_contains(st.cs.search_rect, mx, my) {
+            return false // Let `Ui.text_edit` handle focus/caret.
+        }
+        let act: u8 = config_screen_click(mut st.cs, mut st.cfg, vw, vh, mx, my, button)
+        if act == 1u8 {
+            st.save_dirty = true
+            lb_play_click()
+        } else if act == 2u8 {
+            st.save_dirty = true
+            lb_flush_save(mut st)
+            lb_close_overlay(mut st)
+            lb_play_click()
+        } else if act == 3u8 {
+            st.mode = .Presets
+            lb_play_click()
+        } else if act == 4u8 {
+            st.rebuild_needed = true
+            st.client_data_loaded = false
+            lb_play_click()
+        } else if act == 5u8 {
+            catalog_rebuild_index(mut st.cat, st.cfg.index_source, st.cfg.edit_mode, st.persist)
+            st.search_dirty = true
+            st.save_dirty = true
+            lb_play_click()
+        }
+        return true
+    }
+    if st.mode == .BoM {
+        let hit: BomHit = bom_hit_test(st.bom, vw, vh, mx, my)
+        let step: i64 = if (mods & marrow.MOD_SHIFT) != 0u8 { 16i64 } else if (mods & marrow.MOD_CTRL) != 0u8 { 64i64 } else { 1i64 }
+        match hit {
+            .BackBtn => {
+                lb_nav_back(mut st)
+                lb_play_click()
+            }
+            .BatchMinus => {
+                lb_bom_step_batch(mut st, -step)
+                lb_play_click()
+            }
+            .BatchPlus => {
+                lb_bom_step_batch(mut st, step)
+                lb_play_click()
+            }
+            .BatchBadge => {
+                if st.bom.tree is .Some(t) {
+                    let ideal: i64 = if t.batches == t.ideal_batch { 1i64 } else { t.ideal_batch }
+                    let ri: u32 = t.goal_recipe
+                    let ox: f32 = st.bom.off_x
+                    let oy: f32 = st.bom.off_y
+                    let _ = bom_set_goal(mut st.bom, st.cat, st.rx, ri, ideal, st.inv_counts)
+                    st.bom.off_x = ox
+                    st.bom.off_y = oy
+                    st.save_dirty = true
+                    lb_play_click()
+                }
+            }
+            .ModeBtn => {
+                st.bom.crafting_mode = !st.bom.crafting_mode
+                bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+                st.save_dirty = true
+                lb_play_click()
+            }
+            .ZoomOut => {
+                st.bom.zoom = clamp_i32(st.bom.zoom - 1i32, -3i32, 4i32)
+                lb_play_click()
+            }
+            .ZoomIn => {
+                st.bom.zoom = clamp_i32(st.bom.zoom + 1i32, -3i32, 4i32)
+                lb_play_click()
+            }
+            .ZoomReset => {
+                st.bom.zoom = 0i32
+                st.bom.off_x = 0.0f32
+                st.bom.off_y = clamp_f32(-((st.bom.layout.tree_h / 2i32).to_f32()) + 14.0f32, -130.0f32, -20.0f32)
+                lb_play_click()
+            }
+            .Node { node_idx } => {
+                if st.bom.tree is .Some(t) {
+                    if node_idx.to_u64() < t.nodes.len() {
+                        let nd: BomNode = t.nodes[node_idx.to_u64()]
+                        if button == 0i32 {
+                            if nd.tag_hash != 0u64 {
+                                let _ = lb_navigate(mut st, NavEntry { kind: .TagView, target_hash: nd.tag_hash, resolve_key: nd.tag_hash, tab: 0u32, page: 0u32 }, true)
+                            } else if (mods & marrow.MOD_SHIFT) != 0u8 || nd.recipe_idx == NONE_U32 {
+                                let eh: u64 = st.cat.entries[nd.entry_idx.to_u64()].hash
+                                let _ = lb_navigate(mut st, NavEntry { kind: .RecipesFor, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                            } else if node_idx != 0u32 {
+                                let eh: u64 = st.cat.entries[nd.entry_idx.to_u64()].hash
+                                if st.bom.folded.contains(eh) { let _ = st.bom.folded.remove(eh) }
+                                else { let _ = st.bom.folded.insert(eh) }
+                                bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+                            }
+                            lb_play_click()
+                        } else if button == 1i32 {
+                            let eh: u64 = st.cat.entries[nd.entry_idx.to_u64()].hash
+                            let _ = lb_navigate(mut st, NavEntry { kind: .UsesFor, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                        }
+                    }
+                }
+            }
+            .Cost { idx, is_rem } => {
+                if st.bom.tree is .Some(t) {
+                    let ce: BomCostEntry = if is_rem { t.remainders[idx.to_u64()] } else { t.costs[idx.to_u64()] }
+                    if ce.tag_hash != 0u64 && button == 0i32 {
+                        let _ = lb_navigate(mut st, NavEntry { kind: .TagView, target_hash: ce.tag_hash, resolve_key: ce.tag_hash, tab: 0u32, page: 0u32 }, true)
+                    } else if ce.entry_idx.to_u64() < st.cat.entries.len() {
+                        let eh: u64 = st.cat.entries[ce.entry_idx.to_u64()].hash
+                        let nk: NavKind = if button == 1i32 { .UsesFor } else { .RecipesFor }
+                        let _ = lb_navigate(mut st, NavEntry { kind: nk, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                    }
+                }
+            }
+            .Canvas => {
+                if button == 0i32 || button == 2i32 {
+                    st.bom.dragging = true
+                    st.bom.drag_moved = false
+                    st.bom.drag_x = mx.to_f32()
+                    st.bom.drag_y = my.to_f32()
+                }
+            }
+            .HelpBtn => {}
+        }
+        return true
+    }
+
+    if !st.cfg.enabled && st.mode == .None { return false }
+
+    // Check `RecipeScreen` hotspots first when open.
+    if st.mode == .Recipe {
+        let rhit: RsHitKind = recipe_screen_hit(st.rs, mx, my)
+        match rhit {
+            .TabPagePrev => {
+                if st.rs.tab_page > 0u32 { st.rs.tab_page -= 1u32 }
+                lb_play_click()
+                return true
+            }
+            .TabPageNext => {
+                st.rs.tab_page += 1u32
+                lb_play_click()
+                return true
+            }
+            .Tab { idx } => {
+                st.rs.tab = idx
+                st.rs.page = 0u32
+                st.rs.tag_page = 0u32
+                lb_play_click()
+                return true
+            }
+            .CatPrev => {
+                let n: u32 = st.rs.tabs.len().to_u32()
+                if n > 1u32 {
+                    st.rs.tab = if st.rs.tab == 0u32 { n - 1u32 } else { st.rs.tab - 1u32 }
+                    st.rs.page = 0u32
+                    st.rs.tab_page = st.rs.tab / 6u32
+                    lb_play_click()
+                }
+                return true
+            }
+            .CatNext => {
+                let n: u32 = st.rs.tabs.len().to_u32()
+                if n > 1u32 {
+                    st.rs.tab = (st.rs.tab + 1u32) % n
+                    st.rs.page = 0u32
+                    st.rs.tab_page = st.rs.tab / 6u32
+                    lb_play_click()
+                }
+                return true
+            }
+            .PagePrev => {
+                if st.rs.page_count > 1u32 {
+                    st.rs.page = if st.rs.page == 0u32 { st.rs.page_count - 1u32 } else { st.rs.page - 1u32 }
+                    lb_play_click()
+                }
+                return true
+            }
+            .PageNext => {
+                if st.rs.page_count > 1u32 {
+                    st.rs.page = (st.rs.page + 1u32) % st.rs.page_count
+                    lb_play_click()
+                }
+                return true
+            }
+            .TagPrev => {
+                if st.rs.tag_page > 0u32 { st.rs.tag_page -= 1u32 }
+                lb_play_click()
+                return true
+            }
+            .TagNext => {
+                st.rs.tag_page += 1u32
+                lb_play_click()
+                return true
+            }
+            .Back => {
+                lb_nav_back(mut st)
+                lb_play_click()
+                return true
+            }
+            .FillBtn { recipe_idx, can_craft, too_small: _ } => {
+                if can_craft && button == 0i32 {
+                    let want_max: bool = (mods & marrow.MOD_SHIFT) != 0u8
+                    let dest: CraftDest = if (mods & marrow.MOD_CTRL) != 0u8 { .Inventory } else { .None }
+                    let _ = lb_trigger_fill(mut st, recipe_idx, want_max, dest)
+                }
+                return true
+            }
+            .TreeBtn { recipe_idx } => {
+                if bom_set_goal(mut st.bom, st.cat, st.rx, recipe_idx, 1i64, st.inv_counts) {
+                    st.save_dirty = true
+                    let _ = lb_navigate(mut st, NavEntry { kind: .BoM, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                    lb_play_click()
+                }
+                return true
+            }
+            .DefaultBtn { recipe_idx, is_default: _ } => {
+                let _ = bom_toggle_default(mut st.bom, mut st.persist, st.cat, st.rx, recipe_idx)
+                bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+                st.save_dirty = true
+                lb_flush_save(mut st)
+                lb_play_click()
+                return true
+            }
+            .ResolvePick { entry_idx } => {
+                if st.rs.resolve_tag != 0u64 {
+                    bom_set_tag_resolution(mut st.bom, mut st.persist, st.cat, st.rs.resolve_tag, entry_idx)
+                    bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+                    st.save_dirty = true
+                    lb_flush_save(mut st)
+                    lb_nav_back(mut st)
+                    lb_play_click()
+                }
+                return true
+            }
+            .Workstation { cat_idx, entry_idx } => {
+                if button == 0i32 {
+                    let ch: u64 = st.rx.categories[cat_idx.to_u64()].id_hash
+                    let _ = lb_navigate(mut st, NavEntry { kind: .Category, target_hash: ch, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                } else if button == 1i32 && entry_idx.to_u64() < st.cat.entries.len() {
+                    let _ = lb_navigate(mut st, NavEntry { kind: .RecipesFor, target_hash: st.cat.entries[entry_idx.to_u64()].hash, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                }
+                lb_play_click()
+                return true
+            }
+            .Slot { entry_idx, tag_hash, fluid_mb: _, recipe_idx, is_output, rem_entry: _, chance_bps: _, catalyst: _ } => {
+                if is_output && bind_matches_mouse(st.cfg.binds[BIND_DEFAULT_STACK], button, mods) {
+                    let _ = bom_toggle_default(mut st.bom, mut st.persist, st.cat, st.rx, recipe_idx)
+                    bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)
+                    st.save_dirty = true
+                    lb_play_click()
+                    return true
+                }
+                if tag_hash != 0u64 && button == 0i32 && (mods & marrow.MOD_SHIFT) != 0u8 {
+                    let _ = lb_navigate(mut st, NavEntry { kind: .TagView, target_hash: tag_hash, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                    return true
+                }
+                if entry_idx.to_u64() < st.cat.entries.len() {
+                    let eh: u64 = st.cat.entries[entry_idx.to_u64()].hash
+                    if bind_matches_mouse(st.cfg.binds[BIND_VIEW_RECIPES], button, mods) {
+                        let _ = lb_navigate(mut st, NavEntry { kind: .RecipesFor, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                    } else if bind_matches_mouse(st.cfg.binds[BIND_VIEW_USES], button, mods) {
+                        let _ = lb_navigate(mut st, NavEntry { kind: .UsesFor, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                    }
+                }
+                return true
+            }
+            .None => {}
+        }
+    }
+
+    // Sidebar / search / corner button hits.
+    let chit: SidebarHit = hit_test_chrome(st.cfg, st.chrome, st.cat, st.rx, st.bom, st.filtered.view_of(), st.craftables.view_of(), st.persist, mx, my)
+    match chit {
+        .EmiButton => {
+            if (mods & marrow.MOD_SHIFT) != 0u8 {
+                st.cfg.cheat_mode = if st.cfg.cheat_mode == .True { .False } else { .True }
+                st.save_dirty = true
+                lb_flush_save(mut st)
+            } else {
+                lb_ensure_screen_for_mode(mut st, .Config, false)
+            }
+            lb_play_click()
+            return true
+        }
+        .TreeButton => {
+            let _ = lb_navigate(mut st, NavEntry { kind: .BoM, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+            lb_play_click()
+            return true
+        }
+        .SearchBar => {
+            if button == 1i32 {
+                st.search_text = ""
+                st.search_dirty = true
+                st.want_focus_search = true
+                st.save_dirty = true
+                return true
+            }
+            let now: u64 = lb_now_ms()
+            if dbl || (now > st.last_search_click_ms && now - st.last_search_click_ms < 320u64) {
+                st.highlight_mode = !st.highlight_mode
+                st.last_search_click_ms = 0u64
+            } else {
+                st.last_search_click_ms = now
+            }
+            st.want_focus_search = true
+            return true
+        }
+        .PrevPage { side } => {
+            let su: u64 = side.to_u64()
+            let tp: u32 = st.chrome.bars[su].total_pages
+            if tp > 1u32 {
+                st.chrome.bars[su].page = if st.chrome.bars[su].page == 0u32 { tp - 1u32 } else { st.chrome.bars[su].page - 1u32 }
+                lb_play_click()
+            }
+            return true
+        }
+        .NextPage { side } => {
+            let su: u64 = side.to_u64()
+            let tp: u32 = st.chrome.bars[su].total_pages
+            if tp > 1u32 {
+                st.chrome.bars[su].page = (st.chrome.bars[su].page + 1u32) % tp
+                lb_play_click()
+            }
+            return true
+        }
+        .CycleType { side } => {
+            let su: u64 = side.to_u64()
+            let plen: u32 = if su == 0u64 { st.cfg.left.pages.len().to_u32() }
+                else if su == 1u64 { st.cfg.right.pages.len().to_u32() }
+                else if su == 2u64 { st.cfg.top.pages.len().to_u32() }
+                else { st.cfg.bottom.pages.len().to_u32() }
+            if plen > 1u32 {
+                st.chrome.bars[su].page_type_idx = (st.chrome.bars[su].page_type_idx + 1u32) % plen
+                st.chrome.bars[su].page = 0u32
+                lb_play_click()
+            }
+            return true
+        }
+        .ChessSq { sq } => {
+            if chess_click_square(mut st.chess, sq) is .Some(mv) {
+                lb_play_click()
+                if st.chess.opponent_id != 0u32 {
+                    let p: Vec<u8> = encode_chess_pkt(false, ChessPkt { kind: 2u8, peer_id: st.chess.opponent_id, from: mv.from, to: mv.to, promo: mv.promo })
+                    let _ = marrow.Net.send_server(marrow.channel_hash(CHAN_C2S), p.view_of())
+                }
+            }
+            return true
+        }
+        .Slot { side: _, kind, list_idx, entry_idx, recipe_idx, is_synth } => {
+            // Delete carried cursor stack when clicking over Index in cheat mode.
+            if kind == .Index && st.carried.count > 0i32
+                && is_cheat_active(st.cfg, st.is_creative, st.server_can_cheat)
+                && bind_matches_mouse(st.cfg.binds[BIND_DELETE_CURSOR_STACK], button, mods) {
+                let pkt: Vec<u8> = encode_create_item_c2s(CREATE_MODE_CURSOR, 0u16, "", "")
+                let _ = marrow.Net.send_server(marrow.channel_hash(CHAN_C2S), pkt.view_of())
+                return true
+            }
+            // Edit mode hide/unhide.
+            if st.cfg.edit_mode && kind == .Index {
+                if bind_matches_mouse(st.cfg.binds[BIND_HIDE_STACK_BY_ID], button, mods) {
+                    lb_toggle_hide(mut st, entry_idx, true)
+                    return true
+                }
+                if bind_matches_mouse(st.cfg.binds[BIND_HIDE_STACK], button, mods) {
+                    lb_toggle_hide(mut st, entry_idx, false)
+                    return true
+                }
+            }
+            // Cheat-mode item spawn (strictly gated on client AND server!).
+            if is_cheat_active(st.cfg, st.is_creative, st.server_can_cheat) && kind == .Index {
+                if bind_matches_mouse(st.cfg.binds[BIND_CHEAT_STACK_TO_INV], button, mods) {
+                    let _ = lb_send_cheat(st, entry_idx, true, false)
+                    return true
+                }
+                if bind_matches_mouse(st.cfg.binds[BIND_CHEAT_ONE_TO_INV], button, mods) {
+                    let _ = lb_send_cheat(st, entry_idx, false, false)
+                    return true
+                }
+                if bind_matches_mouse(st.cfg.binds[BIND_CHEAT_ONE_TO_CURSOR], button, mods) {
+                    let _ = lb_send_cheat(st, entry_idx, false, true)
+                    return true
+                }
+                if bind_matches_mouse(st.cfg.binds[BIND_CHEAT_STACK_TO_CURSOR], button, mods) {
+                    let _ = lb_send_cheat(st, entry_idx, true, true)
+                    return true
+                }
+            }
+            // Craftables / pinned recipe favorites / craft history quick-craft.
+            if recipe_idx != NONE_U32 && (kind == .Craftables || kind == .Favorites || kind == .CraftHistory) {
+                if bind_matches_mouse(st.cfg.binds[BIND_CRAFT_ALL_TO_INV], button, mods) {
+                    if lb_trigger_fill(mut st, recipe_idx, true, .Inventory) { return true }
+                } else if bind_matches_mouse(st.cfg.binds[BIND_CRAFT_ONE_TO_INV], button, mods) {
+                    if lb_trigger_fill(mut st, recipe_idx, false, .Inventory) { return true }
+                } else if bind_matches_mouse(st.cfg.binds[BIND_CRAFT_ONE_TO_CURSOR], button, mods) {
+                    if lb_trigger_fill(mut st, recipe_idx, false, .Cursor) { return true }
+                } else if bind_matches_mouse(st.cfg.binds[BIND_CRAFT_ALL], button, mods) {
+                    if lb_trigger_fill(mut st, recipe_idx, true, .None) { return true }
+                } else if bind_matches_mouse(st.cfg.binds[BIND_CRAFT_ONE], button, mods) {
+                    if lb_trigger_fill(mut st, recipe_idx, false, .None) { return true }
+                }
+            }
+            // Start drag-reorder on non-synthetic favorites.
+            if kind == .Favorites && !is_synth && button == 0i32 && mods == 0u8 {
+                let fi: i32 = list_idx.to_i32() - st.bom.synth_favs.len().to_i32()
+                if fi >= 0i32 {
+                    st.drag_fav_idx = fi
+                    st.drag_fav_moved = false
+                    st.drag_start_x = mx
+                    st.drag_start_y = my
+                }
+            }
+            // View recipes / uses.
+            if entry_idx.to_u64() < st.cat.entries.len() {
+                let eh: u64 = st.cat.entries[entry_idx.to_u64()].hash
+                if bind_matches_mouse(st.cfg.binds[BIND_VIEW_RECIPES], button, mods) {
+                    let _ = lb_navigate(mut st, NavEntry { kind: .RecipesFor, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                } else if bind_matches_mouse(st.cfg.binds[BIND_VIEW_USES], button, mods) {
+                    let _ = lb_navigate(mut st, NavEntry { kind: .UsesFor, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+                }
+            }
+            return true
+        }
+        .Backdrop { side: _ } => {
+            if st.search_focused {
+                marrow.Ui.set_focus(0u64)
+                st.search_focused = false
+            }
+            return true
+        }
+        .None => {}
+    }
+    // Clicking outside search bar blurs it.
+    if st.search_focused {
+        marrow.Ui.set_focus(0u64)
+        st.search_focused = false
+    }
+    // While `RecipeScreen` is open, swallow all clicks so the underlying container never receives them.
+    if st.mode == .Recipe { return true }
+    false
+}
+
+priv fn lb_bom_step_batch(mut st: ClientState, delta: i64) {
+    if st.bom.tree is .Some(t) {
+        let nb: i64 = clamp_i64(t.batches + delta, 1i64, MAX_BOM_BATCHES)
+        if nb != t.batches {
+            let ri: u32 = t.goal_recipe
+            let ox: f32 = st.bom.off_x
+            let oy: f32 = st.bom.off_y
+            let _ = bom_set_goal(mut st.bom, st.cat, st.rx, ri, nb, st.inv_counts)
+            st.bom.off_x = ox
+            st.bom.off_y = oy
+            st.save_dirty = true
+        }
+    }
+}
+
+priv fn lb_handle_scroll(mut st: ClientState, mx: i32, my: i32, dy: f64, mods: u8) -> bool needs { marrow.Ui } {
+    if dy == 0.0f64 { return false }
+    let dir: i32 = if dy > 0.0f64 { -1i32 } else { 1i32 }
+    let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
+    let vw: i32 = vwf.to_i32()
+    let vh: i32 = vhf.to_i32()
+    if st.mode == .Config {
+        st.cs.scroll = clamp_i32(st.cs.scroll + dir * 24i32, 0i32, st.cs.max_scroll)
+        return true
+    }
+    if st.mode == .Presets { return true }
+    if st.mode == .BoM {
+        if bom_hit_test(st.bom, vw, vh, mx, my) == .BatchBadge {
+            let step: i64 = if (mods & marrow.MOD_SHIFT) != 0u8 { 16i64 } else { 1i64 }
+            lb_bom_step_batch(mut st, if dy > 0.0f64 { step } else { -step })
+        } else {
+            let dz: i32 = if dy > 0.0f64 { 1i32 } else { -1i32 }
+            st.bom.zoom = clamp_i32(st.bom.zoom + dz, -3i32, 4i32)
+        }
+        return true
+    }
+    if st.mode == .Recipe && irect_contains(st.rs.panel, mx, my) {
+        if st.rs.page_count > 1u32 {
+            let pc: i32 = st.rs.page_count.to_i32()
+            st.rs.page = ((st.rs.page.to_i32() + dir + pc) % pc).to_u32()
+        }
+        return true
+    }
+    if st.cfg.enabled {
+        for si in 0u64..4u64 {
+            let rt: SidebarRuntime = st.chrome.bars[si]
+            if rt.visible && irect_contains(rt.outer, mx, my) && rt.total_pages > 1u32 {
+                let tp: i32 = rt.total_pages.to_i32()
+                st.chrome.bars[si].page = ((rt.page.to_i32() + dir + tp) % tp).to_u32()
+                return true
+            }
+        }
+    }
+    st.mode == .Recipe
+}
+
+// ============================================================================
+// Server-side cheat-give & EMID helpers
+// ============================================================================
+
+/// Returns `true` when `player_id` is authorized to cheat in items (Creative or op >= 2).
+pub fn server_player_can_cheat(player_id: u32) -> bool needs { marrow.WorldRead } {
+    if player_id == 0u32 { return false }
+    if marrow.WorldRead.player_perm_level(player_id) >= 2u8 { return true }
+    if marrow.WorldRead.player_vitals(player_id) is .Some(v) {
+        if v.game_mode == marrow.GAME_MODE_CREATIVE { return true }
+    }
+    false
+}
+
+/// Validates and executes a `CreateItemReq` on the server (strictly gated on Creative or op >= 2).
+pub fn server_apply_create_item(mut srv: ServerState, player_id: u32, req: CreateItemReq) -> bool
+    needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite }
+{
+    if !server_player_can_cheat(player_id) {
+        marrow.Core.log(.Warn, "EMI denied CreateItem from unauthorized player=$player_id")
+        return false
+    }
+    // Rate limit: max 32 cheat requests per 20-tick window per player.
+    let win: u64 = srv.ticks / 20u64
+    let (pw, pc): (u64, u32) = srv.cheat_rate.lookup(player_id) ?? (win, 0u32)
+    let nc: u32 = if pw == win { pc + 1u32 } else { 1u32 }
+    if nc > 32u32 { return false }
+    srv.cheat_rate.insert(player_id, (win, nc))
+
+    if req.item_id.is_empty() {
+        if req.mode == CREATE_MODE_CURSOR {
+            return marrow.WorldWrite.set_carried(player_id, marrow.stack_handle_empty())
+        }
+        return false
+    }
+    let ih: u64 = prim.id_hash_full(req.item_id)
+    let max_s: u16 = if !srv.item_max_stack.is_empty() {
+        let .Some(ms) = srv.item_max_stack.lookup(ih) else { return false }
+        ms
+    } else { 64u16 }
+    let cnt: i64 = clamp_i64(req.count.to_i64(), 1i64, max_s.to_i64())
+    let meta_id: u32 = 0u32
+    if !req.snbt.is_empty() {
+        if !is_safe_subtype_snbt(req.snbt) { return false }
+        meta_id = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS, req.snbt)
+        if meta_id == marrow.META_ID_INVALID { return false }
+    }
+    let stack: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(ih)
+        amount: cnt
+        aux_val: meta_id.to_u64()
+    }
+    if req.mode == CREATE_MODE_CURSOR {
+        return marrow.WorldWrite.set_carried(player_id, stack)
+    }
+    // Insert into player inventory (0..35): merge into matching plain stack first, else first empty slot.
+    let rem: i64 = cnt
+    if meta_id == 0u32 {
+        for s in 0u16..36u16 {
+            if rem <= 0i64 { break }
+            let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+            if cur.key.bits == ih && cur.aux_val == 0u64 && cur.amount > 0i64 && cur.amount < max_s.to_i64() {
+                let room: i64 = max_s.to_i64() - cur.amount
+                let add: i64 = if rem < room { rem } else { room }
+                if marrow.WorldWrite.set_player_slot(player_id, s, marrow.StackHandle { key: resource.key_from_bits(ih), amount: cur.amount + add, aux_val: 0u64 }) {
+                    rem -= add
+                }
+            }
+        }
+    }
+    for s in 0u16..36u16 {
+        if rem <= 0i64 { break }
+        let cur: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, s)
+        if cur.key.bits == 0u64 || cur.amount <= 0i64 {
+            let add: i64 = if rem < max_s.to_i64() { rem } else { max_s.to_i64() }
+            if marrow.WorldWrite.set_player_slot(player_id, s, marrow.StackHandle { key: resource.key_from_bits(ih), amount: add, aux_val: meta_id.to_u64() }) {
+                rem -= add
+            }
+        }
+    }
+    rem < cnt
+}
+
+priv fn lb_srv_queue_emid(mut srv: ServerState, pid: u32) {
+    if srv.emid.is_empty() || pid == 0u32 { return }
+    for i in 0u64..srv.sends.len() {
+        if srv.sends[i].player_id == pid {
+            srv.sends[i] = PendingEmidSend { player_id: pid, next_chunk: 0u16, rev: srv.emid_rev }
+            return
+        }
+    }
+    srv.sends.push(PendingEmidSend { player_id: pid, next_chunk: 0u16, rev: srv.emid_rev })
+}
+
+priv fn lb_srv_sync_vcat(mut srv: ServerState) needs { marrow.Core } {
+    let vh: str = marrow.Core.cfg_get_str(CFG_VCAT_HEX, "")
+    if vh.is_empty() { return }
+    let sig: u64 = prim.id_hash_full(vh)
+    if sig == srv.vcat_sig { return }
+    let .Some(raw) = decode_hex(vh) else { return }
+    let tmp: EmiCatalog = catalog_new()
+    let _ = catalog_load_vcat(mut tmp, raw.view_of())
+    srv.item_max_stack = Map.new<u64, u16>()
+    for i in 0u64..tmp.entries.len() {
+        if tmp.entries[i].kind == .Item {
+            srv.item_max_stack.insert(tmp.entries[i].base_hash, tmp.entries[i].max_stack)
+        }
+    }
+    srv.vcat_sig = sig
+}
+
+// ============================================================================
+// Marrow Hook Entrypoints
+// ============================================================================
+
+/// Initializes EMI shared coordination state (client/server domains initialize lazily on their own hooks).
+pub fn on_init() needs { marrow.Core } {
+    if lb_claim_shared() is .Some(lease) {
+        marrow.state_release<std.Box<SharedState>>(move lease)
+    }
+}
+
+/// Drops EMI shared state cleanly on shutdown (client state is flushed immediately on every mutation and tick).
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop<std.Box<SharedState>>()
+}
+
+/// Marks the server `EMID` snapshot dirty and bumps `SharedState.world_seq` on world load.
+pub fn on_world_load() needs { marrow.Core } {
+    if lb_claim_shared() is .Some(lease) {
+        let sl: [SharedState] = std.Box.view_of_mut<SharedState>(mut lease.value)
+        sl[0u64].world_seq += 1u64
+        marrow.state_release<std.Box<SharedState>>(move lease)
+    }
+    if lb_claim_server() is .Some(lease) {
+        defer marrow.state_release<std.Box<ServerState>>(move lease)
+        let sl: [ServerState] = std.Box.view_of_mut<ServerState>(mut lease.value)
+        sl[0u64].emid_dirty = true
+        sl[0u64].sends.clear()
+        sl[0u64].last_cheat = Map.new<u32, bool>()
+    }
+}
+
+/// Server-domain world-save hook (client config/favorites are persisted on the client domain immediately on change).
+pub fn on_world_save() needs { marrow.Core } {
+    if marrow.state_try_claim_server<std.Box<ServerState>>() is .Ready { lease } {
+        marrow.state_release<std.Box<ServerState>>(move lease)
+    }
+}
+
+/// Bumps `SharedState.reload_seq` so both client and server domains reload cleanly on their own ticks.
+pub fn on_config_reload() needs { marrow.Core } {
+    if lb_claim_shared() is .Some(lease) {
+        let sl: [SharedState] = std.Box.view_of_mut<SharedState>(mut lease.value)
+        sl[0u64].reload_seq += 1u64
+        marrow.state_release<std.Box<SharedState>>(move lease)
+    }
+}
+
+/// Sends `PKT_PING_S2C` and queues the `EMID` datapack snapshot when a player joins.
+pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pid: u32 = ev.player_id
+    if pid == 0u32 { return }
+    let .Some(lease) = lb_claim_server() else { return }
+    defer marrow.state_release<std.Box<ServerState>>(move lease)
+    let sl: [ServerState] = std.Box.view_of_mut<ServerState>(mut lease.value)
+    let cc: bool = server_player_can_cheat(pid)
+    sl[0u64].last_cheat.insert(pid, cc)
+    let ping: Vec<u8> = encode_ping_s2c(cc, sl[0u64].emid_rev)
+    let _ = marrow.Net.send_player(pid, marrow.channel_hash(CHAN_S2C), ping.view_of())
+    lb_srv_queue_emid(mut sl[0u64], pid)
+}
+
+/// Cleans up per-player server tracking when a player leaves.
+pub fn on_player_leave() needs { marrow.Core } {
+    let pid: u32 = marrow.Core.event_context().player_id
+    let .Ready { lease } = marrow.state_try_claim_server<std.Box<ServerState>>() else { return }
+    defer marrow.state_release<std.Box<ServerState>>(move lease)
+    let sl: [ServerState] = std.Box.view_of_mut<ServerState>(mut lease.value)
+    let _ = sl[0u64].cheat_rate.remove(pid)
+    let _ = sl[0u64].last_cheat.remove(pid)
+    let kept: Vec<PendingEmidSend> = Vec.new<PendingEmidSend>()
+    for i in 0u64..sl[0u64].sends.len() {
+        if sl[0u64].sends[i].player_id != pid { kept.push(sl[0u64].sends[i]) }
+    }
+    sl[0u64].sends = move kept
+}
+
+/// Builds/refreshes the server `EMID` snapshot, streams paced chunks, and syncs `can_cheat`.
+pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = lb_claim_server() else { return }
+    defer marrow.state_release<std.Box<ServerState>>(move lease)
+    let sl: [ServerState] = std.Box.view_of_mut<ServerState>(mut lease.value)
+    sl[0u64].ticks += 1u64
+    if marrow.state_try_claim<std.Box<SharedState>>() is .Ready { lease: sh_l } {
+        let sh: [SharedState] = std.Box.view_of_mut<SharedState>(mut sh_l.value)
+        sh[0u64].has_server = true
+        if sh[0u64].reload_seq != sl[0u64].seen_reload_seq {
+            sl[0u64].seen_reload_seq = sh[0u64].reload_seq
+            sl[0u64].emid_dirty = true
+        }
+        marrow.state_release<std.Box<SharedState>>(move sh_l)
+    }
+    let rev: u64 = marrow.Data.data_revision()
+    if rev > 0u64 && (sl[0u64].emid_dirty || rev != sl[0u64].emid_rev) {
+        let blob: Vec<u8> = emid_build_server_snapshot()
+        if blob.len() > 8u64 {
+            sl[0u64].emid_hash = std.hash.xxh64(blob.view_of(), 0u64)
+            sl[0u64].emid = move blob
+            sl[0u64].emid_rev = rev
+            sl[0u64].emid_dirty = false
+            marrow.Core.log(.Info, "EMI server built EMID rev=$rev (${sl[0u64].emid.len()} B)")
+            let pids: [u32; 64] = [0u32; 64]
+            let pn: u32 = marrow.WorldRead.player_list(mut pids)
+            for i in 0u32..pn { lb_srv_queue_emid(mut sl[0u64], pids[i.to_u64()]) }
+        }
+    }
+    if (sl[0u64].ticks % 20u64) == 1u64 {
+        lb_srv_sync_vcat(mut sl[0u64])
+        let pids: [u32; 64] = [0u32; 64]
+        let pn: u32 = marrow.WorldRead.player_list(mut pids)
+        for i in 0u32..pn {
+            let pid: u32 = pids[i.to_u64()]
+            let cc: bool = server_player_can_cheat(pid)
+            let prev: Option<bool> = sl[0u64].last_cheat.lookup(pid)
+            if prev != .Some(cc) {
+                sl[0u64].last_cheat.insert(pid, cc)
+                let ping: Vec<u8> = encode_ping_s2c(cc, sl[0u64].emid_rev)
+                let _ = marrow.Net.send_player(pid, marrow.channel_hash(CHAN_S2C), ping.view_of())
+            }
+        }
+    }
+    // Stream up to 8 chunks (96 KiB) per player per tick.
+    if !sl[0u64].sends.is_empty() && !sl[0u64].emid.is_empty() {
+        let tlen: u64 = sl[0u64].emid.len()
+        let ccount: u16 = ((tlen + EMID_CHUNK_BYTES - 1u64) / EMID_CHUNK_BYTES).to_u16()
+        let chan: u64 = marrow.channel_hash(CHAN_S2C)
+        let kept: Vec<PendingEmidSend> = Vec.new<PendingEmidSend>()
+        for i in 0u64..sl[0u64].sends.len() {
+            let ps: PendingEmidSend = sl[0u64].sends[i]
+            if ps.rev != sl[0u64].emid_rev { continue }
+            let sent: u32 = 0u32
+            while ps.next_chunk < ccount && sent < 8u32 {
+                let off: u64 = ps.next_chunk.to_u64() * EMID_CHUNK_BYTES
+                let end: u64 = if off + EMID_CHUNK_BYTES <= tlen { off + EMID_CHUNK_BYTES } else { tlen }
+                let hdr: DataChunkHdr = DataChunkHdr {
+                    rev: sl[0u64].emid_rev, checksum: sl[0u64].emid_hash,
+                    total_len: tlen.to_u32(), chunk_idx: ps.next_chunk, chunk_count: ccount,
+                }
+                let pkt: Vec<u8> = encode_data_chunk_s2c(hdr, sl[0u64].emid.view_of()[off..end])
+                if !marrow.Net.send_player(ps.player_id, chan, pkt.view_of()) { break }
+                ps.next_chunk += 1u16
+                sent += 1u32
+            }
+            if ps.next_chunk < ccount { kept.push(ps) }
+        }
+        sl[0u64].sends = move kept
+    }
+}
+
+/// Handles server-side `/emi` Brigadier commands with strict permission checks.
+pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let txt: str = marrow.Core.command_text()
+    let cmd: EmiServerCmd = parse_emi_command(txt)
+    if cmd is .Ignore { return }
+    let pid: u32 = marrow.Core.event_context().player_id
+    let perm: u8 = if pid == 0u32 { 4u8 } else { marrow.WorldRead.player_perm_level(pid) }
+    let chan: u64 = marrow.channel_hash(CHAN_S2C)
+    match cmd {
+        .Ignore => {}
+        .Config => {
+            if pid != 0u32 {
+                let p: Vec<u8> = encode_command_s2c(CMD_OPEN_CONFIG, 0i64, "")
+                let _ = marrow.Net.send_player(pid, chan, p.view_of())
+            }
+        }
+        .Reload => {
+            if perm < 2u8 {
+                if pid != 0u32 { let _ = marrow.Net.send_system_message(pid, 0u8, "[EMI] Requires permission level 2.") }
+                return
+            }
+            if lb_claim_server() is .Some(lease) {
+                defer marrow.state_release<std.Box<ServerState>>(move lease)
+                let sl: [ServerState] = std.Box.view_of_mut<ServerState>(mut lease.value)
+                sl[0u64].emid_dirty = true
+            }
+            if pid != 0u32 {
+                let p: Vec<u8> = encode_command_s2c(CMD_RELOAD, 0i64, "")
+                let _ = marrow.Net.send_player(pid, chan, p.view_of())
+            }
+        }
+        .ViewRecipe { id } => {
+            if perm < 2u8 || pid == 0u32 { return }
+            let p: Vec<u8> = encode_command_s2c(CMD_VIEW_RECIPE, 0i64, id)
+            let _ = marrow.Net.send_player(pid, chan, p.view_of())
+        }
+        .ViewTree => {
+            if perm < 2u8 || pid == 0u32 { return }
+            let p: Vec<u8> = encode_command_s2c(CMD_VIEW_TREE, 0i64, "")
+            let _ = marrow.Net.send_player(pid, chan, p.view_of())
+        }
+        .TreeGoal { id } => {
+            if perm < 2u8 || pid == 0u32 { return }
+            let p: Vec<u8> = encode_command_s2c(CMD_TREE_GOAL, 0i64, id)
+            let _ = marrow.Net.send_player(pid, chan, p.view_of())
+        }
+        .TreeResolution { id } => {
+            if perm < 2u8 || pid == 0u32 { return }
+            let p: Vec<u8> = encode_command_s2c(CMD_TREE_RESOLUTION, 0i64, id)
+            let _ = marrow.Net.send_player(pid, chan, p.view_of())
+        }
+        .TreeBatch { count } => {
+            if perm < 2u8 || pid == 0u32 { return }
+            let p: Vec<u8> = encode_command_s2c(CMD_TREE_BATCH, count, "")
+            let _ = marrow.Net.send_player(pid, chan, p.view_of())
+        }
+        .Give { id, count } => {
+            if perm < 2u8 || pid == 0u32 {
+                if pid != 0u32 { let _ = marrow.Net.send_system_message(pid, 0u8, "[EMI] Requires permission level 2.") }
+                return
+            }
+            if lb_claim_server() is .Some(lease) {
+                defer marrow.state_release<std.Box<ServerState>>(move lease)
+                let sl: [ServerState] = std.Box.view_of_mut<ServerState>(mut lease.value)
+                lb_srv_sync_vcat(mut sl[0u64])
+                let ok: bool = server_apply_create_item(mut sl[0u64], pid, CreateItemReq { mode: CREATE_MODE_INVENTORY, count: count, item_id: id.clone(), snbt: "" })
+                let msg: str = if ok { "[EMI] Gave $count x $id" } else { "[EMI] Could not give $id" }
+                let _ = marrow.Net.send_system_message(pid, 0u8, msg)
+            }
+        }
+        .Usage => {
+            if pid != 0u32 {
+                let _ = marrow.Net.send_system_message(pid, 0u8, "[EMI] Usage: /emi [config|reload|view recipe <id>|view tree|tree goal <id>|tree resolution <id>|tree batch <n>|give <id> [n]]")
+            }
+        }
+    }
+}
+
+/// Handles client-local `/emi config` when connected to a server without EMI.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui } {
+    let txt: str = marrow.Core.command_text()
+    if parse_emi_command(txt) is .Config {
+        if lb_claim_client() is .Some(lease) {
+            defer marrow.state_release<std.Box<ClientState>>(move lease)
+            let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+            lb_ensure_screen_for_mode(mut sl[0u64], .Config, false)
+            marrow.Core.cancel_event()
+        }
+    }
+}
+
+/// Drains and validates `emi:c2s` packets on the server.
+pub fn on_net_c2s() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(lease) = lb_claim_server() else { return }
+    defer marrow.state_release<std.Box<ServerState>>(move lease)
+    let sl: [ServerState] = std.Box.view_of_mut<ServerState>(mut lease.value)
+    let chan: u64 = marrow.channel_hash(CHAN_C2S)
+    let s2c: u64 = marrow.channel_hash(CHAN_S2C)
+    for _ in 0u32..64u32 {
+        let .Some((sender, len)) = marrow.Net.recv(chan, mut sl[0u64].recv_buf.items.slice_mut(0u64, NET_MAX_PKT_BYTES)) else { break }
+        if sender == 0u32 || len.to_u64() > NET_MAX_PKT_BYTES { continue }
+        let raw: [u8] = sl[0u64].recv_buf.view_of()[0u64..len.to_u64()]
+        let .Some(op) = net_peek_op(raw) else { continue }
+        if op == PKT_CREATE_ITEM_C2S {
+            if decode_create_item_c2s(raw) is .Some(req) {
+                lb_srv_sync_vcat(mut sl[0u64])
+                let _ = server_apply_create_item(mut sl[0u64], sender, req)
+            }
+        } else if op == PKT_DATA_REQ_C2S {
+            if decode_data_req_c2s(raw) is .Some(known) {
+                if known != sl[0u64].emid_rev && !sl[0u64].emid.is_empty() {
+                    lb_srv_queue_emid(mut sl[0u64], sender)
+                }
+            }
+        } else if op == PKT_CHESS_C2S {
+            if decode_chess_pkt(raw, false) is .Some(cp) {
+                if cp.peer_id != 0u32 && cp.peer_id != sender {
+                    let fwd: Vec<u8> = encode_chess_pkt(true, ChessPkt { kind: cp.kind, peer_id: sender, from: cp.from, to: cp.to, promo: cp.promo })
+                    let _ = marrow.Net.send_player(cp.peer_id, s2c, fwd.view_of())
+                }
+            }
+        }
+    }
+}
+
+/// Drains `emi:s2c` packets on the client (handshake, `EMID` chunks, `/emi` commands, chess).
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Save } {
+    let .Some(lease) = lb_claim_client() else { return }
+    defer marrow.state_release<std.Box<ClientState>>(move lease)
+    let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    lb_do_net_s2c(mut sl[0u64])
+}
+
+priv fn lb_do_net_s2c(mut st: ClientState) needs { marrow.Core, marrow.Net, marrow.Ui, marrow.Save } {
+    let chan: u64 = marrow.channel_hash(CHAN_S2C)
+    let rbuf: Vec<u8> = std.mem.take<Vec<u8>>(mut st.recv_buf)
+    if rbuf.len() < NET_MAX_PKT_BYTES { rbuf = Vec.filled<u8>(NET_MAX_PKT_BYTES, 0u8) }
+    for _ in 0u32..128u32 {
+        let .Some((_, len)) = marrow.Net.recv(chan, mut rbuf.items.slice_mut(0u64, NET_MAX_PKT_BYTES)) else { break }
+        if len.to_u64() > NET_MAX_PKT_BYTES { continue }
+        let raw: [u8] = rbuf.view_of()[0u64..len.to_u64()]
+        let .Some(op) = net_peek_op(raw) else { continue }
+        if op == PKT_PING_S2C {
+            if decode_ping_s2c(raw) is .Some((cc, rev)) {
+                st.server_can_cheat = cc
+                if rev > 0u64 && rev != st.emid_rev {
+                    let req: Vec<u8> = encode_data_req_c2s(st.emid_rev)
+                    let _ = marrow.Net.send_server(marrow.channel_hash(CHAN_C2S), req.view_of())
+                }
+            }
+        } else if op == PKT_DATA_CHUNK_S2C {
+            if decode_data_chunk_hdr(raw) is .Some(hdr) {
+                let payload: [u8] = raw[30u64..raw.len()]
+                if emid_assembler_push(mut st.emid_asm, hdr, payload) is .Some(done) {
+                    st.emid_blob = move done
+                    st.emid_rev = hdr.rev
+                    st.rebuild_needed = true
+                }
+            }
+        } else if op == PKT_COMMAND_S2C {
+            if decode_command_s2c(raw) is .Some(cmd) {
+                lb_apply_command_s2c(mut st, cmd)
+            }
+        } else if op == PKT_CHESS_S2C {
+            if decode_chess_pkt(raw, true) is .Some(cp) {
+                if cp.kind == 2u8 && cp.peer_id == st.chess.opponent_id {
+                    let _ = chess_apply_move(mut st.chess, ChessMove { from: cp.from, to: cp.to, promo: cp.promo })
+                } else if cp.kind == 0u8 {
+                    st.chess = chess_new()
+                    st.chess.vs_ai = false
+                    st.chess.player_white = false
+                    st.chess.opponent_id = cp.peer_id
+                }
+            }
+        }
+    }
+    st.recv_buf = move rbuf
+}
+
+/// Client tick: hydrates catalog/recipes, requests `EMID`, steps chess AI, drains fill queue, flushes saves.
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.MenuWrite, marrow.Net, marrow.Save } {
+    let .Some(lease) = lb_claim_client() else { return }
+    defer marrow.state_release<std.Box<ClientState>>(move lease)
+    let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    lb_do_client_tick(mut sl[0u64])
+}
+
+priv fn lb_do_client_tick(mut st: ClientState) needs { marrow.Core, marrow.Ui, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.MenuWrite, marrow.Net, marrow.Save } {
+    st.ticks += 1u64
+    if !st.loaded_save { lb_load_save(mut st) }
+    lb_sync_shared_client(mut st)
+    if st.toast_ticks > 0u32 { st.toast_ticks -= 1u32 }
+    if st.pending_open_screen != 0u16 {
+        let sid: u16 = st.pending_open_screen
+        st.pending_open_screen = 0u16
+        if marrow.Ui.open_local_screen(sid) {
+            st.owns_marrow_screen = true
+        }
+    }
+    // Periodically request EMID until received.
+    if st.emid_rev == 0u64 {
+        if st.emid_req_cooldown == 0u32 {
+            let req: Vec<u8> = encode_data_req_c2s(0u64)
+            let _ = marrow.Net.send_server(marrow.channel_hash(CHAN_C2S), req.view_of())
+            st.emid_req_cooldown = 40u32
+        } else {
+            st.emid_req_cooldown -= 1u32
+        }
+    }
+    if st.rebuild_needed || st.api.dirty || (st.ticks % 20u64) == 0u64 {
+        lb_hydrate_catalog_and_recipes(mut st)
+    }
+    // Lazily bake a small batch of vanilla tooltip lines for `$tooltip` search (zero stutter).
+    if st.cat.vcat_loaded && st.cat.tooltip_cursor < st.cat.entries.len() {
+        let baked: u32 = 0u32
+        while st.cat.tooltip_cursor < st.cat.entries.len() && baked < 24u32 {
+            let ei: u64 = st.cat.tooltip_cursor
+            st.cat.tooltip_cursor += 1u64
+            if st.cat.entries[ei].tooltip_baked || st.cat.entries[ei].kind != .Item { continue }
+            let bh_tip: u64 = st.cat.entries[ei].base_hash
+            let n: i64 = marrow.Ui.item_tooltip_lines(bh_tip, 0u32, mut st.scratch.items.slice_mut(0u64, 4096u64))
+            if n >= 4i64 {
+                let raw: [u8] = st.scratch.view_of()[0u64..n.to_u64()]
+                if marrow.decode_tooltip_lines_header(raw) is .Some((cnt, _)) {
+                    let off: u64 = 4u64
+                    let acc: str = ""
+                    for li in 0u16..cnt {
+                        let .Some((sp, noff)) = marrow.decode_tooltip_line_at(raw, off) else { break }
+                        off = noff
+                        if li == 0u16 { continue }
+                        let t: str = std.text.from_utf8_slice(raw[sp.text_off..(sp.text_off + sp.text_len)]) ?? ""
+                        if !t.is_empty() {
+                            if !acc.is_empty() { acc.push(" ") }
+                            acc.push(ascii_lower(t))
+                        }
+                    }
+                    if !acc.is_empty() { st.cat.entries[ei].tooltip_lower = move acc }
+                }
+            }
+            st.cat.entries[ei].tooltip_baked = true
+            baked += 1u32
+        }
+    }
+    // Replay any pending `/emi` command or `emi.api.v1` navigation.
+    if st.rx.ready && st.pending_cmd is .Some(_) {
+        let pc: Option<CommandS2c> = std.mem.take<Option<CommandS2c>>(mut st.pending_cmd)
+        if pc is .Some(cmd) { lb_apply_command_s2c(mut st, cmd) }
+    }
+    if st.api.pending_nav_kind != 0u8 && st.rx.ready {
+        let k: u8 = st.api.pending_nav_kind
+        let id: str = std.mem.take<str>(mut st.api.pending_nav_id)
+        st.api.pending_nav_kind = 0u8
+        if k == 1u8 { let _ = lb_navigate(mut st, NavEntry { kind: .RecipesFor, target_hash: prim.id_hash_full(id), resolve_key: 0u64, tab: 0u32, page: 0u32 }, true) }
+        else if k == 2u8 { let _ = lb_navigate(mut st, NavEntry { kind: .UsesFor, target_hash: prim.id_hash_full(id), resolve_key: 0u64, tab: 0u32, page: 0u32 }, true) }
+        else if k == 3u8 {
+            if !id.is_empty() {
+                if st.rx.by_id.lookup(prim.id_hash_full(id)) is .Some(ri) {
+                    let _ = lb_bom_set_goal_st(mut st, ri, 1i64)
+                }
+            }
+            let _ = lb_navigate(mut st, NavEntry { kind: .BoM, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+        }
+    }
+    // Step chess AI.
+    if st.chess.ai_delay > 0u8 {
+        st.chess.ai_delay -= 1u8
+        if st.chess.ai_delay == 0u8 {
+            if chess_pick_ai_move(st.chess) is .Some(mv) {
+                let _ = chess_apply_move(mut st.chess, mv)
+            }
+        }
+    }
+    lb_sync_menu_and_player(mut st)
+    lb_drain_fill_queue(mut st)
+    if st.save_dirty {
+        lb_flush_save(mut st)
+    }
+}
+
+
+priv fn lb_render_recipe_st(mut st: ClientState, vw: i32, vh: i32, mx: i32, my: i32, now_ms: u64) needs { marrow.Ui } {
+    let can_back: bool = !st.nav_back.is_empty()
+    let sc: u64 = st.slot_count
+    render_recipe_screen(mut st.rs, st.cfg, st.cat, st.rx, st.bom,
+        st.handler_kind, st.shadow_slots.view_of()[0u64..sc],
+        vw, vh, mx, my, now_ms, can_back)
+}
+
+priv fn lb_render_sidebars_st(mut st: ClientState, vw: i32, vh: i32, mx: i32, my: i32, center: IRect) needs { marrow.Ui } {
+    let has_tree: bool = st.bom.tree is .Some(_)
+    compute_chrome_layout(st.cfg, vw, vh, center, has_tree, st.excls.view_of(), mut st.chrome)
+    let ca: bool = is_cheat_active(st.cfg, st.is_creative, st.server_can_cheat)
+    render_sidebars(st.cfg, mut st.chrome, st.cat, st.rx, st.bom,
+        st.filtered.view_of(), st.craftables.view_of(), st.persist, st.chess,
+        mx, my, ca, st.excls.view_of())
+}
+
+priv fn lb_render_tip_st(mut st: ClientState, mx: i32, my: i32, vw: i32, vh: i32) needs { marrow.Ui } {
+    lb_build_hover_tooltip(mut st, vw, vh, mx, my)
+    render_pending_tooltip(st.tip, st.cat, st.rx, st.cfg, mx, my, vw, vh, mut st.scratch)
+}
+
+priv fn lb_render_cfg_st(mut st: ClientState, vw: i32, vh: i32, mx: i32, my: i32) needs { marrow.Ui } {
+    render_config_screen(mut st.cs, st.cfg, vw, vh, mx, my)
+}
+
+priv fn lb_bom_set_goal_st(mut st: ClientState, ri: u32, batches: i64) -> bool {
+    bom_set_goal(mut st.bom, st.cat, st.rx, ri, batches, st.inv_counts)
+}
+
+/// Renders EMI sidebars, inventory highlight, `RecipeScreen`, and `BoMScreen` (with native
+/// `Ui.push_pose` / `Ui.item_ex`!) inside `HUD_PHASE_CONTAINER_WIDGETS`, strictly beneath
+/// vanilla carried items and tooltips.
+pub fn on_hud_phase() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else { return }
+    if ctx.phase != marrow.HUD_PHASE_CONTAINER_WIDGETS { return }
+    let .Ready { lease } = marrow.state_try_claim_client<std.Box<ClientState>>() else { return }
+    defer marrow.state_release<std.Box<ClientState>>(move lease)
+    let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    lb_sync_menu_and_player(mut sl[0u64])
+    if !sl[0u64].container_open { return }
+    if sl[0u64].mode == .Config || sl[0u64].mode == .Presets { return }
+    if !sl[0u64].cfg.enabled && sl[0u64].mode == .None { return }
+    lb_update_search(mut sl[0u64])
+    let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
+    let vw: i32 = vwf.to_i32()
+    let vh: i32 = vhf.to_i32()
+    let (mxf, myf): (f32, f32) = marrow.Input.mouse_pos()
+    let mx: i32 = mxf.to_i32()
+    let my: i32 = myf.to_i32()
+    let now_ms: u64 = lb_now_ms()
+    if sl[0u64].mode == .BoM {
+        render_bom_screen(sl[0u64].bom, sl[0u64].cat, sl[0u64].rx, vw, vh, mx, my, now_ms, true)
+        sl[0u64].drew_in_phase = true
+        return
+    }
+    if sl[0u64].mode == .None {
+        lb_render_inv_highlight(sl[0u64])
+    } else if sl[0u64].mode == .Recipe {
+        lb_render_recipe_st(mut sl[0u64], vw, vh, mx, my, now_ms)
+    }
+    let center: IRect = if sl[0u64].mode == .Recipe { recipe_screen_panel_rect(sl[0u64].cfg, vw, vh) } else { sl[0u64].menu_rect }
+    lb_collect_exclusions(mut sl[0u64], vw, vh, false)
+    lb_render_sidebars_st(mut sl[0u64], vw, vh, mx, my, center)
+    sl[0u64].drew_in_phase = true
+}
+
+/// Renders the interactive `Ui.text_edit` search bar, `ConfigScreen`, standalone `MarrowScreen`
+/// overlays, tooltips (`UiLayer.Tooltip`), and `DisabledToast`.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.MenuWrite } {
+    let .Ready { lease } = marrow.state_try_claim_client<std.Box<ClientState>>() else { return }
+    defer marrow.state_release<std.Box<ClientState>>(move lease)
+    let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    let drew_phase: bool = sl[0u64].drew_in_phase
+    sl[0u64].drew_in_phase = false
+    let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
+    let vw: i32 = vwf.to_i32()
+    let vh: i32 = vhf.to_i32()
+    if vw <= 0i32 || vh <= 0i32 { return }
+    let (mxf, myf): (f32, f32) = marrow.Input.mouse_pos()
+    let mx: i32 = mxf.to_i32()
+    let my: i32 = myf.to_i32()
+    let now_ms: u64 = lb_now_ms()
+
+    if sl[0u64].toast_ticks > 0u32 {
+        draw_disabled_toast(vw, format_bind(sl[0u64].cfg.binds[BIND_TOGGLE_VISIBILITY]))
+    }
+    lb_sync_menu_and_player(mut sl[0u64])
+    lb_drain_fill_queue(mut sl[0u64])
+
+    let active_surface: bool = sl[0u64].container_open || sl[0u64].foreign_marrow_open || sl[0u64].owns_marrow_screen || sl[0u64].mode != .None
+    if !active_surface { return }
+
+    if sl[0u64].mode == .Config {
+        lb_render_cfg_st(mut sl[0u64], vw, vh, mx, my)
+        lb_render_tip_st(mut sl[0u64], mx, my, vw, vh)
+        return
+    }
+    if sl[0u64].mode == .Presets {
+        render_presets_screen(vw, vh, mx, my)
+        return
+    }
+    if sl[0u64].mode == .BoM {
+        if !drew_phase {
+            render_bom_screen(sl[0u64].bom, sl[0u64].cat, sl[0u64].rx, vw, vh, mx, my, now_ms, false)
+        }
+        lb_render_tip_st(mut sl[0u64], mx, my, vw, vh)
+        return
+    }
+    if !sl[0u64].cfg.enabled && sl[0u64].mode == .None { return }
+
+    lb_update_search(mut sl[0u64])
+    // If not already drawn in `HUD_PHASE_CONTAINER_WIDGETS` (e.g. `MarrowScreen` or `tomsstorage`), draw here!
+    if !drew_phase {
+        if sl[0u64].mode == .Recipe {
+            lb_render_recipe_st(mut sl[0u64], vw, vh, mx, my, now_ms)
+        }
+        let center: IRect = if sl[0u64].mode == .Recipe { recipe_screen_panel_rect(sl[0u64].cfg, vw, vh) } else { sl[0u64].menu_rect }
+        lb_collect_exclusions(mut sl[0u64], vw, vh, true)
+        lb_render_sidebars_st(mut sl[0u64], vw, vh, mx, my, center)
+    } else {
+        // Still refresh `Ui.exclusions` from other mods (e.g. `clientsort`) for next frame's phase.
+        lb_collect_exclusions(mut sl[0u64], vw, vh, true)
+    }
+
+    // Search bar (`Ui.text_edit` + syntax-highlighting spans + yellow highlight-mode border).
+    let sr: IRect = sl[0u64].chrome.search
+    if sr.w > 20i32 && sr.h > 8i32 {
+        if sl[0u64].want_focus_search {
+            marrow.Ui.set_focus(prim.id_hash_full("mod:emi/$WIDGET_SEARCH_ID"))
+            sl[0u64].want_focus_search = false
+        }
+        let bcol: u32 = if sl[0u64].highlight_mode { COL_SEARCH_GOLD }
+            else if !sl[0u64].search.valid { COL_DANGER }
+            else if sl[0u64].search_focused { COL_WHITE }
+            else { 0x6E6E_74FFu32 }
+        fill_irect(sr, 0x0A0A_0CE8u32)
+        draw_border(sr.x, sr.y, sr.w, sr.h, bcol)
+        let inner: marrow.Rect = marrow.rect((sr.x + 2i32).to_f32(), (sr.y + 1i32).to_f32(), (sr.w - 4i32).to_f32(), (sr.h - 2i32).to_f32())
+        marrow.Ui.text_edit_set_spans(WIDGET_SEARCH_ID, sl[0u64].search.spans.view_of())
+        let ir: marrow.InputResult = marrow.Ui.text_edit(
+            WIDGET_SEARCH_ID, sl[0u64].search_text, "Search...", 256u32, inner,
+            marrow.EDIT_FLAG_BORDERLESS | marrow.EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT,
+        )
+        sl[0u64].search_focused = ir.focused
+        if ir.changed {
+            sl[0u64].search_text = ir.value
+            sl[0u64].search_dirty = true
+            sl[0u64].save_dirty = true
+            lb_update_search(mut sl[0u64])
+        }
+        if ir.right_clicked {
+            sl[0u64].search_text = ""
+            sl[0u64].search_dirty = true
+            sl[0u64].save_dirty = true
+            lb_update_search(mut sl[0u64])
+        }
+    }
+
+    // Dragged favorite ghost icon.
+    if sl[0u64].drag_fav_idx >= 0i32 && sl[0u64].drag_fav_moved {
+        let fi: u64 = sl[0u64].drag_fav_idx.to_u64()
+        if fi < sl[0u64].persist.favorites.len() {
+            let ei: u32 = catalog_find(sl[0u64].cat, sl[0u64].persist.favorites[fi].stack_hash)
+            marrow.Ui.push_layer(.Drag)
+            draw_entry_icon(sl[0u64].cat, ei, mx - 8i32, my - 8i32, 16i32, COL_WHITE, false)
+            marrow.Ui.pop_layer()
+        }
+    }
+
+    // Deferred tooltip in `UiLayer.Tooltip`.
+    lb_render_tip_st(mut sl[0u64], mx, my, vw, vh)
+}
+
+/// Cancellable screen mouse hook (`HOOK_SCREEN_MOUSE`).
+pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.MenuWrite, marrow.Net, marrow.Save } {
+    let .Some(ev) = marrow.Input.screen_mouse_event() else { return }
+    if (ev.flags & marrow.SCREEN_MOUSE_FLAG_CONSUMED) != 0u8 { return }
+    let .Ready { lease } = marrow.state_try_claim_client<std.Box<ClientState>>() else { return }
+    defer marrow.state_release<std.Box<ClientState>>(move lease)
+    let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    let mx: i32 = ev.x.to_i32()
+    let my: i32 = ev.y.to_i32()
+    if ev.kind == marrow.SCREEN_MOUSE_PRESS_PRE {
+        let dbl: bool = (ev.flags & marrow.SCREEN_MOUSE_FLAG_DOUBLE_CLICK) != 0u8
+        if lb_handle_mouse_press(mut sl[0u64], mx, my, ev.button, ev.mods, dbl) {
+            marrow.Core.cancel_event()
+        }
+    } else if ev.kind == marrow.SCREEN_MOUSE_RELEASE_PRE {
+        if sl[0u64].bom.dragging {
+            sl[0u64].bom.dragging = false
+            marrow.Core.cancel_event()
+            return
+        }
+        if sl[0u64].drag_fav_idx >= 0i32 {
+            let from_i: u64 = sl[0u64].drag_fav_idx.to_u64()
+            let moved: bool = sl[0u64].drag_fav_moved
+            sl[0u64].drag_fav_idx = -1i32
+            sl[0u64].drag_fav_moved = false
+            if moved {
+                match hit_test_chrome(sl[0u64].cfg, sl[0u64].chrome, sl[0u64].cat, sl[0u64].rx, sl[0u64].bom, sl[0u64].filtered.view_of(), sl[0u64].craftables.view_of(), sl[0u64].persist, mx, my) {
+                    .Slot { side: _, kind, list_idx, entry_idx: _, recipe_idx: _, is_synth } => {
+                        if kind == .Favorites && !is_synth {
+                            let to_i: i32 = list_idx.to_i32() - sl[0u64].bom.synth_favs.len().to_i32()
+                            if to_i >= 0i32 && reorder_favorite(mut sl[0u64].persist, from_i, to_i.to_u64()) {
+                                sl[0u64].save_dirty = true
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                marrow.Core.cancel_event()
+                return
+            }
+        }
+        if sl[0u64].mode != .None { marrow.Core.cancel_event() }
+    } else if ev.kind == marrow.SCREEN_MOUSE_DRAG_PRE {
+        if sl[0u64].mode == .BoM && sl[0u64].bom.dragging {
+            let sc: f32 = bom_zoom_scale(sl[0u64].bom.zoom)
+            sl[0u64].bom.off_x += (ev.x.to_f32() - sl[0u64].bom.drag_x) / sc
+            sl[0u64].bom.off_y += (ev.y.to_f32() - sl[0u64].bom.drag_y) / sc
+            sl[0u64].bom.drag_x = ev.x.to_f32()
+            sl[0u64].bom.drag_y = ev.y.to_f32()
+            sl[0u64].bom.drag_moved = true
+            marrow.Core.cancel_event()
+            return
+        }
+        if sl[0u64].drag_fav_idx >= 0i32 {
+            let dx: i32 = mx - sl[0u64].drag_start_x
+            let dy: i32 = my - sl[0u64].drag_start_y
+            if dx * dx + dy * dy >= 16i32 { sl[0u64].drag_fav_moved = true }
+            marrow.Core.cancel_event()
+            return
+        }
+        if sl[0u64].mode != .None { marrow.Core.cancel_event() }
+    } else if ev.kind == marrow.SCREEN_MOUSE_SCROLL_PRE {
+        if lb_handle_scroll(mut sl[0u64], mx, my, ev.dy, ev.mods) {
+            marrow.Core.cancel_event()
+        }
+    }
+}
+
+/// Keyboard/char input hook (`HOOK_INPUT`): keybind capture, search-bar key isolation, and all `EmiBind`s.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.MenuWrite, marrow.Net, marrow.Save } {
+    let .Some(re) = marrow.Input.raw_event() else { return }
+    let .Ready { lease } = marrow.state_try_claim_client<std.Box<ClientState>>() else { return }
+    defer marrow.state_release<std.Box<ClientState>>(move lease)
+    let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    let active: bool = sl[0u64].container_open || sl[0u64].foreign_marrow_open || sl[0u64].owns_marrow_screen || sl[0u64].mode != .None
+    if !active { return }
+
+    // Swallow typed chars from reaching vanilla container screens while EMI's search bar is focused.
+    if re.kind == marrow.RAW_INPUT_CHAR {
+        if sl[0u64].search_focused || sl[0u64].cs.search_focused || sl[0u64].mode != .None {
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+    if re.kind != marrow.RAW_INPUT_KEY { return }
+    let key: i32 = re.code
+    let mods: u8 = re.mods & 0x0Fu8
+    let is_press: bool = re.action == marrow.RAW_INPUT_ACTION_PRESS
+    let is_rep: bool = re.action == marrow.RAW_INPUT_ACTION_REPEAT
+
+    // Live keybind capture in `ConfigScreen`.
+    if sl[0u64].mode == .Config && sl[0u64].cs.capturing_bind >= 0i32 {
+        if is_press {
+            if key == marrow.KEY_LEFT_SHIFT.to_i32() || key == marrow.KEY_RIGHT_SHIFT.to_i32()
+                || key == marrow.KEY_LEFT_CONTROL.to_i32() || key == marrow.KEY_RIGHT_CONTROL.to_i32()
+                || key == marrow.KEY_LEFT_ALT.to_i32() {
+                marrow.Core.cancel_event()
+                return
+            }
+            let bi: u64 = sl[0u64].cs.capturing_bind.to_u64()
+            if bi < BIND_COUNT {
+                if key == marrow.KEY_ESCAPE.to_i32() {
+                    sl[0u64].cfg.binds[bi] = bind_empty()
+                } else if key > 0i32 {
+                    sl[0u64].cfg.binds[bi] = bind_one(mkey_kb(key.to_u32(), mods))
+                }
+                sl[0u64].save_dirty = true
+            }
+            sl[0u64].cs.capturing_bind = -1i32
+        }
+        marrow.Core.cancel_event()
+        return
+    }
+
+    // While a search box is focused, swallow all keys (so `E` and `1-9` never close/swap inventory!).
+    if sl[0u64].search_focused || sl[0u64].cs.search_focused {
+        if is_press && (key == marrow.KEY_ESCAPE.to_i32() || key == marrow.KEY_ENTER.to_i32()) {
+            marrow.Ui.set_focus(0u64)
+            sl[0u64].search_focused = false
+            sl[0u64].cs.search_focused = false
+        }
+        if key != marrow.KEY_F2.to_i32() && key != marrow.KEY_F11.to_i32() {
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+
+    if !is_press && !is_rep { return }
+
+    // Escape closes modal EMI screens cleanly (returning to underlying container screen!).
+    if is_press && key == marrow.KEY_ESCAPE.to_i32() && sl[0u64].mode != .None {
+        if sl[0u64].mode == .Presets {
+            sl[0u64].mode = .Config
+        } else if sl[0u64].mode == .Config {
+            sl[0u64].save_dirty = true
+            lb_flush_save(mut sl[0u64])
+            lb_close_overlay(mut sl[0u64])
+        } else {
+            lb_close_overlay(mut sl[0u64])
+        }
+        marrow.Core.cancel_event()
+        return
+    }
+
+    if sl[0u64].mode == .Config || sl[0u64].mode == .Presets {
+        if key != marrow.KEY_F2.to_i32() && key != marrow.KEY_F11.to_i32() {
+            marrow.Core.cancel_event()
+        }
+        return
+    }
+
+    if !is_press { return }
+
+    // Global EMI binds.
+    if bind_matches_key(sl[0u64].cfg.binds[BIND_TOGGLE_VISIBILITY], key, mods) {
+        sl[0u64].cfg.enabled = !sl[0u64].cfg.enabled
+        if !sl[0u64].cfg.enabled {
+            sl[0u64].toast_ticks = 80u32
+            if sl[0u64].mode != .None { lb_close_overlay(mut sl[0u64]) }
+        } else {
+            sl[0u64].toast_ticks = 0u32
+        }
+        sl[0u64].save_dirty = true
+        lb_flush_save(mut sl[0u64])
+        marrow.Core.cancel_event()
+        return
+    }
+    if !sl[0u64].cfg.enabled && sl[0u64].mode == .None { return }
+
+    if bind_matches_key(sl[0u64].cfg.binds[BIND_FOCUS_SEARCH], key, mods) {
+        sl[0u64].want_focus_search = true
+        marrow.Core.cancel_event()
+        return
+    }
+    if bind_matches_key(sl[0u64].cfg.binds[BIND_CLEAR_SEARCH], key, mods) {
+        sl[0u64].search_text = ""
+        sl[0u64].search_dirty = true
+        sl[0u64].save_dirty = true
+        marrow.Core.cancel_event()
+        return
+    }
+    if bind_matches_key(sl[0u64].cfg.binds[BIND_DISPLAY_ALL_RECIPES], key, mods) {
+        let _ = lb_navigate(mut sl[0u64], NavEntry { kind: .AllRecipes, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+        marrow.Core.cancel_event()
+        return
+    }
+    if bind_matches_key(sl[0u64].cfg.binds[BIND_VIEW_TREE], key, mods) {
+        let _ = lb_navigate(mut sl[0u64], NavEntry { kind: .BoM, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+        marrow.Core.cancel_event()
+        return
+    }
+    if sl[0u64].mode != .None && bind_matches_key(sl[0u64].cfg.binds[BIND_BACK], key, mods) {
+        lb_nav_back(mut sl[0u64])
+        marrow.Core.cancel_event()
+        return
+    }
+    if sl[0u64].mode != .None && bind_matches_key(sl[0u64].cfg.binds[BIND_FORWARD], key, mods) {
+        lb_nav_fwd(mut sl[0u64])
+        marrow.Core.cancel_event()
+        return
+    }
+
+    // Hovered-stack binds (R, U, A, viewStackTree, copyId).
+    let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
+    let (mxf, myf): (f32, f32) = marrow.Input.mouse_pos()
+    let (ei, th, ri, is_out): (u32, u64, u32, bool) = lb_hovered_stack(sl[0u64], mxf.to_i32(), myf.to_i32(), vwf.to_i32(), vhf.to_i32())
+    if ei != NONE_U32 && ei.to_u64() < sl[0u64].cat.entries.len() {
+        let eh: u64 = sl[0u64].cat.entries[ei.to_u64()].hash
+        let sid: str = sl[0u64].cat.entries[ei.to_u64()].id.clone()
+        if bind_matches_key(sl[0u64].cfg.binds[BIND_VIEW_RECIPES], key, mods) {
+            if th != 0u64 && (mods & marrow.MOD_SHIFT) != 0u8 {
+                let _ = lb_navigate(mut sl[0u64], NavEntry { kind: .TagView, target_hash: th, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+            } else {
+                let _ = lb_navigate(mut sl[0u64], NavEntry { kind: .RecipesFor, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+            }
+            marrow.Core.cancel_event()
+            return
+        }
+        if bind_matches_key(sl[0u64].cfg.binds[BIND_VIEW_USES], key, mods) {
+            let _ = lb_navigate(mut sl[0u64], NavEntry { kind: .UsesFor, target_hash: eh, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+            marrow.Core.cancel_event()
+            return
+        }
+        if bind_matches_key(sl[0u64].cfg.binds[BIND_FAVORITE], key, mods) {
+            let rid: str = if (is_out || sl[0u64].mode == .None) && ri != NONE_U32 && ri.to_u64() < sl[0u64].rx.recipes.len() {
+                sl[0u64].rx.recipes[ri.to_u64()].id.clone()
+            } else { "" }
+            let _ = toggle_favorite(mut sl[0u64].persist, sid, rid, 1i64)
+            sl[0u64].save_dirty = true
+            lb_flush_save(mut sl[0u64])
+            marrow.Core.cancel_event()
+            return
+        }
+        if bind_matches_key(sl[0u64].cfg.binds[BIND_VIEW_STACK_TREE], key, mods) {
+            let tri: u32 = if ri != NONE_U32 { ri } else { bom_get_recipe_for(sl[0u64].bom, sl[0u64].cat, sl[0u64].rx, ei) }
+            if tri != NONE_U32 && lb_bom_set_goal_st(mut sl[0u64], tri, 1i64) {
+                sl[0u64].save_dirty = true
+                let _ = lb_navigate(mut sl[0u64], NavEntry { kind: .BoM, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }, true)
+            }
+            marrow.Core.cancel_event()
+            return
+        }
+        if ri != NONE_U32 && ri.to_u64() < sl[0u64].rx.recipes.len() && bind_matches_key(sl[0u64].cfg.binds[BIND_COPY_RECIPE_ID], key, mods) {
+            let _ = marrow.Ui.set_clipboard(sl[0u64].rx.recipes[ri.to_u64()].id)
+            marrow.Core.cancel_event()
+            return
+        }
+    }
+    // While `RecipeScreen` or `BoMScreen` is open, `E` closes it instead of leaving a ghost, and other keys don't leak.
+    if sl[0u64].mode != .None {
+        if key == marrow.KEY_E.to_i32() && mods == 0u8 {
+            lb_close_overlay(mut sl[0u64])
+        }
+        if key != marrow.KEY_F2.to_i32() && key != marrow.KEY_F11.to_i32() {
+            marrow.Core.cancel_event()
+        }
+    }
+}
+
+/// Handles `SCREEN_EVENT_OPEN_CONFIG` (from ModMenu/Marrow) and `SCREEN_EVENT_CLOSE`.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    let .Some(lease) = lb_claim_client() else { return }
+    defer marrow.state_release<std.Box<ClientState>>(move lease)
+    let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    if !sl[0u64].loaded_save { lb_load_save(mut sl[0u64]) }
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
+        let in_world: bool = (ev.flags & marrow.SCREEN_EV_IN_WORLD) != 0u32
+        lb_ensure_screen_for_mode(mut sl[0u64], .Config, !in_world || (ev.flags & marrow.SCREEN_EV_HAS_PARENT) != 0u32)
+    } else if ev.kind == marrow.SCREEN_EVENT_CLOSE {
+        if sl[0u64].owns_marrow_screen && (!marrow.Ui.gui_screen_open() || !lb_is_our_screen_id(marrow.Ui.gui_screen_id())) {
+            sl[0u64].owns_marrow_screen = false
+            sl[0u64].mode = .None
+            sl[0u64].cs.capturing_bind = -1i32
+            lb_flush_save(mut sl[0u64])
+        }
+    }
+}
+
+/// Appends the italic blue mod name to vanilla item tooltips (and suppresses vanilla tooltips under EMI modals).
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else { return }
+    let .Ready { lease } = marrow.state_try_claim_client<std.Box<ClientState>>() else { return }
+    defer marrow.state_release<std.Box<ClientState>>(move lease)
+    let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    if sl[0u64].mode != .None && (ctx.flags & marrow.TOOLTIP_FLAG_FROM_SLOT_WIDGET) != 0u32 {
+        let _ = marrow.Ui.tooltip_suppress(marrow.TOOLTIP_SUPPRESS_ALL)
+        return
+    }
+    if !sl[0u64].cfg.enabled || !sl[0u64].cfg.append_mod_id || !sl[0u64].cfg.append_item_mod_id { return }
+    let ei: u32 = catalog_find(sl[0u64].cat, ctx.item_hash)
+    if ei != NONE_U32 {
+        let mn: str = catalog_mod_name(sl[0u64].cat, sl[0u64].cat.entries[ei.to_u64()].ns)
+        let _ = marrow.Ui.tooltip_add_line(mn, COL_MOD_BLUE, marrow.TOOLTIP_STYLE_ITALIC)
+    }
+}
+
+priv fn lb_sync_shared_client(mut st: ClientState) needs { marrow.Core, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<SharedState>>() else { return }
+    defer marrow.state_release<std.Box<SharedState>>(move lease)
+    let sh: [SharedState] = std.Box.view_of_mut<SharedState>(mut lease.value)
+    sh[0u64].has_client = true
+    if sh[0u64].world_seq != st.seen_world_seq {
+        st.seen_world_seq = sh[0u64].world_seq
+        lb_clear_transient(mut st)
+        st.rebuild_needed = true
+        st.bom_restored = false
+    }
+    if sh[0u64].reload_seq != st.seen_reload_seq {
+        st.seen_reload_seq = sh[0u64].reload_seq
+        lb_load_save(mut st)
+        st.client_data_loaded = false
+        st.rebuild_needed = true
+    }
+    if sh[0u64].api_search_set {
+        st.search_text = sh[0u64].search_mirror.clone()
+        st.search_dirty = true
+        sh[0u64].api_search_set = false
+    } else {
+        sh[0u64].search_mirror = st.search_text.clone()
+    }
+    if sh[0u64].api.pending_nav_kind != 0u8 {
+        st.api.pending_nav_kind = sh[0u64].api.pending_nav_kind
+        st.api.pending_nav_id = std.mem.take<str>(mut sh[0u64].api.pending_nav_id)
+        sh[0u64].api.pending_nav_kind = 0u8
+    }
+    if sh[0u64].api_seq != st.seen_api_seq {
+        st.seen_api_seq = sh[0u64].api_seq
+        st.api.exclusions.clear()
+        for i in 0u64..sh[0u64].api.exclusions.len() { st.api.exclusions.push(sh[0u64].api.exclusions[i]) }
+        if sh[0u64].api.dirty {
+            st.api.cats.clear()
+            for i in 0u64..sh[0u64].api.cats.len() {
+                st.api.cats.push(ApiCatSpec {
+                    owner: sh[0u64].api.cats[i].owner
+                    id: sh[0u64].api.cats[i].id.clone()
+                    title: sh[0u64].api.cats[i].title.clone()
+                    icon: sh[0u64].api.cats[i].icon.clone()
+                    order: sh[0u64].api.cats[i].order
+                })
+            }
+            st.api.workstations.clear()
+            for i in 0u64..sh[0u64].api.workstations.len() {
+                st.api.workstations.push((sh[0u64].api.workstations[i].0.clone(), sh[0u64].api.workstations[i].1.clone()))
+            }
+            st.api.recipes.clear()
+            for i in 0u64..sh[0u64].api.recipes.len() {
+                st.api.recipes.push(ApiRecipeSpec {
+                    owner: sh[0u64].api.recipes[i].owner
+                    is_info: sh[0u64].api.recipes[i].is_info
+                    json: sh[0u64].api.recipes[i].json.clone()
+                })
+            }
+            for i in 0u64..sh[0u64].api_hidden.len() { let _ = st.cat.api_hidden.insert(sh[0u64].api_hidden[i]) }
+            for i in 0u64..sh[0u64].api_aliases.len() {
+                st.cat.pending_aliases.push((sh[0u64].api_aliases[i].0.clone(), sh[0u64].api_aliases[i].1.clone()))
+            }
+            sh[0u64].api.dirty = false
+            st.api.dirty = true
+        }
+    }
+    sh[0u64].stack_count = st.cat.entries.len()
+    sh[0u64].recipe_count = st.rx.recipes.len()
+    sh[0u64].cat_count = st.rx.categories.len()
+}
+
+priv fn lb_svc_shared(mut sh: SharedState, caller_slot: u32, caller_caps: u64, op: u16, req: [u8]) -> Vec<u8> {
+    if op == API_OP_INFO {
+        let body: str = "{\"version\":1,\"stacks\":${sh.stack_count},\"recipes\":${sh.recipe_count},\"categories\":${sh.cat_count}}"
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + body.len())
+        b.push_byte(API_VERSION)
+        b.push_byte(API_OK)
+        b.push_str(body)
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    let tmp_cat: EmiCatalog = catalog_new()
+    let tmp_rx: EmiRecipeIndex = recipe_index_new()
+    let sd: bool = false
+    let resp: Vec<u8> = api_dispatch(mut sh.api, mut tmp_cat, tmp_rx, mut sh.search_mirror, mut sd, caller_slot, caller_caps, op, req)
+    if sd { sh.api_search_set = true }
+    let hv: [u64] = tmp_cat.api_hidden.items_view()
+    for i in 0u64..hv.len() { sh.api_hidden.push(hv[i]) }
+    for i in 0u64..tmp_cat.pending_aliases.len() {
+        sh.api_aliases.push((tmp_cat.pending_aliases[i].0.clone(), tmp_cat.pending_aliases[i].1.clone()))
+    }
+    if resp.len() >= 2u64 && resp[1u64] == API_OK { sh.api_seq += 1u64 }
+    resp
+}
+
+/// Cross-mod `emi.api.v1` service entrypoint (`Core.service_call`), safe from any domain.
+pub fn on_service_call(
+    caller_slot: u32,
+    caller_caps: u64,
+    service_hash: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> needs { marrow.Core } {
+    if service_hash != marrow.service_hash(API_SERVICE_ID) {
+        return [API_VERSION, API_ERR_NOT_FOUND]
+    }
+    let .Some(lease) = lb_claim_shared() else {
+        return [API_VERSION, API_ERR_DENIED]
+    }
+    defer marrow.state_release<std.Box<SharedState>>(move lease)
+    let sl: [SharedState] = std.Box.view_of_mut<SharedState>(mut lease.value)
+    lb_svc_shared(mut sl[0u64], caller_slot, caller_caps, op, req)
+}

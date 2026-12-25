@@ -1,0 +1,516 @@
+namespace emi
+
+// Playable 8x8 EMI Chess easter egg (matching upstream `dev.emi.emi.chess`).
+// Supports all 6 pieces, legal move filtering (no leaving king in check),
+// castling, en passant, pawn promotion, check/checkmate/stalemate detection,
+// and a bounded 2-ply alpha-beta AI opponent (plus random mode and PvP moves).
+
+/// Empty square code.
+pub const CH_EMPTY: u8 = 0u8
+/// Pawn piece type (`1`).
+pub const CH_PAWN: u8 = 1u8
+/// Rook piece type (`2`).
+pub const CH_ROOK: u8 = 2u8
+/// Knight piece type (`3`).
+pub const CH_KNIGHT: u8 = 3u8
+/// Bishop piece type (`4`).
+pub const CH_BISHOP: u8 = 4u8
+/// Queen piece type (`5`).
+pub const CH_QUEEN: u8 = 5u8
+/// King piece type (`6`).
+pub const CH_KING: u8 = 6u8
+/// Bit marking a black piece (`0` = white, `8` = black).
+pub const CH_BLACK: u8 = 8u8
+
+/// One chess move (squares `0..64`, `row = sq / 8`, `col = sq % 8`, row 0 = rank 8).
+@derive(Copy, Eq)
+pub struct ChessMove {
+    /// Origin square (`0..63`).
+    pub from: u8
+    /// Destination square (`0..63`).
+    pub to: u8
+    /// Promotion piece type (`0` or `CH_QUEEN`/`CH_ROOK`/`CH_BISHOP`/`CH_KNIGHT`).
+    pub promo: u8
+}
+
+/// Game outcome status.
+@derive(Copy, Eq)
+pub enum ChessStatus {
+    /// Active play.
+    Playing
+    /// Side to move is in check.
+    Check
+    /// White won by checkmate.
+    WhiteWins
+    /// Black won by checkmate.
+    BlackWins
+    /// Draw by stalemate.
+    Stalemate
+}
+
+/// Full 8x8 chess board and UI interaction state.
+pub struct ChessState {
+    /// 64 squares (`0` = empty, else `type | (black ? 8 : 0)`).
+    pub sq: [u8; 64]
+    /// `true` when it is white's turn.
+    pub white_turn: bool
+    /// Castling rights: bit 0 = WK, 1 = WQ, 2 = BK, 3 = BQ.
+    pub castle: u8
+    /// En passant target square (`0..63`), or `255` when none.
+    pub ep_sq: u8
+    /// Currently selected square (`0..63`), or `255`.
+    pub selected: u8
+    /// Pending promotion origin (`255` when none).
+    pub promo_from: u8
+    /// Pending promotion destination (`255` when none).
+    pub promo_to: u8
+    /// Last move origin (`255` when none).
+    pub last_from: u8
+    /// Last move destination (`255` when none).
+    pub last_to: u8
+    /// `true` when playing against the built-in AI (black).
+    pub vs_ai: bool
+    /// `true` when local player plays white (for PvP or AI).
+    pub player_white: bool
+    /// Remote opponent entity ID (`0` when offline/AI).
+    pub opponent_id: u32
+    /// Pending AI think delay ticks.
+    pub ai_delay: u8
+    /// Current game status.
+    pub status: ChessStatus
+    /// Half-move counter.
+    pub ply: u32
+}
+
+/// Returns a freshly initialized standard chess position.
+pub fn chess_new() -> ChessState {
+    let sq: [u8; 64] = [0u8; 64]
+    let back: [u8; 8] = [CH_ROOK, CH_KNIGHT, CH_BISHOP, CH_QUEEN, CH_KING, CH_BISHOP, CH_KNIGHT, CH_ROOK]
+    for c in 0u64..8u64 {
+        sq[c] = back[c] | CH_BLACK
+        sq[8u64 + c] = CH_PAWN | CH_BLACK
+        sq[48u64 + c] = CH_PAWN
+        sq[56u64 + c] = back[c]
+    }
+    ChessState {
+        sq: sq
+        white_turn: true
+        castle: 0x0Fu8
+        ep_sq: 255u8
+        selected: 255u8
+        promo_from: 255u8
+        promo_to: 255u8
+        last_from: 255u8
+        last_to: 255u8
+        vs_ai: true
+        player_white: true
+        opponent_id: 0u32
+        ai_delay: 0u8
+        status: .Playing
+        ply: 0u32
+    }
+}
+
+/// Returns piece type (`0..=6`) from a square byte.
+@budget(max_heap_allocs: 0)
+pub fn chess_type(p: u8) -> u8 {
+    p & 7u8
+}
+
+/// Returns `true` when non-empty piece `p` is white.
+@budget(max_heap_allocs: 0)
+pub fn chess_is_white(p: u8) -> bool {
+    p != 0u8 && (p & CH_BLACK) == 0u8
+}
+
+/// Returns `true` when square `target` is attacked by side `by_white`.
+@budget(max_heap_allocs: 0)
+pub fn chess_is_attacked(sq: [u8; 64], target: u8, by_white: bool) -> bool {
+    let tr: i32 = (target / 8u8).to_i32()
+    let tc: i32 = (target % 8u8).to_i32()
+    let col_bit: u8 = if by_white { 0u8 } else { CH_BLACK }
+    // Pawn attacks.
+    let pr: i32 = if by_white { tr + 1i32 } else { tr - 1i32 }
+    if pr >= 0i32 && pr < 8i32 {
+        if tc > 0i32 && sq[(pr * 8i32 + tc - 1i32).to_u64()] == (CH_PAWN | col_bit) { return true }
+        if tc < 7i32 && sq[(pr * 8i32 + tc + 1i32).to_u64()] == (CH_PAWN | col_bit) { return true }
+    }
+    // Knight attacks.
+    let kdr: [i32; 8] = [-2i32, -2i32, -1i32, -1i32, 1i32, 1i32, 2i32, 2i32]
+    let kdc: [i32; 8] = [-1i32, 1i32, -2i32, 2i32, -2i32, 2i32, -1i32, 1i32]
+    for i in 0u64..8u64 {
+        let nr: i32 = tr + kdr[i]
+        let nc: i32 = tc + kdc[i]
+        if nr >= 0i32 && nr < 8i32 && nc >= 0i32 && nc < 8i32 {
+            if sq[(nr * 8i32 + nc).to_u64()] == (CH_KNIGHT | col_bit) { return true }
+        }
+    }
+    // King attacks.
+    for dr in -1i32..=1i32 {
+        for dc in -1i32..=1i32 {
+            if dr == 0i32 && dc == 0i32 { continue }
+            let nr: i32 = tr + dr
+            let nc: i32 = tc + dc
+            if nr >= 0i32 && nr < 8i32 && nc >= 0i32 && nc < 8i32 {
+                if sq[(nr * 8i32 + nc).to_u64()] == (CH_KING | col_bit) { return true }
+            }
+        }
+    }
+    // Orthogonal sliders (rook, queen).
+    let odr: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
+    let odc: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
+    for i in 0u64..4u64 {
+        let nr: i32 = tr + odr[i]
+        let nc: i32 = tc + odc[i]
+        while nr >= 0i32 && nr < 8i32 && nc >= 0i32 && nc < 8i32 {
+            let p: u8 = sq[(nr * 8i32 + nc).to_u64()]
+            if p != 0u8 {
+                if p == (CH_ROOK | col_bit) || p == (CH_QUEEN | col_bit) { return true }
+                break
+            }
+            nr += odr[i]
+            nc += odc[i]
+        }
+    }
+    // Diagonal sliders (bishop, queen).
+    let ddr: [i32; 4] = [-1i32, -1i32, 1i32, 1i32]
+    let ddc: [i32; 4] = [-1i32, 1i32, -1i32, 1i32]
+    for i in 0u64..4u64 {
+        let nr: i32 = tr + ddr[i]
+        let nc: i32 = tc + ddc[i]
+        while nr >= 0i32 && nr < 8i32 && nc >= 0i32 && nc < 8i32 {
+            let p: u8 = sq[(nr * 8i32 + nc).to_u64()]
+            if p != 0u8 {
+                if p == (CH_BISHOP | col_bit) || p == (CH_QUEEN | col_bit) { return true }
+                break
+            }
+            nr += ddr[i]
+            nc += ddc[i]
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ch_in_check(sq: [u8; 64], white: bool) -> bool {
+    let king: u8 = if white { CH_KING } else { CH_KING | CH_BLACK }
+    for i in 0u64..64u64 {
+        if sq[i] == king {
+            return chess_is_attacked(sq, i.to_u8(), !white)
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ch_apply_raw(sq0: [u8; 64], castle0: u8, ep0: u8, mv: ChessMove) -> ([u8; 64], u8, u8) {
+    let sq: [u8; 64] = sq0
+    let castle: u8 = castle0
+    let ep: u8 = 255u8
+    let f: u64 = mv.from.to_u64()
+    let t: u64 = mv.to.to_u64()
+    let p: u8 = sq[f]
+    let pt: u8 = chess_type(p)
+    let is_w: bool = chess_is_white(p)
+    // En passant capture.
+    if pt == CH_PAWN && mv.to == ep0 && sq[t] == 0u8 {
+        let cap: u64 = if is_w { t + 8u64 } else { t - 8u64 }
+        if cap < 64u64 { sq[cap] = 0u8 }
+    }
+    // Castling rook move.
+    if pt == CH_KING {
+        if is_w {
+            castle = castle & 0x0Cu8
+            if mv.from == 60u8 && mv.to == 62u8 {
+                sq[61u64] = sq[63u64]
+                sq[63u64] = 0u8
+            } else if mv.from == 60u8 && mv.to == 58u8 {
+                sq[59u64] = sq[56u64]
+                sq[56u64] = 0u8
+            }
+        } else {
+            castle = castle & 0x03u8
+            if mv.from == 4u8 && mv.to == 6u8 {
+                sq[5u64] = sq[7u64]
+                sq[7u64] = 0u8
+            } else if mv.from == 4u8 && mv.to == 2u8 {
+                sq[3u64] = sq[0u64]
+                sq[0u64] = 0u8
+            }
+        }
+    }
+    if mv.from == 63u8 || mv.to == 63u8 { castle = castle & 0x0Eu8 }
+    if mv.from == 56u8 || mv.to == 56u8 { castle = castle & 0x0Du8 }
+    if mv.from == 7u8 || mv.to == 7u8 { castle = castle & 0x0Bu8 }
+    if mv.from == 0u8 || mv.to == 0u8 { castle = castle & 0x07u8 }
+    // Double pawn push sets en passant square.
+    if pt == CH_PAWN {
+        if is_w && mv.from >= 48u8 && mv.from <= 55u8 && mv.to + 16u8 == mv.from {
+            ep = mv.from - 8u8
+        } else if !is_w && mv.from >= 8u8 && mv.from <= 15u8 && mv.from + 16u8 == mv.to {
+            ep = mv.from + 8u8
+        }
+    }
+    let placed: u8 = if pt == CH_PAWN && mv.promo >= CH_ROOK && mv.promo <= CH_QUEEN {
+        mv.promo | (if is_w { 0u8 } else { CH_BLACK })
+    } else {
+        p
+    }
+    sq[t] = placed
+    sq[f] = 0u8
+    (sq, castle, ep)
+}
+
+priv fn ch_push_if_legal(sq: [u8; 64], castle: u8, ep: u8, white: bool, mv: ChessMove, mut out: Vec<ChessMove>) {
+    let (nsq, _, _): ([u8; 64], u8, u8) = ch_apply_raw(sq, castle, ep, mv)
+    if !ch_in_check(nsq, white) {
+        out.push(mv)
+    }
+}
+
+priv fn ch_push_pawn(sq: [u8; 64], castle: u8, ep: u8, white: bool, from: u8, to: u8, mut out: Vec<ChessMove>) {
+    let tr: u8 = to / 8u8
+    if (white && tr == 0u8) || (!white && tr == 7u8) {
+        ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: to, promo: CH_QUEEN }, mut out)
+        ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: to, promo: CH_ROOK }, mut out)
+        ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: to, promo: CH_BISHOP }, mut out)
+        ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: to, promo: CH_KNIGHT }, mut out)
+    } else {
+        ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: to, promo: 0u8 }, mut out)
+    }
+}
+
+/// Generates all strictly legal moves for side `white` on `(sq, castle, ep)`.
+pub fn chess_legal_moves_raw(sq: [u8; 64], castle: u8, ep: u8, white: bool) -> Vec<ChessMove> {
+    let out: Vec<ChessMove> = Vec.with_capacity<ChessMove>(48u64)
+    for i in 0u64..64u64 {
+        let p: u8 = sq[i]
+        if p == 0u8 || chess_is_white(p) != white { continue }
+        let pt: u8 = chess_type(p)
+        let r: i32 = (i / 8u64).to_i32()
+        let c: i32 = (i % 8u64).to_i32()
+        let from: u8 = i.to_u8()
+        if pt == CH_PAWN {
+            let dir: i32 = if white { -1i32 } else { 1i32 }
+            let start_r: i32 = if white { 6i32 } else { 1i32 }
+            let r1: i32 = r + dir
+            if r1 >= 0i32 && r1 < 8i32 {
+                let s1: u64 = (r1 * 8i32 + c).to_u64()
+                if sq[s1] == 0u8 {
+                    ch_push_pawn(sq, castle, ep, white, from, s1.to_u8(), mut out)
+                    if r == start_r {
+                        let s2: u64 = ((r + dir * 2i32) * 8i32 + c).to_u64()
+                        if sq[s2] == 0u8 {
+                            ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: s2.to_u8(), promo: 0u8 }, mut out)
+                        }
+                    }
+                }
+                for dc_i in 0u64..2u64 {
+                    let nc: i32 = if dc_i == 0u64 { c - 1i32 } else { c + 1i32 }
+                    if nc >= 0i32 && nc < 8i32 {
+                        let ts: u8 = (r1 * 8i32 + nc).to_u8()
+                        let tp: u8 = sq[ts.to_u64()]
+                        if (tp != 0u8 && chess_is_white(tp) != white) || ts == ep {
+                            ch_push_pawn(sq, castle, ep, white, from, ts, mut out)
+                        }
+                    }
+                }
+            }
+        } else if pt == CH_KNIGHT {
+            let kdr: [i32; 8] = [-2i32, -2i32, -1i32, -1i32, 1i32, 1i32, 2i32, 2i32]
+            let kdc: [i32; 8] = [-1i32, 1i32, -2i32, 2i32, -2i32, 2i32, -1i32, 1i32]
+            for k in 0u64..8u64 {
+                let nr: i32 = r + kdr[k]
+                let nc: i32 = c + kdc[k]
+                if nr >= 0i32 && nr < 8i32 && nc >= 0i32 && nc < 8i32 {
+                    let ts: u8 = (nr * 8i32 + nc).to_u8()
+                    let tp: u8 = sq[ts.to_u64()]
+                    if tp == 0u8 || chess_is_white(tp) != white {
+                        ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: ts, promo: 0u8 }, mut out)
+                    }
+                }
+            }
+        } else if pt == CH_KING {
+            for dr in -1i32..=1i32 {
+                for dc in -1i32..=1i32 {
+                    if dr == 0i32 && dc == 0i32 { continue }
+                    let nr: i32 = r + dr
+                    let nc: i32 = c + dc
+                    if nr >= 0i32 && nr < 8i32 && nc >= 0i32 && nc < 8i32 {
+                        let ts: u8 = (nr * 8i32 + nc).to_u8()
+                        let tp: u8 = sq[ts.to_u64()]
+                        if tp == 0u8 || chess_is_white(tp) != white {
+                            ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: ts, promo: 0u8 }, mut out)
+                        }
+                    }
+                }
+            }
+            if white && from == 60u8 && !chess_is_attacked(sq, 60u8, false) {
+                if (castle & 1u8) != 0u8 && sq[61u64] == 0u8 && sq[62u64] == 0u8 && sq[63u64] == CH_ROOK
+                    && !chess_is_attacked(sq, 61u8, false) && !chess_is_attacked(sq, 62u8, false) {
+                    out.push(ChessMove { from: 60u8, to: 62u8, promo: 0u8 })
+                }
+                if (castle & 2u8) != 0u8 && sq[59u64] == 0u8 && sq[58u64] == 0u8 && sq[57u64] == 0u8 && sq[56u64] == CH_ROOK
+                    && !chess_is_attacked(sq, 59u8, false) && !chess_is_attacked(sq, 58u8, false) {
+                    out.push(ChessMove { from: 60u8, to: 58u8, promo: 0u8 })
+                }
+            } else if !white && from == 4u8 && !chess_is_attacked(sq, 4u8, true) {
+                if (castle & 4u8) != 0u8 && sq[5u64] == 0u8 && sq[6u64] == 0u8 && sq[7u64] == (CH_ROOK | CH_BLACK)
+                    && !chess_is_attacked(sq, 5u8, true) && !chess_is_attacked(sq, 6u8, true) {
+                    out.push(ChessMove { from: 4u8, to: 6u8, promo: 0u8 })
+                }
+                if (castle & 8u8) != 0u8 && sq[3u64] == 0u8 && sq[2u64] == 0u8 && sq[1u64] == 0u8 && sq[0u64] == (CH_ROOK | CH_BLACK)
+                    && !chess_is_attacked(sq, 3u8, true) && !chess_is_attacked(sq, 2u8, true) {
+                    out.push(ChessMove { from: 4u8, to: 2u8, promo: 0u8 })
+                }
+            }
+        } else {
+            let drs: [i32; 8] = [-1i32, 1i32, 0i32, 0i32, -1i32, -1i32, 1i32, 1i32]
+            let dcs: [i32; 8] = [0i32, 0i32, -1i32, 1i32, -1i32, 1i32, -1i32, 1i32]
+            let d0: u64 = if pt == CH_BISHOP { 4u64 } else { 0u64 }
+            let d1: u64 = if pt == CH_ROOK { 4u64 } else { 8u64 }
+            for d in d0..d1 {
+                let nr: i32 = r + drs[d]
+                let nc: i32 = c + dcs[d]
+                while nr >= 0i32 && nr < 8i32 && nc >= 0i32 && nc < 8i32 {
+                    let ts: u8 = (nr * 8i32 + nc).to_u8()
+                    let tp: u8 = sq[ts.to_u64()]
+                    if tp == 0u8 {
+                        ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: ts, promo: 0u8 }, mut out)
+                    } else {
+                        if chess_is_white(tp) != white {
+                            ch_push_if_legal(sq, castle, ep, white, ChessMove { from: from, to: ts, promo: 0u8 }, mut out)
+                        }
+                        break
+                    }
+                    nr += drs[d]
+                    nc += dcs[d]
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Applies `mv` if strictly legal; updates turn and status. Returns `true` on success.
+pub fn chess_apply_move(mut st: ChessState, mv: ChessMove) -> bool {
+    let legal: Vec<ChessMove> = chess_legal_moves_raw(st.sq, st.castle, st.ep_sq, st.white_turn)
+    let ok: bool = false
+    for i in 0u64..legal.len() {
+        if legal[i] == mv {
+            ok = true
+            break
+        }
+    }
+    if !ok { return false }
+    let (nsq, nc, nep): ([u8; 64], u8, u8) = ch_apply_raw(st.sq, st.castle, st.ep_sq, mv)
+    st.sq = nsq
+    st.castle = nc
+    st.ep_sq = nep
+    st.last_from = mv.from
+    st.last_to = mv.to
+    st.selected = 255u8
+    st.promo_from = 255u8
+    st.promo_to = 255u8
+    st.white_turn = !st.white_turn
+    st.ply += 1u32
+    let nxt: Vec<ChessMove> = chess_legal_moves_raw(st.sq, st.castle, st.ep_sq, st.white_turn)
+    let chk: bool = ch_in_check(st.sq, st.white_turn)
+    if nxt.is_empty() {
+        st.status = if chk { if st.white_turn { .BlackWins } else { .WhiteWins } } else { .Stalemate }
+    } else {
+        st.status = if chk { .Check } else { .Playing }
+    }
+    if st.vs_ai && st.white_turn != st.player_white && (st.status == .Playing || st.status == .Check) {
+        st.ai_delay = 6u8
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ch_eval(sq: [u8; 64]) -> i32 {
+    let score: i32 = 0i32
+    for i in 0u64..64u64 {
+        let p: u8 = sq[i]
+        if p == 0u8 { continue }
+        let pt: u8 = chess_type(p)
+        let base: i32 = if pt == CH_PAWN { 100i32 }
+            else if pt == CH_KNIGHT { 320i32 }
+            else if pt == CH_BISHOP { 330i32 }
+            else if pt == CH_ROOK { 500i32 }
+            else if pt == CH_QUEEN { 900i32 }
+            else { 0i32 }
+        let r: i32 = (i / 8u64).to_i32()
+        let c: i32 = (i % 8u64).to_i32()
+        let center: i32 = if r >= 2i32 && r <= 5i32 && c >= 2i32 && c <= 5i32 { 12i32 } else { 0i32 }
+        let v: i32 = base + center
+        if chess_is_white(p) { score += v } else { score -= v }
+    }
+    score
+}
+
+/// Computes a bounded 2-ply alpha-beta move for the side to move (deterministic, fast).
+pub fn chess_pick_ai_move(st: ChessState) -> Option<ChessMove> {
+    let moves: Vec<ChessMove> = chess_legal_moves_raw(st.sq, st.castle, st.ep_sq, st.white_turn)
+    if moves.is_empty() { return .None }
+    let maxing: bool = st.white_turn
+    let best_mv: ChessMove = moves[0u64]
+    let best_sc: i32 = if maxing { -1_000_000i32 } else { 1_000_000i32 }
+    for i in 0u64..moves.len() {
+        let mv: ChessMove = moves[i]
+        let (sq1, c1, ep1): ([u8; 64], u8, u8) = ch_apply_raw(st.sq, st.castle, st.ep_sq, mv)
+        let replies: Vec<ChessMove> = chess_legal_moves_raw(sq1, c1, ep1, !maxing)
+        let sc: i32 = if replies.is_empty() {
+            if ch_in_check(sq1, !maxing) { if maxing { 500_000i32 } else { -500_000i32 } } else { 0i32 }
+        } else {
+            let inner: i32 = if maxing { 1_000_000i32 } else { -1_000_000i32 }
+            for j in 0u64..replies.len() {
+                let (sq2, _, _): ([u8; 64], u8, u8) = ch_apply_raw(sq1, c1, ep1, replies[j])
+                let ev: i32 = ch_eval(sq2)
+                if maxing {
+                    if ev < inner { inner = ev }
+                    if inner <= best_sc { break }
+                } else {
+                    if ev > inner { inner = ev }
+                    if inner >= best_sc { break }
+                }
+            }
+            inner
+        }
+        if (maxing && sc > best_sc) || (!maxing && sc < best_sc) {
+            best_sc = sc
+            best_mv = mv
+        }
+    }
+    .Some(best_mv)
+}
+
+/// Handles a click on square `idx` (`0..63`); returns the executed `ChessMove` if one was made.
+pub fn chess_click_square(mut st: ChessState, idx: u8) -> Option<ChessMove> {
+    if idx >= 64u8 { return .None }
+    if st.status != .Playing && st.status != .Check {
+        st = chess_new()
+        return .None
+    }
+    if st.vs_ai && st.white_turn != st.player_white { return .None }
+    if st.selected < 64u8 {
+        let p: u8 = st.sq[st.selected.to_u64()]
+        let is_promo: bool = chess_type(p) == CH_PAWN
+            && ((st.white_turn && idx < 8u8) || (!st.white_turn && idx >= 56u8))
+        let mv: ChessMove = ChessMove {
+            from: st.selected
+            to: idx
+            promo: if is_promo { CH_QUEEN } else { 0u8 }
+        }
+        if chess_apply_move(mut st, mv) {
+            return .Some(mv)
+        }
+    }
+    let clicked: u8 = st.sq[idx.to_u64()]
+    if clicked != 0u8 && chess_is_white(clicked) == st.white_turn {
+        st.selected = if st.selected == idx { 255u8 } else { idx }
+    } else {
+        st.selected = 255u8
+    }
+    .None
+}

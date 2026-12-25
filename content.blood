@@ -1,0 +1,39 @@
+namespace emi
+
+// Declarative `MCNT` `TBL_KEYBIND` registration for EMI's primary GUI keybinds.
+// Harvested automatically by `marrow fuse --compile`.
+// EMI also keeps its full multi-key + modifier + mouse `EmiBind` table in `EmiConfig`
+// (matching upstream EMI's `EmiBind` model without requiring `.InputWrite`).
+
+/// Category translation key for EMI's `TBL_KEYBIND` entries.
+pub const KB_CATEGORY_KEY: str = "key.category.emi"
+
+/// Registers EMI's `TBL_KEYBIND` entries into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_keybind(MOD_ID, "toggle_visibility", KB_CATEGORY_KEY, ct_kb(79u16, content.KEYMOD_CTRL))
+    pack.add_keybind(MOD_ID, "focus_search", KB_CATEGORY_KEY, ct_kb(70u16, content.KEYMOD_CTRL))
+    pack.add_keybind(MOD_ID, "clear_search", KB_CATEGORY_KEY, ct_kb(0u16, 0u16))
+    pack.add_keybind(MOD_ID, "display_all_recipes", KB_CATEGORY_KEY, ct_kb(89u16, content.KEYMOD_CTRL))
+    pack.add_keybind(MOD_ID, "view_recipes", KB_CATEGORY_KEY, ct_kb(82u16, 0u16))
+    pack.add_keybind(MOD_ID, "view_uses", KB_CATEGORY_KEY, ct_kb(85u16, 0u16))
+    pack.add_keybind(MOD_ID, "favorite", KB_CATEGORY_KEY, ct_kb(65u16, 0u16))
+    pack.add_keybind(MOD_ID, "view_stack_tree", KB_CATEGORY_KEY, ct_kb(0u16, 0u16))
+    pack.add_keybind(MOD_ID, "view_tree", KB_CATEGORY_KEY, ct_kb(0u16, 0u16))
+    pack.add_keybind(MOD_ID, "back", KB_CATEGORY_KEY, ct_kb(259u16, 0u16))
+    pack.add_keybind(MOD_ID, "forward", KB_CATEGORY_KEY, ct_kb(0u16, 0u16))
+    pack.add_keybind(MOD_ID, "show_craft", KB_CATEGORY_KEY, ct_kb(340u16, 0u16))
+    pack.add_keybind(MOD_ID, "copy_recipe_id", KB_CATEGORY_KEY, ct_kb(0u16, 0u16))
+}
+
+priv fn ct_kb(default_glfw: u16, mods: u16) -> content.KeybindDef {
+    content.KeybindDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        category_off: 0u32
+        category_len: 0u32
+        default_key: default_glfw
+        mod_mask: mods
+        context: content.KEYCTX_GUI
+    }
+}

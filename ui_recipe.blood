@@ -1,0 +1,754 @@
+namespace emi
+
+// `RecipeScreen`: classic `#C6C6C6` Minecraft beveled stone panel with fused category
+// tabs, pagination, workstation strip, dedicated layouts for all 17 vanilla + modded
+// categories, and per-recipe `+` Fill (with missing-ingredient red preview), `Tree`,
+// and `Default` heart buttons (omitting Tree/Default on 0-output recipes per #1286).
+
+/// One category tab inside `RecipeScreenState`.
+pub struct RecipeTab {
+    /// Index into `EmiRecipeIndex.categories`.
+    pub cat_idx: u32
+    /// Matching recipe indices in this category.
+    pub recipes: Vec<u32>
+}
+
+/// Interactive slot/button recorded during `RecipeScreen` render for crisp hit-testing.
+@derive(Copy, Eq)
+pub enum RsHitKind {
+    /// Nothing.
+    None
+    /// Tab-page previous / next.
+    TabPagePrev
+    /// Tab-page next.
+    TabPageNext
+    /// Category tab `idx`.
+    Tab { idx: u32 }
+    /// Previous / next category arrow.
+    CatPrev
+    /// Next category arrow.
+    CatNext
+    /// Previous / next recipe page arrow.
+    PagePrev
+    /// Next recipe page arrow.
+    PageNext
+    /// Back button.
+    Back
+    /// Recipe ingredient or output slot.
+    Slot { entry_idx: u32, tag_hash: u64, fluid_mb: i64, recipe_idx: u32, is_output: bool, rem_entry: u32, chance_bps: u16, catalyst: bool }
+    /// Workstation icon (`cat_idx`, `entry_idx`).
+    Workstation { cat_idx: u32, entry_idx: u32 }
+    /// `+` Fill button for `recipe_idx`.
+    FillBtn { recipe_idx: u32, can_craft: bool, too_small: bool }
+    /// Recipe Tree button for `recipe_idx`.
+    TreeBtn { recipe_idx: u32 }
+    /// Default-recipe heart button for `recipe_idx`.
+    DefaultBtn { recipe_idx: u32, is_default: bool }
+    /// Tag-recipe inner page scroll/step.
+    TagPrev
+    /// Tag-recipe inner page next.
+    TagNext
+    /// Resolve button (when picking a BoM tag resolution).
+    ResolvePick { entry_idx: u32 }
+}
+
+/// One recorded clickable region on `RecipeScreen`.
+@derive(Copy, Eq)
+pub struct RsHotspot {
+    /// Screen-space GUI rect.
+    pub rect: IRect
+    /// Action payload.
+    pub kind: RsHitKind
+}
+
+/// State of the active `RecipeScreen`.
+pub struct RecipeScreenState {
+    /// Current navigation descriptor.
+    pub nav: NavEntry
+    /// Visible category tabs (ordered by `EmiRecipeIndex.cat_order`).
+    pub tabs: Vec<RecipeTab>
+    /// Active tab index.
+    pub tab: u32
+    /// Active tab-bar page.
+    pub tab_page: u32
+    /// Active recipe page within `tabs[tab]`.
+    pub page: u32
+    /// Total recipe pages in `tabs[tab]`.
+    pub page_count: u32
+    /// Inner page for `emi:tag` grids with `> 40` members.
+    pub tag_page: u32
+    /// Non-zero when resolving a BoM tag/ingredient node.
+    pub resolve_tag: u64
+    /// Computed panel rect (also used as `center` for sidebars!).
+    pub panel: IRect
+    /// Recorded hotspots from the most recent render.
+    pub hotspots: Vec<RsHotspot>
+    /// Recipe index whose `+` button is currently hovered (`NONE_U32` if none).
+    pub hover_fill_recipe: u32
+}
+
+/// Creates an empty `RecipeScreenState`.
+pub fn recipe_screen_new() -> RecipeScreenState {
+    RecipeScreenState {
+        nav: NavEntry { kind: .AllRecipes, target_hash: 0u64, resolve_key: 0u64, tab: 0u32, page: 0u32 }
+        tabs: Vec.new<RecipeTab>()
+        tab: 0u32
+        tab_page: 0u32
+        page: 0u32
+        page_count: 1u32
+        tag_page: 0u32
+        resolve_tag: 0u64
+        panel: irect_empty()
+        hotspots: Vec.new<RsHotspot>()
+        hover_fill_recipe: NONE_U32
+    }
+}
+
+/// Populates `rs.tabs` for `nav`. Returns `true` when at least one recipe matched.
+pub fn recipe_screen_open(mut rs: RecipeScreenState, cat: EmiCatalog, rx: EmiRecipeIndex, nav: NavEntry) -> bool {
+    let tabs: Vec<RecipeTab> = Vec.new<RecipeTab>()
+    let cn: u64 = rx.categories.len()
+    let buckets: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(cn)
+    for _ in 0u64..cn { buckets.push(Vec.new<u32>()) }
+
+    match nav.kind {
+        .RecipesFor => {
+            let ei: u32 = catalog_find(cat, nav.target_hash)
+            if ei != NONE_U32 {
+                if rx.by_output.get_view(ei) is .Some(list) {
+                    for i in 0u64..list.len() {
+                        let ri: u32 = list[i]
+                        let ci: u64 = rx.recipes[ri.to_u64()].cat_idx.to_u64()
+                        if ci < cn { buckets[ci].push(ri) }
+                    }
+                }
+            }
+        }
+        .UsesFor => {
+            let ei: u32 = catalog_find(cat, nav.target_hash)
+            if ei != NONE_U32 {
+                if rx.by_input.get_view(ei) is .Some(list) {
+                    for i in 0u64..list.len() {
+                        let ri: u32 = list[i]
+                        let ci: u64 = rx.recipes[ri.to_u64()].cat_idx.to_u64()
+                        if ci < cn { buckets[ci].push(ri) }
+                    }
+                }
+                // Also include categories where this item is a workstation (e.g. U on Crafting Table / Furnace).
+                let bh: u64 = cat.entries[ei.to_u64()].base_hash
+                if rx.by_workstation.get_view(bh) is .Some(wcs) {
+                    for wi in 0u64..wcs.len() {
+                        let ci: u64 = wcs[wi].to_u64()
+                        if ci < cn && buckets[ci].is_empty() && ci < rx.by_cat.len() {
+                            for k in 0u64..rx.by_cat[ci].len() {
+                                buckets[ci].push(rx.by_cat[ci][k])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Category => {
+            if rx.cat_by_hash.lookup(nav.target_hash) is .Some(ci) {
+                let cu: u64 = ci.to_u64()
+                if cu < cn && cu < rx.by_cat.len() {
+                    for k in 0u64..rx.by_cat[cu].len() { buckets[cu].push(rx.by_cat[cu][k]) }
+                }
+            }
+        }
+        .SingleRecipe => {
+            if rx.by_id.lookup(nav.target_hash) is .Some(ri) {
+                let ci: u64 = rx.recipes[ri.to_u64()].cat_idx.to_u64()
+                if ci < cn { buckets[ci].push(ri) }
+            }
+        }
+        .TagView => {
+            if rx.tag_recipe_by_hash.lookup(nav.target_hash) is .Some(ri) {
+                let ci: u64 = rx.recipes[ri.to_u64()].cat_idx.to_u64()
+                if ci < cn { buckets[ci].push(ri) }
+            }
+        }
+        .AllRecipes => {
+            for ci in 0u64..cn {
+                if ci < rx.by_cat.len() {
+                    for k in 0u64..rx.by_cat[ci].len() { buckets[ci].push(rx.by_cat[ci][k]) }
+                }
+            }
+        }
+        .BoM => {}
+    }
+    for oi in 0u64..rx.cat_order.len() {
+        let ci: u32 = rx.cat_order[oi]
+        let cu: u64 = ci.to_u64()
+        if cu < cn && !buckets[cu].is_empty() {
+            let list: Vec<u32> = std.mem.take<Vec<u32>>(mut buckets[cu])
+            tabs.push(RecipeTab { cat_idx: ci, recipes: move list })
+        }
+    }
+    if tabs.is_empty() { return false }
+    rs.nav = nav
+    rs.tabs = move tabs
+    rs.tab = if nav.tab < rs.tabs.len().to_u32() { nav.tab } else { 0u32 }
+    rs.page = nav.page
+    rs.tag_page = 0u32
+    rs.resolve_tag = nav.resolve_key
+    rs.tab_page = rs.tab / 6u32
+    true
+}
+
+/// Returns the display height (in GUI px) of a single recipe card for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn recipe_card_height(kind: RecipeKind) -> i32 {
+    match kind {
+        .CraftingShaped => 60i32
+        .CraftingShapeless => 60i32
+        .Smelting => 50i32
+        .Blasting => 50i32
+        .Smoking => 50i32
+        .Campfire => 44i32
+        .Stonecutting => 32i32
+        .SmithingTransform => 36i32
+        .SmithingTrim => 44i32
+        .Anvil => 42i32
+        .Grinding => 42i32
+        .Brewing => 58i32
+        .WorldInteraction => 44i32
+        .Fuel => 26i32
+        .Composting => 30i32
+        .Info => 112i32
+        .Tag => 136i32
+        .Ingredient => 112i32
+        .Resolution => 112i32
+        .Custom => 58i32
+    }
+}
+
+/// Computes the centered `RecipeScreen` panel rect for viewport `(vw, vh)`.
+@budget(max_heap_allocs: 0)
+pub fn recipe_screen_panel_rect(cfg: EmiConfig, vw: i32, vh: i32) -> IRect {
+    let pw: i32 = clamp_i32(cfg.min_recipe_width, 176i32, vw - 24i32)
+    let max_h: i32 = vh - cfg.vertical_margin * 2i32 - 52i32
+    let ph: i32 = clamp_i32(cfg.max_recipe_height, 140i32, if max_h > 140i32 { max_h } else { 140i32 })
+    let px: i32 = (vw - pw) / 2i32
+    let py: i32 = clamp_i32((vh - ph) / 2i32 + 4i32, 26i32, vh - ph - 26i32)
+    irect(px, py, pw, ph)
+}
+
+/// Renders `RecipeScreen` and populates `rs.hotspots`.
+pub fn render_recipe_screen(
+    mut rs: RecipeScreenState,
+    cfg: EmiConfig,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    bom: BoMState,
+    hk: MenuHandlerKind,
+    slots: [ShadowSlot],
+    vw: i32,
+    vh: i32,
+    mx: i32,
+    my: i32,
+    time_ms: u64,
+    can_go_back: bool,
+) needs { marrow.Ui } {
+    rs.hotspots.clear()
+    rs.hover_fill_recipe = NONE_U32
+    // Dim backdrop covering underlying container screen cleanly.
+    fill_rect(0i32, 0i32, vw, vh, 0x1818_1CEEu32)
+    if rs.tabs.is_empty() { return }
+    let p: IRect = recipe_screen_panel_rect(cfg, vw, vh)
+    rs.panel = p
+    let cycle: u64 = time_ms / 1000u64
+    let tab_n: u32 = rs.tabs.len().to_u32()
+    if rs.tab >= tab_n { rs.tab = 0u32 }
+    let tps: u32 = clamp_i32((p.w - 32i32) / 24i32, 1i32, 12i32).to_u32()
+    let max_tp: u32 = (tab_n + tps - 1u32) / tps
+    if rs.tab_page >= max_tp { rs.tab_page = max_tp - 1u32 }
+
+    // 1. Category tabs along top (unselected drawn behind panel, selected fused in front).
+    let tab_start: u32 = rs.tab_page * tps
+    let tab_end: u32 = if tab_start + tps < tab_n { tab_start + tps } else { tab_n }
+    let tab_x0: i32 = p.x + 16i32 + ((p.w - 32i32) - (tps.to_i32() * 24i32)) / 2i32
+    for ti in tab_start..tab_end {
+        if ti == rs.tab { continue }
+        let tx: i32 = tab_x0 + (ti - tab_start).to_i32() * 24i32
+        let tr: IRect = irect(tx, p.y - 20i32, 24i32, 23i32)
+        ur_draw_tab(tr, false, irect_contains(tr, mx, my))
+        let ci: u32 = rs.tabs[ti.to_u64()].cat_idx
+        draw_entry_icon(cat, rx.categories[ci.to_u64()].icon_entry, tx + 4i32, p.y - 16i32, 16i32, COL_WHITE, false)
+        rs.hotspots.push(RsHotspot { rect: irect(tx, p.y - 20i32, 24i32, 20i32), kind: .Tab { idx: ti } })
+    }
+    if max_tp > 1u32 {
+        let lp: IRect = irect(p.x + 2i32, p.y - 15i32, 12i32, 12i32)
+        let rp: IRect = irect(p.x + p.w - 14i32, p.y - 15i32, 12i32, 12i32)
+        draw_emi_sprite_btn(lp, 0i32, 0i32, irect_contains(lp, mx, my), true, "<")
+        draw_emi_sprite_btn(rp, 12i32, 0i32, irect_contains(rp, mx, my), true, ">")
+        rs.hotspots.push(RsHotspot { rect: lp, kind: .TabPagePrev })
+        rs.hotspots.push(RsHotspot { rect: rp, kind: .TabPageNext })
+    }
+
+    // 2. Main classic `#C6C6C6` beveled stone panel.
+    draw_stone_panel(p)
+
+    // Selected tab fused seamlessly into top border of `p`.
+    if rs.tab >= tab_start && rs.tab < tab_end {
+        let tx: i32 = tab_x0 + (rs.tab - tab_start).to_i32() * 24i32
+        let tr: IRect = irect(tx, p.y - 22i32, 24i32, 25i32)
+        ur_draw_tab(tr, true, false)
+        let ci: u32 = rs.tabs[rs.tab.to_u64()].cat_idx
+        draw_entry_icon(cat, rx.categories[ci.to_u64()].icon_entry, tx + 4i32, p.y - 17i32, 16i32, COL_WHITE, false)
+        rs.hotspots.push(RsHotspot { rect: irect(tx, p.y - 22i32, 24i32, 22i32), kind: .Tab { idx: rs.tab } })
+    }
+
+    // 3. Header: category title + `<` `>` arrows, and page `< 1/N >` row.
+    let cur_ci: u32 = rs.tabs[rs.tab.to_u64()].cat_idx
+    let cat_title: str = rx.categories[cur_ci.to_u64()].title.clone()
+    let cp_r: IRect = irect(p.x + 5i32, p.y + 5i32, 12i32, 12i32)
+    let cn_r: IRect = irect(p.x + p.w - 17i32, p.y + 5i32, 12i32, 12i32)
+    draw_emi_sprite_btn(cp_r, 0i32, 0i32, irect_contains(cp_r, mx, my), tab_n > 1u32, "<")
+    draw_emi_sprite_btn(cn_r, 12i32, 0i32, irect_contains(cn_r, mx, my), tab_n > 1u32, ">")
+    rs.hotspots.push(RsHotspot { rect: cp_r, kind: .CatPrev })
+    rs.hotspots.push(RsHotspot { rect: cn_r, kind: .CatNext })
+    draw_text_centered(cat_title, p.x + p.w / 2i32, p.y + 7i32, 1.0f32, COL_INK_DARK, false)
+
+    // Back button when history exists or resolving.
+    if can_go_back {
+        let br: IRect = irect(p.x - 20i32, p.y + 2i32, 16i32, 16i32)
+        draw_emi_sprite_btn(br, 224i32, 0i32, irect_contains(br, mx, my), true, "<")
+        rs.hotspots.push(RsHotspot { rect: br, kind: .Back })
+    }
+
+    // Compute per-page recipe count from card height.
+    let r_total: u64 = rs.tabs[rs.tab.to_u64()].recipes.len()
+    let first_kind: RecipeKind = if r_total > 0u64 {
+        rx.recipes[rs.tabs[rs.tab.to_u64()].recipes[0u64].to_u64()].kind
+    } else { .CraftingShaped }
+    let card_h: i32 = recipe_card_height(first_kind)
+    let body_y: i32 = p.y + 33i32
+    let body_h: i32 = p.h - 39i32
+    let per_page: u64 = clamp_i32(body_h / (card_h + 4i32), 1i32, 8i32).to_u64()
+    rs.page_count = if r_total == 0u64 { 1u32 } else { ((r_total + per_page - 1u64) / per_page).to_u32() }
+    if rs.page >= rs.page_count { rs.page = rs.page_count - 1u32 }
+
+    let pp_r: IRect = irect(p.x + 5i32, p.y + 19i32, 12i32, 12i32)
+    let pn_r: IRect = irect(p.x + p.w - 17i32, p.y + 19i32, 12i32, 12i32)
+    draw_emi_sprite_btn(pp_r, 0i32, 0i32, irect_contains(pp_r, mx, my), rs.page_count > 1u32, "<")
+    draw_emi_sprite_btn(pn_r, 12i32, 0i32, irect_contains(pn_r, mx, my), rs.page_count > 1u32, ">")
+    rs.hotspots.push(RsHotspot { rect: pp_r, kind: .PagePrev })
+    rs.hotspots.push(RsHotspot { rect: pn_r, kind: .PageNext })
+    let pg_lbl: str = if rs.resolve_tag != 0u64 { "Pick for Tree (${rs.page + 1u32}/${rs.page_count})" } else { "${rs.page + 1u32}/${rs.page_count}" }
+    draw_text_centered(pg_lbl, p.x + p.w / 2i32, p.y + 21i32, 1.0f32, if rs.resolve_tag != 0u64 { 0x1A6B_3AFFu32 } else { COL_INK_DARK_MUTED }, false)
+    fill_rect(p.x + 6i32, p.y + 32i32, p.w - 12i32, 1i32, 0x9E9E_9EFFu32)
+
+    // 4. Render recipe cards for current page.
+    let start: u64 = rs.page.to_u64() * per_page
+    let end: u64 = if start + per_page < r_total { start + per_page } else { r_total }
+    let shown: i32 = (end - start).to_i32()
+    let total_cards_h: i32 = shown * card_h + (if shown > 1i32 { (shown - 1i32) * 4i32 } else { 0i32 })
+    let cy: i32 = body_y + (if body_h > total_cards_h { (body_h - total_cards_h) / 2i32 } else { 2i32 })
+    for i in start..end {
+        let ri: u32 = rs.tabs[rs.tab.to_u64()].recipes[i]
+        let cr: IRect = irect(p.x + 6i32, cy, p.w - 12i32, card_h)
+        // Subtle recessed divider card.
+        fill_rect(cr.x, cr.y, cr.w, cr.h, 0xBCBC_BCFFu32)
+        draw_border(cr.x, cr.y, cr.w, cr.h, 0x9A9A_9AFFu32)
+        ur_render_card(mut rs, cfg, cat, rx, bom, hk, slots, ri, cr, mx, my, time_ms, cycle)
+        cy += card_h + 4i32
+    }
+
+    // 5. Workstation strip (`BOTTOM`, `LEFT`, or `RIGHT`).
+    let ws_n: u64 = rx.categories[cur_ci.to_u64()].workstations.len()
+    if ws_n > 0u64 && cfg.workstation_location != .None {
+        let loc: SidebarSide = cfg.workstation_location
+        if loc == .Left || loc == .Right {
+            let ww: i32 = 24i32
+            let wh: i32 = (ws_n.to_i32()) * 18i32 + 6i32
+            let wx: i32 = if loc == .Left { p.x - ww + 2i32 } else { p.x + p.w - 2i32 }
+            let wy: i32 = p.y + 22i32
+            draw_stone_panel(irect(wx, wy, ww, wh))
+            for wi in 0u64..ws_n {
+                let we: u32 = catalog_find(cat, rx.categories[cur_ci.to_u64()].workstations[wi])
+                let sy: i32 = wy + 3i32 + wi.to_i32() * 18i32
+                draw_slot_bg(wx + 3i32, sy, false, false)
+                draw_entry_icon(cat, we, wx + 4i32, sy + 1i32, 16i32, COL_WHITE, false)
+                let sr: IRect = irect(wx + 3i32, sy, 18i32, 18i32)
+                if irect_contains(sr, mx, my) { fill_rect(wx + 4i32, sy + 1i32, 16i32, 16i32, COL_HOVER) }
+                rs.hotspots.push(RsHotspot { rect: sr, kind: .Workstation { cat_idx: cur_ci, entry_idx: we } })
+            }
+        } else {
+            let ww: i32 = (ws_n.to_i32()) * 18i32 + 8i32
+            let wh: i32 = 24i32
+            let wx: i32 = p.x + (p.w - ww) / 2i32
+            let wy: i32 = p.y + p.h - 2i32
+            draw_stone_panel(irect(wx, wy, ww, wh))
+            for wi in 0u64..ws_n {
+                let we: u32 = catalog_find(cat, rx.categories[cur_ci.to_u64()].workstations[wi])
+                let sx: i32 = wx + 4i32 + wi.to_i32() * 18i32
+                draw_slot_bg(sx, wy + 3i32, false, false)
+                draw_entry_icon(cat, we, sx + 1i32, wy + 4i32, 16i32, COL_WHITE, false)
+                let sr: IRect = irect(sx, wy + 3i32, 18i32, 18i32)
+                if irect_contains(sr, mx, my) { fill_rect(sx + 1i32, wy + 4i32, 16i32, 16i32, COL_HOVER) }
+                rs.hotspots.push(RsHotspot { rect: sr, kind: .Workstation { cat_idx: cur_ci, entry_idx: we } })
+            }
+        }
+    }
+}
+
+priv fn ur_draw_tab(r: IRect, selected: bool, hovered: bool) needs { marrow.Ui } {
+    let bg: u32 = if selected { COL_STONE } else if hovered { 0xB0B0_B0FFu32 } else { 0x9C9C_9CFFu32 }
+    let hi: u32 = if selected { COL_STONE_HI } else { 0xD2D2_D2FFu32 }
+    let lo: u32 = if selected { COL_STONE_LO } else { 0x5050_50FFu32 }
+    fill_rect(r.x + 2i32, r.y, r.w - 4i32, 1i32, COL_BLACK)
+    fill_rect(r.x + 1i32, r.y + 1i32, 1i32, 1i32, COL_BLACK)
+    fill_rect(r.x + r.w - 2i32, r.y + 1i32, 1i32, 1i32, COL_BLACK)
+    fill_rect(r.x, r.y + 2i32, 1i32, r.h - 2i32, COL_BLACK)
+    fill_rect(r.x + r.w - 1i32, r.y + 2i32, 1i32, r.h - 2i32, COL_BLACK)
+    fill_rect(r.x + 1i32, r.y + 2i32, r.w - 2i32, r.h - 2i32, bg)
+    fill_rect(r.x + 2i32, r.y + 1i32, r.w - 4i32, 2i32, hi)
+    fill_rect(r.x + 1i32, r.y + 2i32, 2i32, r.h - 2i32, hi)
+    fill_rect(r.x + r.w - 3i32, r.y + 2i32, 2i32, r.h - 2i32, lo)
+    if selected {
+        fill_rect(r.x + 3i32, r.y + r.h - 3i32, r.w - 6i32, 3i32, COL_STONE)
+    }
+}
+
+priv fn ur_draw_in_slot(
+    mut rs: RecipeScreenState, cat: EmiCatalog, rx: EmiRecipeIndex,
+    sl: IngredientSlot, x: i32, y: i32, ri: u32, cycle: u64, missing: bool, mx: i32, my: i32,
+) needs { marrow.Ui } {
+    draw_slot_bg(x, y, false, false)
+    if sl.atom_len == 0u32 { return }
+    let ei: u32 = ridx_slot_entry(rx, sl, cycle)
+    if ei == NONE_U32 { return }
+    let has_rem: bool = sl.remainder_entry != NONE_U32 && sl.remainder_entry != ei
+    draw_stack_decorated(cat, ei, x + 1i32, y + 1i32, sl.amount, sl.tag_hash != 0u64, sl.catalyst, has_rem, sl.chance_bps, false)
+    if missing { fill_rect(x + 1i32, y + 1i32, 16i32, 16i32, COL_MISSING) }
+    let sr: IRect = irect(x, y, 18i32, 18i32)
+    if irect_contains(sr, mx, my) { fill_rect(x + 1i32, y + 1i32, 16i32, 16i32, COL_HOVER) }
+    let fmb: i64 = if cat.entries[ei.to_u64()].kind == .Fluid { sl.amount } else { 0i64 }
+    rs.hotspots.push(RsHotspot {
+        rect: sr
+        kind: .Slot { entry_idx: ei, tag_hash: sl.tag_hash, fluid_mb: fmb, recipe_idx: ri, is_output: false, rem_entry: sl.remainder_entry, chance_bps: sl.chance_bps, catalyst: sl.catalyst }
+    })
+}
+
+priv fn ur_draw_out_slot(
+    mut rs: RecipeScreenState, cat: EmiCatalog,
+    os: OutputSlot, x: i32, y: i32, large: bool, ri: u32, mx: i32, my: i32,
+) needs { marrow.Ui } {
+    draw_slot_bg(x, y, large, false)
+    let pad: i32 = if large { 5i32 } else { 1i32 }
+    let sz: i32 = if large { 26i32 } else { 18i32 }
+    draw_stack_decorated(cat, os.entry_idx, x + pad, y + pad, os.amount, false, false, false, os.chance_bps, false)
+    let sr: IRect = irect(x, y, sz, sz)
+    if irect_contains(sr, mx, my) { fill_rect(x + 1i32, y + 1i32, sz - 2i32, sz - 2i32, COL_HOVER) }
+    let fmb: i64 = if os.entry_idx.to_u64() < cat.entries.len() && cat.entries[os.entry_idx.to_u64()].kind == .Fluid { os.amount } else { 0i64 }
+    rs.hotspots.push(RsHotspot {
+        rect: sr
+        kind: .Slot { entry_idx: os.entry_idx, tag_hash: 0u64, fluid_mb: fmb, recipe_idx: ri, is_output: true, rem_entry: NONE_U32, chance_bps: os.chance_bps, catalyst: false }
+    })
+}
+
+priv fn ur_render_card(
+    mut rs: RecipeScreenState,
+    cfg: EmiConfig,
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    bom: BoMState,
+    hk: MenuHandlerKind,
+    slots: [ShadowSlot],
+    ri: u32,
+    cr: IRect,
+    mx: i32,
+    my: i32,
+    time_ms: u64,
+    cycle: u64,
+) needs { marrow.Ui } {
+    let ru: u64 = ri.to_u64()
+    let kind: RecipeKind = rx.recipes[ru].kind
+    let io: u64 = rx.recipes[ru].in_off.to_u64()
+    let il: u64 = rx.recipes[ru].in_len.to_u64()
+    let oo: u64 = rx.recipes[ru].out_off.to_u64()
+    let ol: u64 = rx.recipes[ru].out_len.to_u64()
+
+    // Action buttons on the right edge of the card (Default, Tree, Fill).
+    let chk: FillCheck = filler_check(cat, rx, hk, ri, slots)
+    let bx: i32 = cr.x + cr.w - 14i32
+    let by_bot: i32 = cr.y + cr.h - 14i32
+    let show_fill: bool = cfg.recipe_fill_btn && chk.supported && ol > 0u64
+    let show_tree: bool = cfg.recipe_tree_btn && rx.recipes[ru].supports_tree && ol > 0u64
+    let show_def: bool = cfg.recipe_default_btn && rx.recipes[ru].supports_tree && ol > 0u64
+    let fill_hov: bool = false
+    let cur_by: i32 = by_bot
+    if show_fill {
+        let fr: IRect = irect(bx, cur_by, 12i32, 12i32)
+        fill_hov = irect_contains(fr, mx, my)
+        if fill_hov { rs.hover_fill_recipe = ri }
+        draw_emi_sprite_btn(fr, 24i32, 0i32, fill_hov, chk.can_craft, "+")
+        rs.hotspots.push(RsHotspot { rect: fr, kind: .FillBtn { recipe_idx: ri, can_craft: chk.can_craft, too_small: chk.too_small } })
+        cur_by -= 13i32
+    }
+    if show_tree && cur_by >= cr.y + 2i32 {
+        let tr: IRect = irect(bx, cur_by, 12i32, 12i32)
+        let is_goal: bool = match bom.tree { .Some(t) => t.goal_recipe == ri, .None => false }
+        let vb: i32 = if is_goal { 36i32 } else { 0i32 }
+        draw_emi_sprite_btn(tr, 36i32, vb, irect_contains(tr, mx, my), true, "T")
+        rs.hotspots.push(RsHotspot { rect: tr, kind: .TreeBtn { recipe_idx: ri } })
+        cur_by -= 13i32
+    }
+    if show_def && cur_by >= cr.y + 2i32 {
+        let dr: IRect = irect(bx, cur_by, 12i32, 12i32)
+        let is_def: bool = bom_is_default_recipe(bom, cat, rx, ri)
+        let vb: i32 = if is_def { 36i32 } else { 0i32 }
+        draw_emi_sprite_btn(dr, 48i32, vb, irect_contains(dr, mx, my), true, "*")
+        rs.hotspots.push(RsHotspot { rect: dr, kind: .DefaultBtn { recipe_idx: ri, is_default: is_def } })
+    }
+    let miss_mask: u16 = if fill_hov { chk.missing_mask } else { 0u16 }
+    let prog: f32 = ((time_ms % 2000u64).to_f32()) / 2000.0f32
+    let x0: i32 = cr.x + 8i32
+    let y0: i32 = cr.y + 3i32
+
+    if kind == .CraftingShaped || kind == .CraftingShapeless {
+        let gx: i32 = x0 + 6i32
+        let gy: i32 = y0
+        for r in 0i32..3i32 {
+            for c in 0i32..3i32 {
+                draw_slot_bg(gx + c * 18i32, gy + r * 18i32, false, false)
+            }
+        }
+        for ii in 0u64..il {
+            let sl: IngredientSlot = rx.in_pool[io + ii]
+            let si: i32 = if kind == .CraftingShaped { sl.slot_idx.to_i32() } else { ii.to_i32() }
+            if si >= 0i32 && si < 9i32 {
+                let c: i32 = si % 3i32
+                let r: i32 = si / 3i32
+                let m: bool = (miss_mask & (1u16 << ii.to_u16())) != 0u16
+                ur_draw_in_slot(mut rs, cat, rx, sl, gx + c * 18i32, gy + r * 18i32, ri, cycle, m, mx, my)
+            }
+        }
+        draw_arrow(gx + 62i32, gy + 19i32, 0.0f32, false)
+        if kind == .CraftingShapeless {
+            draw_shapeless_icon(gx + 67i32, gy + 5i32)
+        }
+        if ol > 0u64 {
+            ur_draw_out_slot(mut rs, cat, rx.out_pool[oo], gx + 92i32, gy + 14i32, true, ri, mx, my)
+        }
+        if !rx.recipes[ru].note.is_empty() {
+            draw_text(rx.recipes[ru].note, gx + 60i32, gy + 44i32, 1.0f32, COL_INK_DARK_MUTED, false)
+        }
+    } else if kind == .Smelting || kind == .Blasting || kind == .Smoking || kind == .Campfire {
+        let gx: i32 = x0 + 12i32
+        let gy: i32 = cr.y + 6i32
+        if il > 0u64 {
+            ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], gx, gy, ri, cycle, (miss_mask & 1u16) != 0u16, mx, my)
+        }
+        if kind != .Campfire {
+            draw_flame(gx + 2i32, gy + 21i32, 1.0f32 - prog)
+        } else {
+            draw_flame(gx + 2i32, gy + 20i32, 1.0f32)
+        }
+        draw_arrow(gx + 34i32, gy + 11i32, prog, true)
+        if ol > 0u64 {
+            ur_draw_out_slot(mut rs, cat, rx.out_pool[oo], gx + 70i32, gy + 6i32, true, ri, mx, my)
+        }
+        let ticks: u32 = rx.recipes[ru].aux_u32
+        let secs: str = "${format_x1000(ticks * 50u32)}s"
+        draw_text_centered(secs, gx + 45i32, gy + 29i32, 1.0f32, COL_INK_DARK_MUTED, false)
+        if rx.recipes[ru].aux_i32 > 0i32 {
+            draw_text_centered("${format_x1000(rx.recipes[ru].aux_i32.to_u32())} XP", gx + 45i32, gy, 1.0f32, COL_INK_DARK_MUTED, false)
+        }
+    } else if kind == .Stonecutting {
+        let gx: i32 = x0 + 22i32
+        let gy: i32 = cr.y + 7i32
+        if il > 0u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], gx, gy, ri, cycle, (miss_mask & 1u16) != 0u16, mx, my) }
+        draw_arrow(gx + 26i32, gy + 1i32, 0.0f32, false)
+        if ol > 0u64 { ur_draw_out_slot(mut rs, cat, rx.out_pool[oo], gx + 56i32, gy - 4i32, true, ri, mx, my) }
+    } else if kind == .SmithingTransform || kind == .SmithingTrim {
+        let gx: i32 = x0 + 4i32
+        let gy: i32 = cr.y + 9i32
+        for s in 0i32..3i32 { draw_slot_bg(gx + s * 19i32, gy, false, false) }
+        for ii in 0u64..il {
+            let sl: IngredientSlot = rx.in_pool[io + ii]
+            let s: i32 = clamp_i32(sl.slot_idx.to_i32(), 0i32, 2i32)
+            ur_draw_in_slot(mut rs, cat, rx, sl, gx + s * 19i32, gy, ri, cycle, (miss_mask & (1u16 << ii.to_u16())) != 0u16, mx, my)
+        }
+        draw_arrow(gx + 63i32, gy + 1i32, 0.0f32, false)
+        if ol > 0u64 {
+            let os: OutputSlot = rx.out_pool[oo]
+            if kind == .SmithingTrim && il >= 2u64 {
+                let base_e: u32 = ridx_slot_entry(rx, rx.in_pool[io + 1u64], cycle)
+                if base_e != NONE_U32 { os.entry_idx = base_e }
+            }
+            ur_draw_out_slot(mut rs, cat, os, gx + 92i32, gy - 4i32, true, ri, mx, my)
+        }
+        if !rx.recipes[ru].note.is_empty() {
+            draw_text(rx.recipes[ru].note, gx, gy + 22i32, 1.0f32, COL_INK_DARK_MUTED, false)
+        }
+    } else if kind == .Anvil || kind == .Grinding {
+        let gx: i32 = x0 + 10i32
+        let gy: i32 = cr.y + 8i32
+        if il > 0u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], gx, gy, ri, cycle, (miss_mask & 1u16) != 0u16, mx, my) }
+        draw_plus(gx + 22i32, gy + 3i32)
+        if il > 1u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io + 1u64], gx + 37i32, gy, ri, cycle, (miss_mask & 2u16) != 0u16, mx, my) }
+        else { draw_slot_bg(gx + 37i32, gy, false, false) }
+        draw_arrow(gx + 61i32, gy + 1i32, 0.0f32, false)
+        if ol > 0u64 { ur_draw_out_slot(mut rs, cat, rx.out_pool[oo], gx + 89i32, gy - 4i32, true, ri, mx, my) }
+        if !rx.recipes[ru].note.is_empty() {
+            draw_text(rx.recipes[ru].note, gx, gy + 22i32, 1.0f32, COL_INK_DARK_MUTED, false)
+        }
+        if kind == .Anvil && rx.recipes[ru].aux_i32 > 0i32 {
+            draw_text_right("Cost: ${rx.recipes[ru].aux_i32}", cr.x + cr.w - 18i32, gy + 22i32, 1.0f32, 0x2B7A_2BFFu32, false)
+        }
+    } else if kind == .Brewing {
+        let gx: i32 = x0 + 12i32
+        let gy: i32 = cr.y + 4i32
+        // Pixel brewing stand pipes + blaze fuel bar.
+        fill_rect(gx + 49i32, gy + 18i32, 2i32, 14i32, 0x5555_55FFu32)
+        fill_rect(gx + 24i32, gy + 24i32, 52i32, 2i32, 0x5555_55FFu32)
+        fill_rect(gx + 24i32, gy + 24i32, 2i32, 8i32, 0x5555_55FFu32)
+        fill_rect(gx + 74i32, gy + 24i32, 2i32, 8i32, 0x5555_55FFu32)
+        // Blaze powder indicator.
+        let bp: u32 = catalog_find(cat, prim.id_hash_full("minecraft:blaze_powder"))
+        draw_slot_bg(gx, gy + 2i32, false, false)
+        draw_entry_icon(cat, bp, gx + 1i32, gy + 3i32, 16i32, COL_WHITE, false)
+        fill_rect(gx + 20i32, gy + 14i32, 18i32, 4i32, 0x4A4A_4AFFu32)
+        fill_rect(gx + 21i32, gy + 15i32, 16i32, 2i32, 0xFFAA_00FFu32)
+        // Reagent (top center), input bottle (bottom left), output bottle (bottom right).
+        if il > 1u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io + 1u64], gx + 41i32, gy, ri, cycle, (miss_mask & 2u16) != 0u16, mx, my) }
+        if il > 0u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], gx + 16i32, gy + 32i32, ri, cycle, (miss_mask & 1u16) != 0u16, mx, my) }
+        draw_arrow(gx + 39i32, gy + 33i32, prog, true)
+        if ol > 0u64 { ur_draw_out_slot(mut rs, cat, rx.out_pool[oo], gx + 66i32, gy + 32i32, false, ri, mx, my) }
+        draw_text("20s", gx + 90i32, gy + 37i32, 1.0f32, COL_INK_DARK_MUTED, false)
+    } else if kind == .WorldInteraction {
+        let gx: i32 = x0 + 2i32
+        let gy: i32 = cr.y + 8i32
+        if il > 0u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], gx, gy, ri, cycle, false, mx, my) }
+        draw_plus(gx + 21i32, gy + 3i32)
+        let rx_pos: i32 = gx + 35i32
+        for ii in 1u64..il {
+            if ii >= 3u64 { break }
+            ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io + ii], rx_pos, gy, ri, cycle, false, mx, my)
+            rx_pos += 19i32
+        }
+        draw_arrow(rx_pos + 3i32, gy + 1i32, 0.0f32, false)
+        let ox_pos: i32 = rx_pos + 28i32
+        for oi in 0u64..ol {
+            if oi >= 2u64 { break }
+            ur_draw_out_slot(mut rs, cat, rx.out_pool[oo + oi], ox_pos, gy, false, ri, mx, my)
+            ox_pos += 19i32
+        }
+        if !rx.recipes[ru].note.is_empty() {
+            draw_text(rx.recipes[ru].note, gx, gy + 22i32, 1.0f32, COL_INK_DARK_MUTED, false)
+        }
+    } else if kind == .Fuel {
+        let gx: i32 = x0 + 4i32
+        let gy: i32 = cr.y + 4i32
+        if il > 0u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], gx, gy, ri, cycle, false, mx, my) }
+        draw_flame(gx + 22i32, gy + 2i32, 1.0f32 - prog)
+        let ticks: u32 = rx.recipes[ru].aux_u32
+        let items_x1000: u32 = ticks * 5u32
+        draw_text("Smelts ${format_x1000(items_x1000)} items", gx + 40i32, gy + 5i32, 1.0f32, COL_INK_DARK, false)
+    } else if kind == .Composting {
+        let gx: i32 = x0 + 4i32
+        let gy: i32 = cr.y + 6i32
+        if il > 0u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], gx, gy, ri, cycle, false, mx, my) }
+        let pct: u32 = rx.recipes[ru].aux_u32 / 100u32
+        draw_arrow(gx + 24i32, gy + 1i32, 0.0f32, false)
+        if ol > 0u64 { ur_draw_out_slot(mut rs, cat, rx.out_pool[oo], gx + 52i32, gy, false, ri, mx, my) }
+        draw_text("$pct% chance", gx + 76i32, gy + 5i32, 1.0f32, COL_INK_DARK, false)
+    } else if kind == .Tag {
+        let gx: i32 = cr.x + 6i32
+        let gy: i32 = cr.y + 4i32
+        draw_text(rx.recipes[ru].note, gx, gy, 1.0f32, COL_INK_DARK, false)
+        if il > 0u64 {
+            let sl: IngredientSlot = rx.in_pool[io]
+            let cols: i32 = clamp_i32((cr.w - 12i32) / 18i32, 1i32, 8i32)
+            let rows: i32 = 5i32
+            let pp: u64 = (cols * rows).to_u64()
+            let total: u64 = sl.atom_len.to_u64()
+            let tpages: u32 = if total == 0u64 { 1u32 } else { ((total + pp - 1u64) / pp).to_u32() }
+            if rs.tag_page >= tpages { rs.tag_page = 0u32 }
+            let st: u64 = rs.tag_page.to_u64() * pp
+            let grid_x: i32 = cr.x + (cr.w - cols * 18i32) / 2i32
+            let grid_y: i32 = gy + 14i32
+            for k in 0u64..pp {
+                let idx: u64 = st + k
+                if idx >= total { break }
+                let ei: u32 = rx.atom_pool[sl.atom_off.to_u64() + idx]
+                let sx: i32 = grid_x + (k.to_i32() % cols) * 18i32
+                let sy: i32 = grid_y + (k.to_i32() / cols) * 18i32
+                draw_slot_bg(sx, sy, false, false)
+                draw_entry_icon(cat, ei, sx + 1i32, sy + 1i32, 16i32, COL_WHITE, false)
+                let sr: IRect = irect(sx, sy, 18i32, 18i32)
+                if irect_contains(sr, mx, my) { fill_rect(sx + 1i32, sy + 1i32, 16i32, 16i32, COL_HOVER) }
+                if rs.resolve_tag != 0u64 {
+                    rs.hotspots.push(RsHotspot { rect: sr, kind: .ResolvePick { entry_idx: ei } })
+                } else {
+                    rs.hotspots.push(RsHotspot { rect: sr, kind: .Slot { entry_idx: ei, tag_hash: 0u64, fluid_mb: 0i64, recipe_idx: ri, is_output: false, rem_entry: NONE_U32, chance_bps: 10000u16, catalyst: false } })
+                }
+            }
+            if tpages > 1u32 {
+                let lp: IRect = irect(cr.x + 6i32, cr.y + cr.h - 16i32, 12i32, 12i32)
+                let rp: IRect = irect(cr.x + cr.w - 18i32, cr.y + cr.h - 16i32, 12i32, 12i32)
+                draw_emi_sprite_btn(lp, 0i32, 0i32, irect_contains(lp, mx, my), true, "<")
+                draw_emi_sprite_btn(rp, 12i32, 0i32, irect_contains(rp, mx, my), true, ">")
+                draw_text_centered("${rs.tag_page + 1u32}/$tpages ($total)", cr.x + cr.w / 2i32, cr.y + cr.h - 14i32, 1.0f32, COL_INK_DARK_MUTED, false)
+                rs.hotspots.push(RsHotspot { rect: lp, kind: .TagPrev })
+                rs.hotspots.push(RsHotspot { rect: rp, kind: .TagNext })
+            } else {
+                draw_text_centered("$total item(s)", cr.x + cr.w / 2i32, cr.y + cr.h - 14i32, 1.0f32, COL_INK_DARK_MUTED, false)
+            }
+        }
+    } else if kind == .Info {
+        if il > 0u64 {
+            ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], cr.x + cr.w / 2i32 - 9i32, cr.y + 4i32, ri, cycle, false, mx, my)
+        }
+        let lines: Vec<str> = rx.recipes[ru].note.split("\n")
+        let ty: i32 = cr.y + 26i32
+        for i in 0u64..lines.len() {
+            if ty + 9i32 > cr.y + cr.h { break }
+            draw_text(lines[i], cr.x + 6i32, ty, 1.0f32, COL_INK_DARK, false)
+            ty += 10i32
+        }
+    } else {
+        // Custom / modded processing (e.g. `farmersdelight:cooking` 3x2, `farmersdelight:cutting`, `emi.api.v1`).
+        let gx: i32 = x0 + 4i32
+        let icols: i32 = if il <= 2u64 { 2i32 } else { 3i32 }
+        let irows: i32 = if il <= icols.to_u64() { 1i32 } else { 2i32 }
+        let gy: i32 = cr.y + (cr.h - irows * 18i32) / 2i32
+        for ii in 0u64..il {
+            if ii >= 6u64 { break }
+            let c: i32 = ii.to_i32() % icols
+            let r: i32 = ii.to_i32() / icols
+            ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io + ii], gx + c * 18i32, gy + r * 18i32, ri, cycle, false, mx, my)
+        }
+        let ax: i32 = gx + icols * 18i32 + 8i32
+        let ay: i32 = cr.y + (cr.h - 15i32) / 2i32
+        draw_arrow(ax, ay, prog, rx.recipes[ru].aux_u32 > 0u32)
+        let ox: i32 = ax + 28i32
+        let orows: i32 = if ol <= 2u64 { 1i32 } else { 2i32 }
+        let oy: i32 = cr.y + (cr.h - orows * 18i32) / 2i32
+        for oi in 0u64..ol {
+            if oi >= 4u64 { break }
+            let c: i32 = oi.to_i32() % 2i32
+            let r: i32 = oi.to_i32() / 2i32
+            ur_draw_out_slot(mut rs, cat, rx.out_pool[oo + oi], ox + c * 18i32, oy + r * 18i32, false, ri, mx, my)
+        }
+        if rx.recipes[ru].aux_u32 > 0u32 {
+            draw_text("${format_x1000(rx.recipes[ru].aux_u32 * 50u32)}s", ax, gy + 29i32, 1.0f32, COL_INK_DARK_MUTED, false)
+        } else if !rx.recipes[ru].note.is_empty() {
+            draw_text(rx.recipes[ru].note, gx, cr.y + cr.h - 11i32, 1.0f32, COL_INK_DARK_MUTED, false)
+        }
+    }
+}
+
+/// Returns the topmost `RsHitKind` at `(mx, my)`.
+pub fn recipe_screen_hit(rs: RecipeScreenState, mx: i32, my: i32) -> RsHitKind {
+    let i: u64 = rs.hotspots.len()
+    while i > 0u64 {
+        i -= 1u64
+        if irect_contains(rs.hotspots[i].rect, mx, my) {
+            return rs.hotspots[i].kind
+        }
+    }
+    .None
+}

@@ -1,0 +1,1344 @@
+namespace emi
+
+// Server-side `EMID` v1 datapack snapshot builder (via `Data.list_data_resources` /
+// `Data.read_data_resource`), client-side `EMID` decoder, `MRC2` v2 loader,
+// `assets/emi/recipe/additions/*.json` loader, and `VanillaPlugin` synthetic recipes.
+
+// EMID v1 record tags (after 8-byte header: magic u32, version u16=1, flags u16=0).
+priv const EMID_REC_END: u8 = 0u8
+priv const EMID_REC_FUEL_BUCKET: u8 = 1u8
+priv const EMID_REC_COMPOST_BUCKET: u8 = 2u8
+priv const EMID_REC_ENCHANT: u8 = 3u8
+priv const EMID_REC_RECIPE: u8 = 4u8
+priv const EMID_REC_TRANSFORM: u8 = 5u8
+
+// Compact EMID recipe kind codes.
+priv const ERK_SHAPED: u8 = 0u8
+priv const ERK_SHAPELESS: u8 = 1u8
+priv const ERK_SMELTING: u8 = 2u8
+priv const ERK_BLASTING: u8 = 3u8
+priv const ERK_SMOKING: u8 = 4u8
+priv const ERK_CAMPFIRE: u8 = 5u8
+priv const ERK_STONECUT: u8 = 6u8
+priv const ERK_SMITH_XFORM: u8 = 7u8
+priv const ERK_SMITH_TRIM: u8 = 8u8
+priv const ERK_BREWING: u8 = 9u8
+priv const ERK_CUSTOM: u8 = 10u8
+
+// Transform tool codes for `EMID_REC_TRANSFORM`.
+priv const ETF_AXE: u8 = 0u8
+priv const ETF_HOE: u8 = 1u8
+priv const ETF_SHOVEL: u8 = 2u8
+priv const ETF_HONEYCOMB: u8 = 3u8
+
+/// Reads a full stacked-resource listing from `marrow.Data.list_data_resources`.
+pub fn data_list_all(domain: u8, prefix: str, suffix: str) -> Vec<(str, u32)> needs { marrow.Data } {
+    let out: Vec<(str, u32)> = Vec.new<(str, u32)>()
+    let probe: [u8; 1] = [0u8; 1]
+    let need: i64 = marrow.Data.list_data_resources(domain, prefix, suffix, mut probe[0u64..0u64])
+    if need <= 0i64 || need > 4_194_304i64 { return out }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Data.list_data_resources(domain, prefix, suffix, mut buf.items.slice_mut(0u64, need.to_u64()))
+    if got <= 0i64 { return out }
+    let n: u64 = if got.to_u64() < buf.len() { got.to_u64() } else { buf.len() }
+    let raw: [u8] = buf.view_of()[0u64..n]
+    let i: u64 = 0u64
+    while i < n {
+        let s: u64 = i
+        let tab: u64 = n
+        while i < n && raw[i] != 10u8 {
+            if raw[i] == 9u8 && tab == n { tab = i }
+            i += 1u64
+        }
+        let end: u64 = i
+        if i < n { i += 1u64 }
+        if tab < end && tab > s {
+            let id: str = std.text.from_utf8_slice(raw[s..tab]) ?? ""
+            let depth: u32 = 0u32
+            let k: u64 = tab + 1u64
+            while k < end {
+                let c: u8 = raw[k]
+                if c >= 48u8 && c <= 57u8 { depth = depth * 10u32 + (c - 48u8).to_u32() }
+                k += 1u64
+            }
+            if !id.is_empty() && depth > 0u32 {
+                out.push((move id, depth))
+            }
+        }
+    }
+    out
+}
+
+/// Reads one layer of a resource from `marrow.Data.read_data_resource` (bounded to `max_bytes`).
+pub fn data_read_one(domain: u8, id: str, stack_idx: u32, max_bytes: u64) -> Option<Vec<u8>> needs { marrow.Data } {
+    let probe: [u8; 1] = [0u8; 1]
+    let need: i64 = marrow.Data.read_data_resource(domain, id, stack_idx, mut probe[0u64..0u64])
+    if need <= 0i64 || need.to_u64() > max_bytes { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let got: i64 = marrow.Data.read_data_resource(domain, id, stack_idx, mut buf.items.slice_mut(0u64, need.to_u64()))
+    if got != need { return .None }
+    .Some(move buf)
+}
+
+/// Strips a directory prefix and `".json"` suffix from `"ns:dir/foo/bar.json"` -> `"ns:foo/bar"`.
+pub fn resource_id_to_entry_id(res_id: str, dir_prefix: str) -> str {
+    let (ns, path): (str, str) = split_id(res_id)
+    let p: str = path
+    let pref: str = "$dir_prefix/"
+    if p.starts_with(pref) {
+        p = p[pref.len()..p.len()].clone()
+    }
+    if p.ends_with(".json") && p.len() > 5u64 {
+        p = p[0u64..(p.len() - 5u64)].clone()
+    }
+    "$ns:$p"
+}
+
+priv fn rl_basename(path: str) -> str {
+    let n: u64 = path.len()
+    let last: u64 = 0u64
+    for i in 0u64..n {
+        if path.byte(i) == 47u8 || path.byte(i) == 58u8 { last = i + 1u64 }
+    }
+    let s: str = path[last..n].clone()
+    if s.ends_with(".json") && s.len() > 5u64 { s[0u64..(s.len() - 5u64)].clone() } else { s }
+}
+
+/// Builds the compact `EMID` v1 datapack snapshot on the server from live `ResourceManager`.
+pub fn emid_build_server_snapshot() -> Vec<u8> needs { marrow.Data } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    b.push_u32_le(EMID_MAGIC)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+
+    // 1. Live context_int_provider overrides (fuel burn times & compost chances).
+    let cips: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "context_int_provider", ".json")
+    for i in 0u64..cips.len() {
+        let base: str = rl_basename(cips[i].0)
+        let fb: Option<u8> = fuel_bucket_for_provider(base)
+        let cb: Option<u8> = compost_bucket_for_provider(base)
+        if fb is .None && cb is .None { continue }
+        let .Some(raw) = data_read_one(marrow.DATA_DOMAIN_SERVER, cips[i].0, cips[i].1 - 1u32, 16_384u64) else { continue }
+        let .Some(doc) = json_parse(raw.view_of()) else { continue }
+        if fb is .Some(bi) {
+            let ticks: i64 = if j_kind(doc, 0u32) == .Num { j_i64(doc, 0u32, 0i64) } else { j_get_i64(doc, 0u32, "left", 0i64) }
+            if ticks > 0i64 && ticks <= 1_000_000i64 {
+                b.push_byte(EMID_REC_FUEL_BUCKET)
+                b.push_byte(bi)
+                b.push_u32_le(ticks.to_u32())
+            }
+        } else if cb is .Some(bi) {
+            let bps: i64 = rl_parse_compost_bps(doc)
+            if bps > 0i64 && bps <= 10000i64 {
+                b.push_byte(EMID_REC_COMPOST_BUCKET)
+                b.push_byte(bi)
+                b.push_u16_le(bps.to_u16())
+            }
+        }
+    }
+
+    // 2. Live enchantments (`data/*/enchantment/*.json`).
+    let enchs: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "enchantment", ".json")
+    for i in 0u64..enchs.len() {
+        let .Some(raw) = data_read_one(marrow.DATA_DOMAIN_SERVER, enchs[i].0, enchs[i].1 - 1u32, 65_536u64) else { continue }
+        let .Some(doc) = json_parse(raw.view_of()) else { continue }
+        if j_kind(doc, 0u32) != .Obj { continue }
+        let eid: str = resource_id_to_entry_id(enchs[i].0, "enchantment")
+        let max_l: u32 = clamp_i64(j_get_i64(doc, 0u32, "max_level", 1i64), 1i64, 10i64).to_u32()
+        let cost: u32 = clamp_i64(j_get_i64(doc, 0u32, "anvil_cost", 1i64), 1i64, 64i64).to_u32()
+        let sup: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "supported_items"))
+        let (_, ep): (str, str) = split_id(eid)
+        let dname: str = title_case_path(ep)
+        if b.len() + 512u64 < EMID_MAX_BYTES {
+            b.push_byte(EMID_REC_ENCHANT)
+            emid_push_str(mut b, eid)
+            b.push_byte(max_l.to_u8())
+            b.push_byte(cost.to_u8())
+            emid_push_str(mut b, sup)
+            emid_push_str(mut b, dname)
+        }
+    }
+
+    // 3. Live `block_transformer/*.json` (axe stripping/scraping/unwaxing, hoe, shovel, honeycomb).
+    let bts: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "block_transformer", ".json")
+    for i in 0u64..bts.len() {
+        let base: str = rl_basename(bts[i].0)
+        let tool: u8 = if base == "axe" { ETF_AXE }
+            else if base == "hoe" { ETF_HOE }
+            else if base == "shovel" { ETF_SHOVEL }
+            else if base == "honeycomb" { ETF_HONEYCOMB }
+            else { 255u8 }
+        if tool == 255u8 { continue }
+        let .Some(raw) = data_read_one(marrow.DATA_DOMAIN_SERVER, bts[i].0, bts[i].1 - 1u32, 262_144u64) else { continue }
+        rl_encode_block_transformer(mut b, tool, raw.view_of())
+    }
+
+    // 4. All `data/*/recipe/*.json` (vanilla 26.4.1 + modded + brewing + smithing_trim + marrow:custom_crafting).
+    let recs: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "recipe", ".json")
+    for i in 0u64..recs.len() {
+        if b.len() + 4096u64 >= EMID_MAX_BYTES { break }
+        let .Some(raw) = data_read_one(marrow.DATA_DOMAIN_SERVER, recs[i].0, recs[i].1 - 1u32, 65_536u64) else { continue }
+        let rid: str = resource_id_to_entry_id(recs[i].0, "recipe")
+        emid_encode_recipe_json(mut b, rid, raw.view_of())
+    }
+
+    // 5. All `data/*/marrow_recipe/*.json` (e.g. `farmersdelight:cooking` & `farmersdelight:cutting`).
+    let mrecs: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "marrow_recipe", ".json")
+    for i in 0u64..mrecs.len() {
+        if b.len() + 4096u64 >= EMID_MAX_BYTES { break }
+        let .Some(raw) = data_read_one(marrow.DATA_DOMAIN_SERVER, mrecs[i].0, mrecs[i].1 - 1u32, 65_536u64) else { continue }
+        let rid: str = resource_id_to_entry_id(mrecs[i].0, "marrow_recipe")
+        emid_encode_recipe_json(mut b, rid, raw.view_of())
+    }
+
+    b.push_byte(EMID_REC_END)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rl_parse_compost_bps(doc: JDoc) -> i64 {
+    if j_kind(doc, 0u32) == .Num {
+        return if j_i64(doc, 0u32, 0i64) >= 1i64 { 10000i64 } else { 0i64 }
+    }
+    let def: u32 = j_get(doc, 0u32, "default")
+    let dist: u32 = j_get(doc, if def != NONE_U32 { def } else { 0u32 }, "distribution")
+    if j_kind(doc, dist) != .Arr { return 0i64 }
+    let w_pos: i64 = 0i64
+    let w_tot: i64 = 0i64
+    for i in 0u32..j_len(doc, dist) {
+        let el: u32 = j_at(doc, dist, i)
+        let d: i64 = j_get_i64(doc, el, "data", 0i64)
+        let w: i64 = j_get_i64(doc, el, "weight", 0i64)
+        if w > 0i64 {
+            w_tot += w
+            if d > 0i64 { w_pos += w }
+        }
+    }
+    if w_tot <= 0i64 { 0i64 } else { (w_pos * 10000i64) / w_tot }
+}
+
+priv fn rl_encode_block_transformer(mut b: std.bytes.Bytes, tool: u8, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    if j_kind(doc, 0u32) != .Arr { return }
+    for ai in 0u32..j_len(doc, 0u32) {
+        let entry: u32 = j_at(doc, 0u32, ai)
+        let bsp: u32 = j_get(doc, entry, "block_state_provider")
+        let rules: u32 = j_get(doc, bsp, "rules")
+        if j_kind(doc, rules) != .Arr { continue }
+        for ri in 0u32..j_len(doc, rules) {
+            if b.len() + 256u64 >= EMID_MAX_BYTES { return }
+            let rule: u32 = j_at(doc, rules, ri)
+            let cond: u32 = j_get(doc, rule, "if_true")
+            let then_n: u32 = j_get(doc, rule, "then")
+            let src_spec: str = rl_extract_bt_src(doc, cond)
+            let dst_id: str = rl_extract_bt_dst(doc, then_n)
+            if !src_spec.is_empty() && !dst_id.is_empty() && src_spec != dst_id {
+                b.push_byte(EMID_REC_TRANSFORM)
+                b.push_byte(tool)
+                emid_push_str(mut b, src_spec)
+                emid_push_str(mut b, dst_id)
+            }
+        }
+    }
+}
+
+priv fn rl_extract_bt_src(doc: JDoc, cond: u32) -> str {
+    let ty: str = j_get_str(doc, cond, "type")
+    if ty == "minecraft:matching_blocks" {
+        let bn: u32 = j_get(doc, cond, "blocks")
+        return rl_encode_ing_spec(doc, bn)
+    }
+    if ty == "minecraft:matching_block_tag" {
+        let off: u32 = j_get(doc, cond, "offset")
+        if off != NONE_U32 { return "" }
+        let tg: str = j_get_str(doc, cond, "tag")
+        if !tg.is_empty() { return "#${normalize_id(tg)}" }
+    }
+    if ty == "minecraft:all_of" {
+        let preds: u32 = j_get(doc, cond, "predicates")
+        if j_kind(doc, preds) == .Arr {
+            for i in 0u32..j_len(doc, preds) {
+                let s: str = rl_extract_bt_src(doc, j_at(doc, preds, i))
+                if !s.is_empty() { return s }
+            }
+        }
+    }
+    ""
+}
+
+priv fn rl_extract_bt_dst(doc: JDoc, then_n: u32) -> str {
+    let src: u32 = j_get(doc, then_n, "source")
+    if j_kind(doc, src) == .Obj {
+        let id: str = j_get_str(doc, src, "id")
+        if !id.is_empty() { return normalize_id(id) }
+    }
+    let st: u32 = j_get(doc, then_n, "state")
+    if j_kind(doc, st) == .Obj {
+        let nm: str = j_get_str(doc, st, "Name")
+        if !nm.is_empty() { return normalize_id(nm) }
+    }
+    ""
+}
+
+/// Encodes a 26.4.1 (or 1.21-style `{item}`/`{tag}`) JSON ingredient node into a compact `|`-joined spec.
+priv fn rl_encode_ing_spec(doc: JDoc, node: u32) -> str {
+    let k: JKind = j_kind(doc, node)
+    if k == .Str {
+        let s: str = j_str(doc, node)
+        if s.is_empty() { return "" }
+        if s.starts_with("#") { return "#${normalize_id(s[1u64..s.len()].clone())}" }
+        return normalize_id(s)
+    }
+    if k == .Obj {
+        let it: str = j_get_str(doc, node, "item")
+        if !it.is_empty() {
+            let pc: u32 = j_get(doc, node, "potion_contents")
+            if j_kind(doc, pc) == .Obj {
+                let pot: str = j_get_str(doc, pc, "potions")
+                let pot2: str = if pot.is_empty() { j_get_str(doc, pc, "potion") } else { pot }
+                if !pot2.is_empty() {
+                    let (_, pp): (str, str) = split_id(pot2)
+                    return "${normalize_id(it)}/$pp"
+                }
+            }
+            if it.starts_with("#") { return "#${normalize_id(it[1u64..it.len()].clone())}" }
+            return normalize_id(it)
+        }
+        let tg: str = j_get_str(doc, node, "tag")
+        if !tg.is_empty() { return "#${normalize_id(tg)}" }
+        let id: str = j_get_str(doc, node, "id")
+        if !id.is_empty() { return normalize_id(id) }
+        return ""
+    }
+    if k == .Arr {
+        let out: str = ""
+        let lim: u32 = j_len(doc, node)
+        for i in 0u32..lim {
+            if i >= 64u32 { break }
+            let part: str = rl_encode_ing_spec(doc, j_at(doc, node, i))
+            if !part.is_empty() {
+                if !out.is_empty() { out.push("|") }
+                out.push(part)
+            }
+        }
+        return out
+    }
+    ""
+}
+
+priv fn rl_parse_result(doc: JDoc, node: u32) -> (str, i64, u16) {
+    let k: JKind = j_kind(doc, node)
+    if k == .Str {
+        let s: str = j_str(doc, node)
+        if s.is_empty() { return ("", 0i64, 10000u16) }
+        return (normalize_id(s), 1i64, 10000u16)
+    }
+    if k != .Obj { return ("", 0i64, 10000u16) }
+    // Handle `{ "item": { "id": ..., "count": ... }, "chance": 0.5 }` (farmersdelight:cutting).
+    let inner_it: u32 = j_get(doc, node, "item")
+    let ch_x: i64 = if j_get(doc, node, "chance") != NONE_U32 { j_x1000(doc, j_get(doc, node, "chance"), 1000i64) } else { 1000i64 }
+    let ch_bps: u16 = clamp_i64(ch_x * 10i64, 1i64, 10000i64).to_u16()
+    let target: u32 = if j_kind(doc, inner_it) == .Obj { inner_it } else { node }
+    let id: str = j_get_str(doc, target, "id")
+    if id.is_empty() { id = j_get_str(doc, target, "item") }
+    if id.is_empty() { return ("", 0i64, 10000u16) }
+    id = normalize_id(id)
+    let comps: u32 = j_get(doc, target, "components")
+    if j_kind(doc, comps) == .Obj {
+        let pc: u32 = j_get(doc, comps, "minecraft:potion_contents")
+        if j_kind(doc, pc) == .Obj {
+            let pot: str = j_get_str(doc, pc, "potion")
+            if !pot.is_empty() {
+                let (_, pp): (str, str) = split_id(pot)
+                id = "$id/$pp"
+            }
+        } else if j_kind(doc, pc) == .Str {
+            let pot: str = j_str(doc, pc)
+            if !pot.is_empty() {
+                let (_, pp): (str, str) = split_id(pot)
+                id = "$id/$pp"
+            }
+        }
+    }
+    let cnt: i64 = clamp_i64(j_get_i64(doc, target, "count", 1i64), 1i64, 99i64)
+    (move id, cnt, ch_bps)
+}
+
+priv fn rl_write_rec(
+    mut b: std.bytes.Bytes,
+    rid: str,
+    cat_id: str,
+    erk: u8,
+    w: u8,
+    h: u8,
+    flags: u8,
+    aux_u32: u32,
+    aux_i32: i32,
+    note: str,
+    ins: [(u8, u8, i64, str)],
+    outs: [(str, i64, u16)],
+) {
+    if ins.len() > 16u64 || outs.len() > 8u64 { return }
+    b.push_byte(EMID_REC_RECIPE)
+    b.push_byte(erk)
+    b.push_byte(w)
+    b.push_byte(h)
+    b.push_byte(flags)
+    b.push_u32_le(aux_u32)
+    b.push_u32_le(aux_i32.to_u32())
+    emid_push_str(mut b, rid)
+    emid_push_str(mut b, cat_id)
+    emid_push_str(mut b, note)
+    b.push_byte(ins.len().to_u8())
+    for i in 0u64..ins.len() {
+        b.push_byte(ins[i].0) // slot_idx
+        b.push_byte(ins[i].1) // catalyst (0/1)
+        b.push_u32_le(clamp_i64(ins[i].2, 1i64, 1_000_000i64).to_u32())
+        emid_push_str(mut b, ins[i].3)
+    }
+    b.push_byte(outs.len().to_u8())
+    for i in 0u64..outs.len() {
+        emid_push_str(mut b, outs[i].0)
+        b.push_u32_le(clamp_i64(outs[i].1, 1i64, 1_000_000i64).to_u32())
+        b.push_u16_le(outs[i].2)
+    }
+}
+
+/// Parses one recipe JSON (`data/*/recipe/*.json` or `marrow_recipe/*.json`) and appends to `b`.
+pub fn emid_encode_recipe_json(mut b: std.bytes.Bytes, rid: str, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    if j_kind(doc, 0u32) != .Obj { return }
+    let ty: str = normalize_id(j_get_str(doc, 0u32, "type"))
+    if ty.is_empty() { return }
+
+    if ty == "minecraft:crafting_shaped" || (ty == "marrow:custom_crafting" && j_kind(doc, j_get(doc, 0u32, "pattern")) == .Arr) {
+        let pat: u32 = j_get(doc, 0u32, "pattern")
+        let key: u32 = j_get(doc, 0u32, "key")
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_get(doc, 0u32, "result"))
+        if j_kind(doc, pat) != .Arr || j_kind(doc, key) != .Obj || oid.is_empty() { return }
+        let h: u32 = j_len(doc, pat)
+        if h == 0u32 || h > 3u32 { return }
+        let w: u32 = 0u32
+        let ins: Vec<(u8, u8, i64, str)> = Vec.new<(u8, u8, i64, str)>()
+        for ry in 0u32..h {
+            let row: str = j_str(doc, j_at(doc, pat, ry))
+            if row.len() > 3u64 { return }
+            if row.len().to_u32() > w { w = row.len().to_u32() }
+            for rx in 0u64..row.len() {
+                let ch: u8 = row.byte(rx)
+                if ch == 32u8 { continue }
+                let ks: str = row[rx..(rx + 1u64)].clone()
+                let kn: u32 = j_get(doc, key, ks)
+                let spec: str = rl_encode_ing_spec(doc, kn)
+                if spec.is_empty() { return }
+                let slot: u8 = (ry * 3u32 + rx.to_u32()).to_u8()
+                ins.push((slot, 0u8, 1i64, move spec))
+            }
+        }
+        if w == 0u32 || ins.is_empty() { return }
+        // flags: bit 0 = supports_tree, bit 1 = is_special
+        let fl: u8 = if ty == "marrow:custom_crafting" { 1u8 } else { 1u8 }
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPED, w.to_u8(), h.to_u8(), fl, 0u32, 0i32, "", ins.view_of(), [(oid, ocnt, och)])
+        return
+    }
+    if ty == "minecraft:crafting_shapeless" || (ty == "marrow:custom_crafting" && j_kind(doc, j_get(doc, 0u32, "ingredients")) == .Arr) {
+        let arr: u32 = j_get(doc, 0u32, "ingredients")
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_get(doc, 0u32, "result"))
+        if j_kind(doc, arr) != .Arr || oid.is_empty() { return }
+        let n: u32 = j_len(doc, arr)
+        if n == 0u32 || n > 9u32 { return }
+        let ins: Vec<(u8, u8, i64, str)> = Vec.new<(u8, u8, i64, str)>()
+        for i in 0u32..n {
+            let spec: str = rl_encode_ing_spec(doc, j_at(doc, arr, i))
+            if spec.is_empty() { return }
+            ins.push((i.to_u8(), 0u8, 1i64, move spec))
+        }
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPELESS, 0u8, 0u8, 1u8, 0u32, 0i32, "", ins.view_of(), [(oid, ocnt, och)])
+        return
+    }
+    if ty == "minecraft:crafting_transmute" {
+        let inp: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "input"))
+        let mat: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "material"))
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_get(doc, 0u32, "result"))
+        if inp.is_empty() || mat.is_empty() || oid.is_empty() { return }
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPELESS, 0u8, 0u8, 1u8, 0u32, 0i32, "",
+            [(0u8, 0u8, 1i64, inp), (1u8, 0u8, 1i64, mat)], [(oid, ocnt, och)])
+        return
+    }
+    if ty == "minecraft:crafting_dye" {
+        let tgt: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "target"))
+        let dye: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "dye"))
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_get(doc, 0u32, "result"))
+        if tgt.is_empty() || dye.is_empty() || oid.is_empty() { return }
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPELESS, 0u8, 0u8, 2u8, 0u32, 0i32, "Dyeable",
+            [(0u8, 0u8, 1i64, tgt), (1u8, 0u8, 1i64, dye)], [(oid, ocnt, och)])
+        return
+    }
+    if ty == "minecraft:crafting_decorated_pot" {
+        let bk: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "back"))
+        let lf: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "left"))
+        let rt: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "right"))
+        let fr: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "front"))
+        if bk.is_empty() || lf.is_empty() || rt.is_empty() || fr.is_empty() { return }
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPED, 3u8, 3u8, 1u8, 0u32, 0i32, "",
+            [(1u8, 0u8, 1i64, bk), (3u8, 0u8, 1i64, lf), (5u8, 0u8, 1i64, rt), (7u8, 0u8, 1i64, fr)],
+            [("minecraft:decorated_pot", 1i64, 10000u16)])
+        return
+    }
+    if ty == "minecraft:crafting_special_bannerduplicate" {
+        let bn: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "banner"))
+        if bn.is_empty() { return }
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPELESS, 0u8, 0u8, 2u8, 0u32, 0i32, "Copies pattern",
+            [(0u8, 1u8, 1i64, bn.clone()), (1u8, 0u8, 1i64, bn.clone())], [(bn, 1i64, 10000u16)])
+        return
+    }
+    if ty == "minecraft:crafting_special_bookcloning" {
+        let src: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "source"))
+        let mat: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "material"))
+        if src.is_empty() || mat.is_empty() { return }
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPELESS, 0u8, 0u8, 2u8, 0u32, 0i32, "Clones book",
+            [(0u8, 1u8, 1i64, src), (1u8, 0u8, 1i64, mat)], [("minecraft:written_book", 1i64, 10000u16)])
+        return
+    }
+    if ty == "minecraft:crafting_special_mapextending" {
+        let mp: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "map"))
+        let mat: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "material"))
+        if mp.is_empty() || mat.is_empty() { return }
+        let ins: Vec<(u8, u8, i64, str)> = Vec.new<(u8, u8, i64, str)>()
+        for s in 0u8..9u8 {
+            if s == 4u8 { ins.push((s, 0u8, 1i64, mp.clone())) }
+            else { ins.push((s, 0u8, 1i64, mat.clone())) }
+        }
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPED, 3u8, 3u8, 2u8, 0u32, 0i32, "Zooms out map",
+            ins.view_of(), [("minecraft:filled_map", 1i64, 10000u16)])
+        return
+    }
+    if ty == "minecraft:crafting_special_firework_star" {
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPELESS, 0u8, 0u8, 2u8, 0u32, 0i32, "Optional shape/effect",
+            [(0u8, 0u8, 1i64, "minecraft:gunpowder"), (1u8, 0u8, 1i64, "#minecraft:dyes")],
+            [("minecraft:firework_star", 1i64, 10000u16)])
+        return
+    }
+    if ty == "minecraft:crafting_special_firework_star_fade" {
+        rl_write_rec(mut b, rid, "minecraft:crafting", ERK_SHAPELESS, 0u8, 0u8, 2u8, 0u32, 0i32, "Adds fade color",
+            [(0u8, 0u8, 1i64, "minecraft:firework_star"), (1u8, 0u8, 1i64, "#minecraft:dyes")],
+            [("minecraft:firework_star", 1i64, 10000u16)])
+        return
+    }
+    if ty == "minecraft:smelting" || ty == "minecraft:blasting" || ty == "minecraft:smoking" || ty == "minecraft:campfire_cooking" {
+        let inp: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "ingredient"))
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_get(doc, 0u32, "result"))
+        if inp.is_empty() || oid.is_empty() { return }
+        let def_t: i64 = if ty == "minecraft:smelting" { 200i64 } else if ty == "minecraft:campfire_cooking" { 600i64 } else { 100i64 }
+        let ticks: u32 = clamp_i64(j_get_i64(doc, 0u32, "cookingtime", def_t), 1i64, 72000i64).to_u32()
+        let xp_n: u32 = j_get(doc, 0u32, "experience")
+        let xp: i32 = if xp_n != NONE_U32 { clamp_i64(j_x1000(doc, xp_n, 0i64), 0i64, 1_000_000i64).to_i32() } else { 0i32 }
+        let erk: u8 = if ty == "minecraft:smelting" { ERK_SMELTING }
+            else if ty == "minecraft:blasting" { ERK_BLASTING }
+            else if ty == "minecraft:smoking" { ERK_SMOKING }
+            else { ERK_CAMPFIRE }
+        rl_write_rec(mut b, rid, ty, erk, 0u8, 0u8, 1u8, ticks, xp, "", [(0u8, 0u8, 1i64, inp)], [(oid, ocnt, och)])
+        return
+    }
+    if ty == "minecraft:stonecutting" {
+        let inp: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "ingredient"))
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_get(doc, 0u32, "result"))
+        if inp.is_empty() || oid.is_empty() { return }
+        rl_write_rec(mut b, rid, ty, ERK_STONECUT, 0u8, 0u8, 1u8, 0u32, 0i32, "", [(0u8, 0u8, 1i64, inp)], [(oid, ocnt, och)])
+        return
+    }
+    if ty == "minecraft:smithing_transform" {
+        let tpl: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "template"))
+        let base: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "base"))
+        let add: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "addition"))
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_get(doc, 0u32, "result"))
+        if base.is_empty() || oid.is_empty() { return }
+        let ins: Vec<(u8, u8, i64, str)> = Vec.new<(u8, u8, i64, str)>()
+        if !tpl.is_empty() { ins.push((0u8, 0u8, 1i64, tpl)) }
+        ins.push((1u8, 0u8, 1i64, base))
+        if !add.is_empty() { ins.push((2u8, 0u8, 1i64, add)) }
+        rl_write_rec(mut b, rid, "minecraft:smithing", ERK_SMITH_XFORM, 0u8, 0u8, 1u8, 0u32, 0i32, "", ins.view_of(), [(oid, ocnt, och)])
+        return
+    }
+    if ty == "minecraft:smithing_trim" {
+        let tpl: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "template"))
+        let base: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "base"))
+        let add: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "addition"))
+        let pat: str = j_get_str(doc, 0u32, "pattern")
+        if tpl.is_empty() || base.is_empty() || add.is_empty() { return }
+        let (_, pp): (str, str) = split_id(pat)
+        let note: str = "${title_case_path(pp)} Trim"
+        rl_write_rec(mut b, rid, "minecraft:smithing", ERK_SMITH_TRIM, 0u8, 0u8, 2u8, 0u32, 0i32, note,
+            [(0u8, 0u8, 1i64, tpl), (1u8, 0u8, 1i64, base), (2u8, 0u8, 1i64, add)],
+            [("minecraft:iron_chestplate", 1i64, 10000u16)])
+        return
+    }
+    if ty == "minecraft:brewing" {
+        let inp: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "input"))
+        let rea: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "reagent"))
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_get(doc, 0u32, "output"))
+        if inp.is_empty() || rea.is_empty() || oid.is_empty() { return }
+        rl_write_rec(mut b, rid, "minecraft:brewing", ERK_BREWING, 0u8, 0u8, 1u8, 400u32, 0i32, "",
+            [(0u8, 0u8, 1i64, inp), (1u8, 0u8, 1i64, rea)], [(oid, ocnt, och)])
+        return
+    }
+    // Generic modded processing recipe (`farmersdelight:cooking`, `farmersdelight:cutting`, etc.).
+    if !ty.starts_with("minecraft:") && ty != "marrow:custom_crafting" {
+        let ins: Vec<(u8, u8, i64, str)> = Vec.new<(u8, u8, i64, str)>()
+        let arr: u32 = j_get(doc, 0u32, "ingredients")
+        if j_kind(doc, arr) == .Arr {
+            for i in 0u32..j_len(doc, arr) {
+                if ins.len() >= 12u64 { break }
+                let spec: str = rl_encode_ing_spec(doc, j_at(doc, arr, i))
+                if !spec.is_empty() { ins.push((ins.len().to_u8(), 0u8, 1i64, move spec)) }
+            }
+        } else {
+            let one: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "ingredient"))
+            if !one.is_empty() { ins.push((0u8, 0u8, 1i64, move one)) }
+        }
+        let cont: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "container"))
+        if !cont.is_empty() && ins.len() < 14u64 {
+            ins.push((ins.len().to_u8(), 0u8, 1i64, move cont))
+        }
+        let tool: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "tool"))
+        if !tool.is_empty() && ins.len() < 15u64 {
+            ins.push((ins.len().to_u8(), 1u8, 1i64, move tool))
+        }
+        let outs: Vec<(str, i64, u16)> = Vec.new<(str, i64, u16)>()
+        let rn: u32 = j_get(doc, 0u32, "result")
+        if j_kind(doc, rn) == .Arr {
+            for i in 0u32..j_len(doc, rn) {
+                if outs.len() >= 6u64 { break }
+                let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_at(doc, rn, i))
+                if !oid.is_empty() { outs.push((move oid, ocnt, och)) }
+            }
+        } else {
+            let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, rn)
+            if !oid.is_empty() { outs.push((move oid, ocnt, och)) }
+        }
+        if ins.is_empty() || outs.is_empty() { return }
+        let ticks: u32 = clamp_i64(j_get_i64(doc, 0u32, "cookingtime", 0i64), 0i64, 72000i64).to_u32()
+        let xp_n: u32 = j_get(doc, 0u32, "experience")
+        let xp: i32 = if xp_n != NONE_U32 { clamp_i64(j_x1000(doc, xp_n, 0i64), 0i64, 1_000_000i64).to_i32() } else { 0i32 }
+        rl_write_rec(mut b, rid, ty, ERK_CUSTOM, 0u8, 0u8, 1u8, ticks, xp, "", ins.view_of(), outs.view_of())
+    }
+}
+
+/// First pass of `EMID` decoding: updates `cat.fuel_ticks`, `cat.compost_bps`, and `cat.enchantments`.
+pub fn emid_apply_catalog_meta(mut cat: EmiCatalog, raw: [u8]) -> bool {
+    if raw.len() < 8u64 || wire.get_u32_le(raw, 0u64) != EMID_MAGIC || wire.get_u16_le(raw, 4u64) != 1u16 {
+        return false
+    }
+    cat.enchantments.clear()
+    let pos: u64 = 8u64
+    while pos < raw.len() {
+        let tag: u8 = raw[pos]
+        pos += 1u64
+        if tag == EMID_REC_END { break }
+        if tag == EMID_REC_FUEL_BUCKET {
+            if pos + 5u64 > raw.len() { return false }
+            let bi: u64 = raw[pos].to_u64()
+            let tv: u32 = wire.get_u32_le(raw, pos + 1u64)
+            pos += 5u64
+            if bi < FUEL_BUCKET_COUNT { cat.fuel_ticks[bi] = tv }
+        } else if tag == EMID_REC_COMPOST_BUCKET {
+            if pos + 3u64 > raw.len() { return false }
+            let bi: u64 = raw[pos].to_u64()
+            let bv: u16 = wire.get_u16_le(raw, pos + 1u64)
+            pos += 3u64
+            if bi < COMPOST_BUCKET_COUNT { cat.compost_bps[bi] = bv }
+        } else if tag == EMID_REC_ENCHANT {
+            let .Some(eid) = emid_read_str(raw, mut pos) else { return false }
+            if pos + 2u64 > raw.len() { return false }
+            let ml: u32 = raw[pos].to_u32()
+            let cost: u32 = raw[pos + 1u64].to_u32()
+            pos += 2u64
+            let .Some(sup) = emid_read_str(raw, mut pos) else { return false }
+            let .Some(dn) = emid_read_str(raw, mut pos) else { return false }
+            cat.enchantments.push((move eid, ml, move sup, cost, move dn))
+        } else {
+            // Recipes and transforms always follow meta records; stop early on first pass.
+            break
+        }
+    }
+    true
+}
+
+/// Resolves a `|`-joined ingredient spec (`"ns:item"`, `"#ns:tag"`, or `"a|b"`) into `(atoms, tag_hash)`.
+pub fn resolve_ing_spec(cat: EmiCatalog, spec: str, allow_block_tag: bool) -> (Vec<u32>, u64) {
+    let atoms: Vec<u32> = Vec.new<u32>()
+    if spec.is_empty() { return (move atoms, 0u64) }
+    let parts: Vec<str> = spec.split("|")
+    let single_tag: u64 = 0u64
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].clone()
+        if p.is_empty() { continue }
+        if p.starts_with("#") {
+            let tid: str = p[1u64..p.len()].clone()
+            let th: u64 = prim.id_hash_full(tid)
+            if parts.len() == 1u64 { single_tag = th }
+            let ti_opt: Option<u32> = if allow_block_tag {
+                match cat.block_tag_by_hash.lookup(th) {
+                    .Some(x) => .Some(x)
+                    .None => cat.tag_by_hash.lookup(th)
+                }
+            } else {
+                cat.tag_by_hash.lookup(th)
+            }
+            if ti_opt is .Some(ti) {
+                for mi in 0u64..cat.tags[ti.to_u64()].members.len() {
+                    let me: u32 = cat.tags[ti.to_u64()].members[mi]
+                    if !atoms.contains(me) { atoms.push(me) }
+                }
+            }
+        } else {
+            let ei: u32 = catalog_find(cat, prim.id_hash_full(p))
+            if ei != NONE_U32 && !atoms.contains(ei) { atoms.push(ei) }
+        }
+    }
+    (move atoms, single_tag)
+}
+
+priv fn rl_ensure_custom_cat(mut rx: EmiRecipeIndex, cat: EmiCatalog, cat_id: str) -> u32 {
+    let h: u64 = prim.id_hash_full(cat_id)
+    if rx.cat_by_hash.lookup(h) is .Some(i) { return i }
+    if cat_id == "farmersdelight:cooking" {
+        let ci: u32 = ridx_add_category(mut rx, cat, cat_id, "Cooking Pot", "farmersdelight:cooking_pot", -500i32, .None, NONE_U32)
+        ridx_add_workstation(mut rx, ci, "farmersdelight:cooking_pot")
+        return ci
+    }
+    if cat_id == "farmersdelight:cutting" {
+        let ci: u32 = ridx_add_category(mut rx, cat, cat_id, "Cutting Board", "farmersdelight:cutting_board", -490i32, .None, NONE_U32)
+        ridx_add_workstation(mut rx, ci, "farmersdelight:cutting_board")
+        return ci
+    }
+    let (_, path): (str, str) = split_id(cat_id)
+    ridx_add_category(mut rx, cat, cat_id, title_case_path(path), "minecraft:crafting_table", 0i32, .None, NONE_U32)
+}
+
+/// Second pass of `EMID` decoding: inserts all recipes and `block_transformer` world interactions.
+pub fn emid_apply_recipes(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8]) -> u32 {
+    if raw.len() < 8u64 || wire.get_u32_le(raw, 0u64) != EMID_MAGIC || wire.get_u16_le(raw, 4u64) != 1u16 {
+        return 0u32
+    }
+    let c_world: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:world_interaction")) ?? 0u32
+    let pos: u64 = 8u64
+    let added: u32 = 0u32
+    while pos < raw.len() {
+        let tag: u8 = raw[pos]
+        pos += 1u64
+        if tag == EMID_REC_END { break }
+        if tag == EMID_REC_FUEL_BUCKET {
+            if pos + 5u64 > raw.len() { break }
+            pos += 5u64
+        } else if tag == EMID_REC_COMPOST_BUCKET {
+            if pos + 3u64 > raw.len() { break }
+            pos += 3u64
+        } else if tag == EMID_REC_ENCHANT {
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            if pos + 2u64 > raw.len() { break }
+            pos += 2u64
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+        } else if tag == EMID_REC_TRANSFORM {
+            if pos >= raw.len() { break }
+            let tool: u8 = raw[pos]
+            pos += 1u64
+            let .Some(src_spec) = emid_read_str(raw, mut pos) else { break }
+            let .Some(dst_id) = emid_read_str(raw, mut pos) else { break }
+            let dst_e: u32 = catalog_find(cat, prim.id_hash_full(dst_id))
+            if dst_e == NONE_U32 { continue }
+            let (s_atoms, s_tag): (Vec<u32>, u64) = resolve_ing_spec(cat, src_spec, true)
+            if s_atoms.is_empty() { continue }
+            let (t_spec, is_cat, label): (str, bool, str) = if tool == ETF_AXE { ("#minecraft:axes", true, "stripping") }
+                else if tool == ETF_HOE { ("#minecraft:hoes", true, "tilling") }
+                else if tool == ETF_SHOVEL { ("#minecraft:shovels", true, "flattening") }
+                else { ("minecraft:honeycomb", false, "waxing") }
+            let (t_atoms0, t_tag): (Vec<u32>, u64) = resolve_ing_spec(cat, t_spec, false)
+            let t_atoms: Vec<u32> = if t_atoms0.is_empty() {
+                let fb: str = if tool == ETF_AXE { "minecraft:iron_axe" } else if tool == ETF_HOE { "minecraft:iron_hoe" } else if tool == ETF_SHOVEL { "minecraft:iron_shovel" } else { "minecraft:honeycomb" }
+                let fe: u32 = catalog_find(cat, prim.id_hash_full(fb))
+                if fe == NONE_U32 { Vec.new<u32>() } else { [fe] }
+            } else { t_atoms0 }
+            if t_atoms.is_empty() { continue }
+            let (_, dp): (str, str) = split_id(dst_id)
+            let (_, sp): (str, str) = split_id(src_spec)
+            let rid: str = "emi:/world/$label/$sp/$dp"
+            let li: IngredientSlot = ridx_make_list_ing(mut rx, cat, s_atoms.view_of(), s_tag, 1i64, false, 0u8)
+            let ri_sl: IngredientSlot = ridx_make_list_ing(mut rx, cat, t_atoms.view_of(), t_tag, 1i64, is_cat, 1u8)
+            let r_out: OutputSlot = OutputSlot { entry_idx: dst_e, amount: 1i64, chance_bps: 10000u16 }
+            if ridx_push_recipe(mut rx, cat, rid, c_world, .WorldInteraction, 0u8, 0u8, true, false, [li, ri_sl], [r_out], 0u32, 1i32, 0u64, "", NONE_U32) != NONE_U32 {
+                added += 1u32
+            }
+        } else if tag == EMID_REC_RECIPE {
+            if pos + 12u64 > raw.len() { break }
+            let erk: u8 = raw[pos]
+            let w: u8 = raw[pos + 1u64]
+            let h: u8 = raw[pos + 2u64]
+            let fl: u8 = raw[pos + 3u64]
+            let aux_u: u32 = wire.get_u32_le(raw, pos + 4u64)
+            let aux_i: i32 = wire.get_i32_le(raw, pos + 8u64)
+            pos += 12u64
+            let .Some(rid) = emid_read_str(raw, mut pos) else { break }
+            let .Some(cid) = emid_read_str(raw, mut pos) else { break }
+            let .Some(note) = emid_read_str(raw, mut pos) else { break }
+            if pos >= raw.len() { break }
+            let in_n: u64 = raw[pos].to_u64()
+            pos += 1u64
+            let ins: Vec<IngredientSlot> = Vec.with_capacity<IngredientSlot>(in_n)
+            let bad: bool = false
+            for _ in 0u64..in_n {
+                if pos + 6u64 > raw.len() {
+                    bad = true
+                    break
+                }
+                let sidx: u8 = raw[pos]
+                let is_c: bool = raw[pos + 1u64] != 0u8
+                let amt: i64 = wire.get_u32_le(raw, pos + 2u64).to_i64()
+                pos += 6u64
+                let .Some(spec) = emid_read_str(raw, mut pos) else {
+                    bad = true
+                    break
+                }
+                let (atoms, th): (Vec<u32>, u64) = resolve_ing_spec(cat, spec, false)
+                if atoms.is_empty() { bad = true }
+                else { ins.push(ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, amt, is_c, sidx)) }
+            }
+            if pos >= raw.len() { break }
+            let out_n: u64 = raw[pos].to_u64()
+            pos += 1u64
+            let outs: Vec<OutputSlot> = Vec.with_capacity<OutputSlot>(out_n)
+            for _ in 0u64..out_n {
+                let .Some(oid) = emid_read_str(raw, mut pos) else {
+                    bad = true
+                    break
+                }
+                if pos + 6u64 > raw.len() {
+                    bad = true
+                    break
+                }
+                let amt: i64 = wire.get_u32_le(raw, pos).to_i64()
+                let ch: u16 = wire.get_u16_le(raw, pos + 4u64)
+                pos += 6u64
+                let oe: u32 = catalog_find(cat, prim.id_hash_full(oid))
+                if oe == NONE_U32 { bad = true }
+                else { outs.push(OutputSlot { entry_idx: oe, amount: amt, chance_bps: ch }) }
+            }
+            if bad || ins.is_empty() || outs.is_empty() { continue }
+            let kind: RecipeKind = if erk == ERK_SHAPED { .CraftingShaped }
+                else if erk == ERK_SHAPELESS { .CraftingShapeless }
+                else if erk == ERK_SMELTING { .Smelting }
+                else if erk == ERK_BLASTING { .Blasting }
+                else if erk == ERK_SMOKING { .Smoking }
+                else if erk == ERK_CAMPFIRE { .Campfire }
+                else if erk == ERK_STONECUT { .Stonecutting }
+                else if erk == ERK_SMITH_XFORM { .SmithingTransform }
+                else if erk == ERK_SMITH_TRIM { .SmithingTrim }
+                else if erk == ERK_BREWING { .Brewing }
+                else { .Custom }
+            let cat_idx: u32 = rl_ensure_custom_cat(mut rx, cat, cid)
+            let sup_tree: bool = (fl & 1u8) != 0u8
+            let is_spec: bool = (fl & 2u8) != 0u8
+            if ridx_push_recipe(mut rx, cat, rid, cat_idx, kind, w, h, sup_tree, is_spec, ins.view_of(), outs.view_of(), aux_u, aux_i, 0u64, note, NONE_U32) != NONE_U32 {
+                added += 1u32
+            }
+        } else {
+            break
+        }
+    }
+    added
+}
+
+/// Loads `MRC2` v2 recipes (from `ui.vanilla_recipes_mrc2_hex` or `.clot` section 11).
+/// Also records `mrcp_id` for `marrow:recipe_transfer` (Tom's Simple Storage).
+pub fn ridx_load_mrcp(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8], prefix: str, add_missing: bool) -> u32 {
+    if raw.is_empty() { return 0u32 }
+    let .Ok(view) = craft.MrcpView.open_any(raw) else { return 0u32 }
+    let rc: u32 = craft.MrcpView.recipe_count(view)
+    let added: u32 = 0u32
+    for ri in 0u32..rc {
+        let .Some(rec) = craft.MrcpView.recipe_at(view, raw, ri) else { continue }
+        if rec.out_len == 0u16 || rec.in_len == 0u16 { continue }
+        let nb: [u8] = craft.MrcpView.recipe_name_bytes(view, raw, ri)
+        let rname: str = if !nb.is_empty() { std.text.from_utf8_slice(nb) ?? "" } else { "" }
+        if !rname.is_empty() {
+            let rh: u64 = prim.id_hash_full(rname)
+            rx.mrcp_ids.insert(rh, rec.id)
+            if rx.by_id.lookup(rh) is .Some(existing) {
+                rx.recipes[existing.to_u64()].mrcp_id = rec.id
+                continue
+            }
+        }
+        // Match existing recipe by (kind, primary output, in_len) to attach `mrcp_id` when compact MRC2 omits name.
+        let .Some(out0) = craft.MrcpView.output_at(view, raw, rec.out_off) else { continue }
+        let oe0: u32 = catalog_find(cat, out0.key)
+        if oe0 == NONE_U32 { continue }
+        if !add_missing { continue }
+        let rid: str = if !rname.is_empty() { rname } else { "$prefix:${rec.id}" }
+        if rx.by_id.contains(prim.id_hash_full(rid)) { continue }
+        let (cid, kind): (str, RecipeKind) = if rec.recipe_type == craft.MRCP_TYPE_SHAPED { ("minecraft:crafting", .CraftingShaped) }
+            else if rec.recipe_type == craft.MRCP_TYPE_SHAPELESS { ("minecraft:crafting", .CraftingShapeless) }
+            else if rec.recipe_type == craft.MRCP_TYPE_SMELTING { ("minecraft:smelting", .Smelting) }
+            else if rec.recipe_type == craft.MRCP_TYPE_BLASTING { ("minecraft:blasting", .Blasting) }
+            else if rec.recipe_type == craft.MRCP_TYPE_SMOKING { ("minecraft:smoking", .Smoking) }
+            else if rec.recipe_type == craft.MRCP_TYPE_CAMPFIRE { ("minecraft:campfire_cooking", .Campfire) }
+            else if rec.recipe_type == craft.MRCP_TYPE_STONECUTTING { ("minecraft:stonecutting", .Stonecutting) }
+            else if rec.recipe_type == craft.MRCP_TYPE_SMITHING { ("minecraft:smithing", .SmithingTransform) }
+            else if rec.recipe_type == craft.MRCP_TYPE_BREWING { ("minecraft:brewing", .Brewing) }
+            else { ("emi:processing", .Custom) }
+        let ins: Vec<IngredientSlot> = Vec.new<IngredientSlot>()
+        let w: u8 = 0u8
+        let h: u8 = 0u8
+        if kind == .CraftingShaped {
+            let .Some(pat) = craft.MrcpView.recipe_pattern(view, raw, ri) else { continue }
+            if pat.grid_w == 0u8 || pat.grid_w > 3u8 || pat.grid_h == 0u8 || pat.grid_h > 3u8 { continue }
+            w = pat.grid_w
+            h = pat.grid_h
+            let cells: u64 = w.to_u64() * h.to_u64()
+            for ci in 0u64..cells {
+                let ck: u64 = pat.cells[ci]
+                if ck == 0u64 { continue }
+                let gx: u64 = ci % w.to_u64()
+                let gy: u64 = ci / w.to_u64()
+                let s3: u8 = (gy * 3u64 + gx).to_u8()
+                let is_t: bool = (pat.is_tag_mask & (1u16 << ci.to_u16())) != 0u16
+                let atoms: Vec<u32> = Vec.new<u32>()
+                let th: u64 = 0u64
+                if is_t {
+                    th = ck
+                    if cat.tag_by_hash.lookup(ck) is .Some(ti) {
+                        for mi in 0u64..cat.tags[ti.to_u64()].members.len() { atoms.push(cat.tags[ti.to_u64()].members[mi]) }
+                    }
+                } else {
+                    let ei: u32 = catalog_find(cat, ck)
+                    if ei != NONE_U32 { atoms.push(ei) }
+                }
+                if !atoms.is_empty() {
+                    ins.push(ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, 1i64, false, s3))
+                }
+            }
+        } else {
+            for ii in 0u32..rec.in_len.to_u32() {
+                let .Some(ing) = craft.MrcpView.ingredient_at(view, raw, rec.in_off + ii) else { continue }
+                if ing.key_or_tag == 0u64 { continue }
+                let atoms: Vec<u32> = Vec.new<u32>()
+                let th: u64 = 0u64
+                if ing.is_tag {
+                    th = ing.key_or_tag
+                    if cat.tag_by_hash.lookup(th) is .Some(ti) {
+                        for mi in 0u64..cat.tags[ti.to_u64()].members.len() { atoms.push(cat.tags[ti.to_u64()].members[mi]) }
+                    }
+                } else {
+                    let ei: u32 = catalog_find(cat, ing.key_or_tag)
+                    if ei != NONE_U32 { atoms.push(ei) }
+                }
+                if !atoms.is_empty() {
+                    let sidx: u8 = if ing.slot_idx == craft.MRCP_SLOT_ANY { ii.to_u8() } else { ing.slot_idx }
+                    ins.push(ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, ing.count, ing.reusable, sidx))
+                }
+            }
+        }
+        let outs: Vec<OutputSlot> = Vec.new<OutputSlot>()
+        for oi in 0u32..rec.out_len.to_u32() {
+            let .Some(os) = craft.MrcpView.output_at(view, raw, rec.out_off + oi) else { continue }
+            let oe: u32 = catalog_find(cat, os.key)
+            if oe != NONE_U32 && os.count > 0i64 {
+                outs.push(OutputSlot { entry_idx: oe, amount: os.count, chance_bps: if os.chance_bps == 0u16 { 10000u16 } else { os.chance_bps } })
+            }
+        }
+        if ins.is_empty() || outs.is_empty() { continue }
+        let cat_idx: u32 = rl_ensure_custom_cat(mut rx, cat, cid)
+        let nri: u32 = ridx_push_recipe(mut rx, cat, rid, cat_idx, kind, w, h, true, false, ins.view_of(), outs.view_of(), rec.duration_ticks, rec.experience_x1000.to_i32(), 0u64, "", NONE_U32)
+        if nri != NONE_U32 {
+            rx.recipes[nri.to_u64()].mrcp_id = rec.id
+            added += 1u32
+        }
+    }
+    added
+}
+
+/// Applies one `assets/emi/recipe/additions/*.json` (`emi:info` or `emi:world_interaction`).
+pub fn ridx_apply_recipe_addition(mut rx: EmiRecipeIndex, cat: EmiCatalog, res_id: str, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    let ty: str = j_get_str(doc, 0u32, "type")
+    let (_, path): (str, str) = split_id(res_id)
+    let rid: str = "emi:/generated/$path"
+    if ty == "emi:info" {
+        let ci: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:info")) ?? NONE_U32
+        if ci == NONE_U32 { return }
+        let sn: u32 = j_get(doc, 0u32, "stacks")
+        let spec: str = parse_emi_stack_spec(rl_encode_ing_spec(doc, sn))
+        let (atoms, th): (Vec<u32>, u64) = resolve_ing_spec(cat, spec, false)
+        if atoms.is_empty() { return }
+        let tn: u32 = j_get(doc, 0u32, "text")
+        let body: str = if j_kind(doc, tn) == .Str { j_str(doc, tn) } else {
+            let s: str = ""
+            for i in 0u32..j_len(doc, tn) {
+                if i > 0u32 { s.push("\n") }
+                s.push(j_str(doc, j_at(doc, tn, i)))
+            }
+            s
+        }
+        let ing: IngredientSlot = ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, 1i64, true, 0u8)
+        let _ = ridx_push_recipe(mut rx, cat, rid, ci, .Info, 0u8, 0u8, false, false, [ing], [], 0u32, 0i32, 0u64, body, NONE_U32)
+    } else if ty == "emi:world_interaction" {
+        let ci: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:world_interaction")) ?? NONE_U32
+        if ci == NONE_U32 { return }
+        let (la, lt): (Vec<u32>, u64) = resolve_ing_spec(cat, parse_emi_stack_spec(rl_encode_ing_spec(doc, j_get(doc, 0u32, "left"))), false)
+        let (ra, rt): (Vec<u32>, u64) = resolve_ing_spec(cat, parse_emi_stack_spec(rl_encode_ing_spec(doc, j_get(doc, 0u32, "right"))), false)
+        let (oa, _): (Vec<u32>, u64) = resolve_ing_spec(cat, parse_emi_stack_spec(rl_encode_ing_spec(doc, j_get(doc, 0u32, "output"))), false)
+        if la.is_empty() || ra.is_empty() || oa.is_empty() { return }
+        let li: IngredientSlot = ridx_make_list_ing(mut rx, cat, la.view_of(), lt, 1i64, false, 0u8)
+        let ri_s: IngredientSlot = ridx_make_list_ing(mut rx, cat, ra.view_of(), rt, 1i64, false, 1u8)
+        let _ = ridx_push_recipe(mut rx, cat, rid, ci, .WorldInteraction, 0u8, 0u8, true, false, [li, ri_s], [OutputSlot { entry_idx: oa[0u64], amount: 1i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "", NONE_U32)
+    }
+}
+
+/// Builds all upstream `VanillaPlugin` synthetic recipes (tipped arrows, suspicious stew,
+/// firework rockets, shield decoration, tool repair, anvil, grindstone, world interaction,
+/// tag-compressed fuel & composting, and `emi:tag` recipes).
+pub fn ridx_build_vanilla_synthetics(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
+    let c_craft: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("minecraft:crafting")) ?? 0u32
+    let c_anvil: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:anvil_repairing")) ?? 0u32
+    let c_grind: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:grinding")) ?? 0u32
+    let c_world: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:world_interaction")) ?? 0u32
+    let c_fuel: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:fuel")) ?? 0u32
+    let c_comp: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:composting")) ?? 0u32
+    let c_tag: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("emi:tag")) ?? 0u32
+
+    // 1. Tipped arrows (8 arrows + lingering potion).
+    let arrow_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:arrow"))
+    if arrow_e != NONE_U32 {
+        for i in 0u64..cat.potions.len() {
+            let (_, pp): (str, str) = split_id(cat.potions[i])
+            let lp: u32 = catalog_find(cat, prim.id_hash_full("minecraft:lingering_potion/$pp"))
+            let ta: u32 = catalog_find(cat, prim.id_hash_full("minecraft:tipped_arrow/$pp"))
+            if lp == NONE_U32 || ta == NONE_U32 { continue }
+            let ins: Vec<IngredientSlot> = Vec.with_capacity<IngredientSlot>(9u64)
+            for s in 0u8..9u8 {
+                ins.push(ridx_make_single_ing(mut rx, cat, if s == 4u8 { lp } else { arrow_e }, 1i64, false, s))
+            }
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/crafting/tipped_arrow/$pp", c_craft, .CraftingShaped, 3u8, 3u8, true, true,
+                ins.view_of(), [OutputSlot { entry_idx: ta, amount: 8i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+        }
+    }
+    // 2. Firework rockets (flight 1..3).
+    let paper_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:paper"))
+    let gp_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:gunpowder"))
+    if paper_e != NONE_U32 && gp_e != NONE_U32 {
+        for fl in 1u32..=3u32 {
+            let rk: u32 = catalog_find(cat, prim.id_hash_full("minecraft:firework_rocket/flight_$fl"))
+            if rk == NONE_U32 { continue }
+            let ins: Vec<IngredientSlot> = Vec.new<IngredientSlot>()
+            ins.push(ridx_make_single_ing(mut rx, cat, paper_e, 1i64, false, 0u8))
+            for k in 0u32..fl {
+                ins.push(ridx_make_single_ing(mut rx, cat, gp_e, 1i64, false, (1u32 + k).to_u8()))
+            }
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/crafting/firework_rocket/$fl", c_craft, .CraftingShapeless, 0u8, 0u8, true, false,
+                ins.view_of(), [OutputSlot { entry_idx: rk, amount: 3i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "Flight $fl", NONE_U32)
+        }
+    }
+    // 3. Suspicious stews (red + brown mushroom + bowl + flower).
+    let rm_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:red_mushroom"))
+    let bm_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:brown_mushroom"))
+    let bowl_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:bowl"))
+    if rm_e != NONE_U32 && bm_e != NONE_U32 && bowl_e != NONE_U32 {
+        let specs: Vec<(str, str, u32)> = suspicious_stew_specs()
+        for i in 0u64..specs.len() {
+            let fe: u32 = catalog_find(cat, prim.id_hash_full(specs[i].0))
+            let se: u32 = catalog_find(cat, prim.id_hash_full("minecraft:suspicious_stew/${specs[i].1}"))
+            if fe == NONE_U32 || se == NONE_U32 { continue }
+            let (_, fp): (str, str) = split_id(specs[i].0)
+            let ins: [IngredientSlot; 4] = [
+                ridx_make_single_ing(mut rx, cat, rm_e, 1i64, false, 0u8),
+                ridx_make_single_ing(mut rx, cat, bm_e, 1i64, false, 1u8),
+                ridx_make_single_ing(mut rx, cat, bowl_e, 1i64, false, 2u8),
+                ridx_make_single_ing(mut rx, cat, fe, 1i64, false, 3u8),
+            ]
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/crafting/suspicious_stew/$fp", c_craft, .CraftingShapeless, 0u8, 0u8, true, false,
+                ins, [OutputSlot { entry_idx: se, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+        }
+    }
+    // 4. Shield banner decoration (16 colors).
+    let sh_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:shield"))
+    let dyes: Vec<str> = dye_color_names()
+    if sh_e != NONE_U32 {
+        for i in 0u64..dyes.len() {
+            let d: str = dyes[i].clone()
+            let be: u32 = catalog_find(cat, prim.id_hash_full("minecraft:${d}_banner"))
+            let oe: u32 = catalog_find(cat, prim.id_hash_full("minecraft:shield/$d"))
+            if be != NONE_U32 && oe != NONE_U32 {
+                let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, sh_e, 1i64, false, 0u8)
+                let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, be, 1i64, false, 1u8)
+                let _ = ridx_push_recipe(mut rx, cat, "emi:/crafting/shield_decoration/$d", c_craft, .CraftingShapeless, 0u8, 0u8, false, true,
+                    [i0, i1], [OutputSlot { entry_idx: oe, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "", NONE_U32)
+            }
+        }
+    }
+    // 5. Anvil repairing, crafting tool repair, and grindstone repairing/disenchanting.
+    for ei in 0u64..cat.entries.len() {
+        if cat.entries[ei].is_subtype || cat.entries[ei].kind != .Item || cat.entries[ei].data_hidden { continue }
+        if cat.entries[ei].max_damage == 0u32 { continue }
+        let e32: u32 = ei.to_u32()
+        let bid: str = cat.entries[ei].base_id.clone()
+        let (ns, bp): (str, str) = split_id(bid)
+        let rspec: str = if cat.mod_extras.get_view(cat.entries[ei].base_hash) is .Some(ex) {
+            if !ex.repair_spec.is_empty() { ex.repair_spec.clone() } else { vanilla_repair_spec(bid) }
+        } else { vanilla_repair_spec(bid) }
+        if !rspec.is_empty() {
+            let (ra, rt): (Vec<u32>, u64) = resolve_ing_spec(cat, rspec, false)
+            if !ra.is_empty() {
+                let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 0u8)
+                let i1: IngredientSlot = ridx_make_list_ing(mut rx, cat, ra.view_of(), rt, 1i64, false, 1u8)
+                let _ = ridx_push_recipe(mut rx, cat, "emi:/anvil/repairing/material/$ns/$bp", c_anvil, .Anvil, 0u8, 0u8, false, true,
+                    [i0, i1], [OutputSlot { entry_idx: e32, amount: 1i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "Repair +25%", NONE_U32)
+            }
+        }
+        let a0: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 0u8)
+        let a1: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 1u8)
+        let _ = ridx_push_recipe(mut rx, cat, "emi:/anvil/repairing/tool/$ns/$bp", c_anvil, .Anvil, 0u8, 0u8, false, true,
+            [a0, a1], [OutputSlot { entry_idx: e32, amount: 1i64, chance_bps: 10000u16 }], 0u32, 2i32, 0u64, "Combine +12%", NONE_U32)
+        let g0: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 0u8)
+        let g1: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 1u8)
+        let _ = ridx_push_recipe(mut rx, cat, "emi:/grindstone/repairing/$ns/$bp", c_grind, .Grinding, 0u8, 0u8, false, true,
+            [g0, g1], [OutputSlot { entry_idx: e32, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "Repair +5%", NONE_U32)
+        let cr0: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 0u8)
+        let cr1: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 1u8)
+        let _ = ridx_push_recipe(mut rx, cat, "emi:/crafting/repairing/$ns/$bp", c_craft, .CraftingShapeless, 0u8, 0u8, false, true,
+            [cr0, cr1], [OutputSlot { entry_idx: e32, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "Repair +5%", NONE_U32)
+    }
+    // 6. Anvil enchanted-book application & grindstone book disenchanting.
+    let book_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:book"))
+    for i in 0u64..cat.enchantments.len() {
+        let eid: str = cat.enchantments[i].0.clone()
+        let max_l: u32 = cat.enchantments[i].1
+        let sup: str = cat.enchantments[i].2.clone()
+        let cost: u32 = cat.enchantments[i].3
+        let ename: str = cat.enchantments[i].4.clone()
+        let (_, ep): (str, str) = split_id(eid)
+        let (sa, st): (Vec<u32>, u64) = resolve_ing_spec(cat, sup, false)
+        let eb_max: u32 = catalog_find(cat, prim.id_hash_full("minecraft:enchanted_book/$ep/$max_l"))
+        if !sa.is_empty() && eb_max != NONE_U32 {
+            let i0: IngredientSlot = ridx_make_list_ing(mut rx, cat, sa.view_of(), st, 1i64, false, 0u8)
+            let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, eb_max, 1i64, false, 1u8)
+            let lbl: str = if max_l == 1u32 { ename.clone() } else { "$ename ${roman_level(max_l)}" }
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/anvil/enchanting/$ep/$max_l", c_anvil, .Anvil, 0u8, 0u8, false, true,
+                [i0, i1], [OutputSlot { entry_idx: sa[0u64], amount: 1i64, chance_bps: 10000u16 }], 0u32, (cost * max_l).to_i32(), 0u64, lbl, NONE_U32)
+        }
+        if book_e != NONE_U32 && !ep.contains("curse") {
+            for lvl in 1u32..=max_l {
+                let eb: u32 = catalog_find(cat, prim.id_hash_full("minecraft:enchanted_book/$ep/$lvl"))
+                if eb != NONE_U32 {
+                    let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, eb, 1i64, false, 0u8)
+                    let _ = ridx_push_recipe(mut rx, cat, "emi:/grindstone/disenchanting/book/$ep/$lvl", c_grind, .Grinding, 0u8, 0u8, false, true,
+                        [i0], [OutputSlot { entry_idx: book_e, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "Disenchant", NONE_U32)
+                }
+            }
+        }
+    }
+    // 7. World interactions (concrete, pumpkin shearing, tall flowers, cauldron washing, fluids, buckets, mud).
+    let water_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:water"))
+    let lava_e: u32 = catalog_find(cat, prim.id_hash_full("minecraft:lava"))
+    if water_e != NONE_U32 {
+        for i in 0u64..dyes.len() {
+            let d: str = dyes[i].clone()
+            let pw: u32 = catalog_find(cat, prim.id_hash_full("minecraft:${d}_concrete_powder"))
+            let cn: u32 = catalog_find(cat, prim.id_hash_full("minecraft:${d}_concrete"))
+            if pw != NONE_U32 && cn != NONE_U32 {
+                rl_push_world(mut rx, cat, c_world, "emi:/world/concrete/$d", pw, 1i64, false, water_e, FLUID_BUCKET_MB, true, cn, 1i64, "")
+            }
+        }
+        // Water bottle from glass bottle + water.
+        let gb: u32 = catalog_find(cat, prim.id_hash_full("minecraft:glass_bottle"))
+        let wb: u32 = catalog_find(cat, prim.id_hash_full("minecraft:potion/water"))
+        if gb != NONE_U32 && wb != NONE_U32 {
+            rl_push_world(mut rx, cat, c_world, "emi:/world/unique/minecraft/water_bottle", gb, 1i64, false, water_e, FLUID_BOTTLE_MB, true, wb, 1i64, "")
+        }
+        // Mud from dirt + water bottle (leaves glass bottle).
+        let dirt: u32 = catalog_find(cat, prim.id_hash_full("minecraft:dirt"))
+        let mud: u32 = catalog_find(cat, prim.id_hash_full("minecraft:mud"))
+        if dirt != NONE_U32 && wb != NONE_U32 && mud != NONE_U32 {
+            let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, dirt, 1i64, false, 0u8)
+            let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, wb, 1i64, false, 1u8)
+            i1.remainder_entry = gb
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/world/unique/minecraft/mud", c_world, .WorldInteraction, 0u8, 0u8, true, false,
+                [i0, i1], [OutputSlot { entry_idx: mud, amount: 1i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "", NONE_U32)
+        }
+        // Cauldron washing for #minecraft:dyeable.
+        let caul: u32 = catalog_find(cat, prim.id_hash_full("minecraft:cauldron"))
+        if caul != NONE_U32 {
+            let (da, _): (Vec<u32>, u64) = resolve_ing_spec(cat, "#minecraft:dyeable", false)
+            for i in 0u64..da.len() {
+                let de: u32 = da[i]
+                let (_, dp): (str, str) = split_id(cat.entries[de.to_u64()].base_id)
+                let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, de, 1i64, false, 0u8)
+                let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, caul, 1i64, true, 1u8)
+                let i2: IngredientSlot = ridx_make_single_ing(mut rx, cat, water_e, FLUID_BOTTLE_MB, false, 2u8)
+                let _ = ridx_push_recipe(mut rx, cat, "emi:/world/cauldron_washing/$dp", c_world, .WorldInteraction, 0u8, 0u8, false, true,
+                    [i0, i1, i2], [OutputSlot { entry_idx: de, amount: 1i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "Wash dye", NONE_U32)
+            }
+        }
+    }
+    if water_e != NONE_U32 && lava_e != NONE_U32 {
+        let cob: u32 = catalog_find(cat, prim.id_hash_full("minecraft:cobblestone"))
+        let stn: u32 = catalog_find(cat, prim.id_hash_full("minecraft:stone"))
+        let obs: u32 = catalog_find(cat, prim.id_hash_full("minecraft:obsidian"))
+        if cob != NONE_U32 { rl_push_world(mut rx, cat, c_world, "emi:/world/fluid_interaction/minecraft/cobblestone", lava_e, FLUID_BUCKET_MB, true, water_e, FLUID_BUCKET_MB, true, cob, 1i64, "Flowing") }
+        if stn != NONE_U32 { rl_push_world(mut rx, cat, c_world, "emi:/world/fluid_interaction/minecraft/stone", water_e, FLUID_BUCKET_MB, true, lava_e, FLUID_BUCKET_MB, true, stn, 1i64, "Lava above") }
+        if obs != NONE_U32 { rl_push_world(mut rx, cat, c_world, "emi:/world/fluid_interaction/minecraft/obsidian", lava_e, FLUID_BUCKET_MB, false, water_e, FLUID_BUCKET_MB, true, obs, 1i64, "Source lava") }
+    }
+    if lava_e != NONE_U32 {
+        let ss: u32 = catalog_find(cat, prim.id_hash_full("minecraft:soul_soil"))
+        let bi: u32 = catalog_find(cat, prim.id_hash_full("minecraft:blue_ice"))
+        let bas: u32 = catalog_find(cat, prim.id_hash_full("minecraft:basalt"))
+        if ss != NONE_U32 && bi != NONE_U32 && bas != NONE_U32 {
+            let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, lava_e, FLUID_BUCKET_MB, true, 0u8)
+            let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, ss, 1i64, true, 1u8)
+            let i2: IngredientSlot = ridx_make_single_ing(mut rx, cat, bi, 1i64, true, 2u8)
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/world/fluid_interaction/minecraft/basalt", c_world, .WorldInteraction, 0u8, 0u8, true, false,
+                [i0, i1, i2], [OutputSlot { entry_idx: bas, amount: 1i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "Below + side", NONE_U32)
+        }
+    }
+    // Pumpkin shearing.
+    let pmp: u32 = catalog_find(cat, prim.id_hash_full("minecraft:pumpkin"))
+    let shr: u32 = catalog_find(cat, prim.id_hash_full("minecraft:shears"))
+    let cpmp: u32 = catalog_find(cat, prim.id_hash_full("minecraft:carved_pumpkin"))
+    let pseed: u32 = catalog_find(cat, prim.id_hash_full("minecraft:pumpkin_seeds"))
+    if pmp != NONE_U32 && shr != NONE_U32 && cpmp != NONE_U32 && pseed != NONE_U32 {
+        let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, pmp, 1i64, false, 0u8)
+        let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, shr, 1i64, true, 1u8)
+        let _ = ridx_push_recipe(mut rx, cat, "emi:/world/shearing/minecraft/pumpkin", c_world, .WorldInteraction, 0u8, 0u8, true, false,
+            [i0, i1], [OutputSlot { entry_idx: cpmp, amount: 1i64, chance_bps: 10000u16 }, OutputSlot { entry_idx: pseed, amount: 4i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "", NONE_U32)
+    }
+    // Tall flower bone-meal duplication.
+    let bmeal: u32 = catalog_find(cat, prim.id_hash_full("minecraft:bone_meal"))
+    if bmeal != NONE_U32 {
+        let tfs: Vec<str> = tall_flower_ids()
+        for i in 0u64..tfs.len() {
+            let fe: u32 = catalog_find(cat, prim.id_hash_full(tfs[i]))
+            if fe != NONE_U32 {
+                let (_, fp): (str, str) = split_id(tfs[i])
+                rl_push_world(mut rx, cat, c_world, "emi:/world/flower_duping/$fp", fe, 1i64, true, bmeal, 1i64, false, fe, 1i64, "")
+            }
+        }
+    }
+    // Bucket filling for every registered source fluid with a matching `<ns>:<path>_bucket`.
+    let bkt: u32 = catalog_find(cat, prim.id_hash_full("minecraft:bucket"))
+    if bkt != NONE_U32 {
+        for ei in 0u64..cat.entries.len() {
+            if cat.entries[ei].kind != .Fluid { continue }
+            let (fns, fp): (str, str) = split_id(cat.entries[ei].base_id)
+            let fb: u32 = catalog_find(cat, prim.id_hash_full("$fns:${fp}_bucket"))
+            if fb != NONE_U32 {
+                rl_push_world(mut rx, cat, c_world, "emi:/bucket_filling/$fns/$fp", bkt, 1i64, false, ei.to_u32(), FLUID_BUCKET_MB, false, fb, 1i64, "")
+            }
+        }
+    }
+    // 8. Fuel recipes (vanilla 26.4.1 baseline + live context_int_provider + MCNT MITX, tag-compressed).
+    let vf: Map<u64, u8> = Map.new<u64, u8>()
+    populate_vanilla_fuels(mut vf)
+    let fuel_vals: Map<u32, u32> = Map.new<u32, u32>()
+    for ei in 0u64..cat.entries.len() {
+        if cat.entries[ei].is_subtype || cat.entries[ei].kind != .Item || cat.entries[ei].data_hidden { continue }
+        let bh: u64 = cat.entries[ei].base_hash
+        let ticks: u32 = if cat.mod_extras.get_view(bh) is .Some(ex) { ex.fuel_ticks } else { 0u32 }
+        if ticks == 0u32 {
+            if vf.lookup(bh) is .Some(bi) {
+                if bi.to_u64() < FUEL_BUCKET_COUNT { ticks = cat.fuel_ticks[bi.to_u64()] }
+            }
+        }
+        if ticks > 0u32 { fuel_vals.insert(ei.to_u32(), ticks) }
+    }
+    rl_emit_compressed_map(mut rx, cat, fuel_vals, c_fuel, .Fuel, "fuel", NONE_U32)
+
+    // 9. Composting recipes (vanilla 26.4.1 baseline + live context_int_provider + MCNT MITX, tag-compressed).
+    let vc: Map<u64, u8> = Map.new<u64, u8>()
+    populate_vanilla_compostables(mut vc)
+    let comp_vals: Map<u32, u32> = Map.new<u32, u32>()
+    for ei in 0u64..cat.entries.len() {
+        if cat.entries[ei].is_subtype || cat.entries[ei].kind != .Item || cat.entries[ei].data_hidden { continue }
+        let bh: u64 = cat.entries[ei].base_hash
+        let bps: u32 = if cat.mod_extras.get_view(bh) is .Some(ex) { ex.compost_bps.to_u32() } else { 0u32 }
+        if bps == 0u32 {
+            if vc.lookup(bh) is .Some(bi) {
+                if bi.to_u64() < COMPOST_BUCKET_COUNT { bps = cat.compost_bps[bi.to_u64()].to_u32() }
+            }
+        }
+        if bps > 0u32 { comp_vals.insert(ei.to_u32(), bps) }
+    }
+    rl_emit_compressed_map(mut rx, cat, comp_vals, c_comp, .Composting, "composting", bmeal)
+
+    // 10. Tag viewer recipes (`emi:tag`) for every non-excluded item/fluid tag with >= 1 member.
+    for ti in 0u64..cat.tags.len() {
+        if cat.tags[ti].kind == marrow.TAG_KIND_BLOCK || cat.tags[ti].excluded { continue }
+        if cat.tags[ti].members.is_empty() { continue }
+        let tid: str = cat.tags[ti].id.clone()
+        let (tns, tp): (str, str) = split_id(tid)
+        let th: u64 = cat.tags[ti].hash
+        let ing: IngredientSlot = ridx_make_list_ing(mut rx, cat, cat.tags[ti].members.view_of(), th, 1i64, true, 0u8)
+        let _ = ridx_push_recipe(mut rx, cat, "emi:/tag/$tns/$tp", c_tag, .Tag, 0u8, 0u8, false, false,
+            [ing], [], cat.tags[ti].members.len().to_u32(), 0i32, th, "#$tid", NONE_U32)
+    }
+}
+
+priv fn rl_push_world(
+    mut rx: EmiRecipeIndex, cat: EmiCatalog, c_world: u32, rid: str,
+    le: u32, la: i64, lc: bool, re: u32, ra: i64, rc: bool, oe: u32, oa: i64, note: str,
+) {
+    let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, le, la, lc, 0u8)
+    let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, re, ra, rc, 1u8)
+    let _ = ridx_push_recipe(mut rx, cat, rid, c_world, .WorldInteraction, 0u8, 0u8, true, false,
+        [i0, i1], [OutputSlot { entry_idx: oe, amount: oa, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, note, NONE_U32)
+}
+
+priv fn rl_emit_compressed_map(
+    mut rx: EmiRecipeIndex,
+    cat: EmiCatalog,
+    vals: Map<u32, u32>,
+    cat_idx: u32,
+    kind: RecipeKind,
+    prefix: str,
+    out_entry: u32,
+) {
+    let handled: Set<u32> = Set.new<u32>()
+    for ti in 0u64..cat.tags.len() {
+        if cat.tags[ti].kind != marrow.TAG_KIND_ITEM || cat.tags[ti].excluded { continue }
+        let mn: u64 = cat.tags[ti].members.len()
+        if mn < 2u64 { continue }
+        let .Some(base_v) = vals.lookup(cat.tags[ti].members[0u64]) else { continue }
+        let same: bool = true
+        let any_new: bool = false
+        for mi in 0u64..mn {
+            let me: u32 = cat.tags[ti].members[mi]
+            if (vals.lookup(me) ?? 0u32) != base_v {
+                same = false
+                break
+            }
+            if !handled.contains(me) { any_new = true }
+        }
+        if !same || !any_new { continue }
+        for mi in 0u64..mn { let _ = handled.insert(cat.tags[ti].members[mi]) }
+        let (tns, tp): (str, str) = split_id(cat.tags[ti].id)
+        let ing: IngredientSlot = ridx_make_list_ing(mut rx, cat, cat.tags[ti].members.view_of(), cat.tags[ti].hash, 1i64, false, 0u8)
+        if out_entry != NONE_U32 {
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/$prefix/tag/$tns/$tp", cat_idx, kind, 0u8, 0u8, false, false,
+                [ing], [OutputSlot { entry_idx: out_entry, amount: 1i64, chance_bps: base_v.to_u16() }], base_v, 0i32, 0u64, "", NONE_U32)
+        } else {
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/$prefix/tag/$tns/$tp", cat_idx, kind, 0u8, 0u8, false, false,
+                [ing], [], base_v, 0i32, 0u64, "", NONE_U32)
+        }
+    }
+    for ei in 0u64..cat.entries.len() {
+        let e32: u32 = ei.to_u32()
+        if handled.contains(e32) { continue }
+        let .Some(v) = vals.lookup(e32) else { continue }
+        let (ns, p): (str, str) = split_id(cat.entries[ei].base_id)
+        let ing: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 0u8)
+        if out_entry != NONE_U32 {
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/$prefix/item/$ns/$p", cat_idx, kind, 0u8, 0u8, false, false,
+                [ing], [OutputSlot { entry_idx: out_entry, amount: 1i64, chance_bps: v.to_u16() }], v, 0i32, 0u64, "", NONE_U32)
+        } else {
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/$prefix/item/$ns/$p", cat_idx, kind, 0u8, 0u8, false, false,
+                [ing], [], v, 0i32, 0u64, "", NONE_U32)
+        }
+    }
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "emi"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "resource", caps: [] },
+        Dep { name: "content", caps: [] },
+        Dep { name: "craft", caps: [] },
+        Dep { name: "net", caps: [] },
+        Dep { name: "marrow", caps: [] }
+    ]
+}

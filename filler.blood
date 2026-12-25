@@ -1,0 +1,558 @@
+namespace emi
+
+// Server-validated, zero-dupe Recipe Fill & Quick-Craft planner.
+// Generates exact sequences of vanilla `MenuWrite.menu_click` operations
+// (PICKUP LMB/RMB, QUICK_MOVE) verified against a local shadow copy of the
+// open `AbstractContainerMenu` slots. Never spawns items in Survival.
+
+/// Supported open container menu kinds for recipe filling.
+@derive(Copy, Eq)
+pub enum MenuHandlerKind {
+    /// No supported recipe handler on the active screen.
+    None
+    /// Player 2x2 inventory crafting (`InventoryMenu`: out 0, grid 1..4, inv 9..44).
+    Inventory2x2
+    /// Crafting table 3x3 (`CraftingMenu`: out 0, grid 1..9, inv 10..45).
+    Crafting3x3
+    /// Crafter 3x3 (`CrafterMenu`: grid 0..8, inv 9..44, no result slot).
+    Crafter3x3
+    /// Furnace (`FurnaceMenu`: in 0, fuel 1, out 2, inv 3..38).
+    Furnace
+    /// Blast furnace (`BlastFurnaceMenu`: in 0, fuel 1, out 2, inv 3..38).
+    BlastFurnace
+    /// Smoker (`SmokerMenu`: in 0, fuel 1, out 2, inv 3..38).
+    Smoker
+    /// Stonecutter (`StonecutterMenu`: in 0, out 1, inv 2..37).
+    Stonecutter
+    /// Smithing table (`SmithingMenu`: tpl 0, base 1, add 2, out 3, inv 4..39).
+    Smithing
+    /// Anvil (`AnvilMenu`: left 0, right 1, out 2, inv 3..38).
+    Anvil
+    /// Brewing stand (`BrewingStandMenu`: bottles 0..2, reagent 3, fuel 4, inv 5..40).
+    Brewing
+    /// Tom's Simple Storage Crafting Terminal (`marrow:recipe_transfer`).
+    TomsCraftingTerminal
+}
+
+/// Lightweight shadow slot used by the fill planner and conservation tests.
+@derive(Copy, Eq)
+pub struct ShadowSlot {
+    /// Catalog `entry_idx` (`NONE_U32` when empty).
+    pub entry_idx: u32
+    /// Base item hash (`0` when empty).
+    pub base_hash: u64
+    /// Component-equality ID from `MenuSlotMeta.eq_id` (so distinct NBT stacks never merge).
+    pub eq_id: u64
+    /// Stack count (`0` when empty).
+    pub count: i32
+    /// Maximum stack size (`1..=99`).
+    pub max_stack: i32
+}
+
+/// Returns an empty `ShadowSlot`.
+@budget(max_heap_allocs: 0)
+pub fn shadow_empty() -> ShadowSlot {
+    ShadowSlot { entry_idx: NONE_U32, base_hash: 0u64, eq_id: 0u64, count: 0i32, max_stack: 64i32 }
+}
+
+/// Result of checking whether a recipe can be filled in the active menu.
+@derive(Copy, Eq)
+pub struct FillCheck {
+    /// `true` when the active menu supports this recipe's category.
+    pub supported: bool
+    /// `true` when a 3x3 recipe cannot fit in the 2x2 inventory grid.
+    pub too_small: bool
+    /// `true` when at least 1 batch can be filled right now.
+    pub can_craft: bool
+    /// Bitmask of recipe `in_pool` slots (`0..15`) missing ingredients.
+    pub missing_mask: u16
+    /// Maximum batches fillable from current inventory + input slots.
+    pub max_batches: i32
+}
+
+/// Classifies an open menu from its Java class name and `MenuScreenInfo.flags`.
+pub fn classify_menu_handler(menu_class: str, screen_flags: u32, is_marrow: bool, marrow_screen_id: u32) -> MenuHandlerKind {
+    if is_marrow {
+        if marrow_screen_id == TS_SCREEN_CRAFTING_TERMINAL { return .TomsCraftingTerminal }
+        return .None
+    }
+    if (screen_flags & marrow.MENU_SCREEN_FLAG_CREATIVE) != 0u32 { return .None }
+    if menu_class.ends_with("CraftingMenu") { return .Crafting3x3 }
+    if menu_class.ends_with("CrafterMenu") { return .Crafter3x3 }
+    if menu_class.ends_with("BlastFurnaceMenu") { return .BlastFurnace }
+    if menu_class.ends_with("SmokerMenu") { return .Smoker }
+    if menu_class.ends_with("FurnaceMenu") { return .Furnace }
+    if menu_class.ends_with("StonecutterMenu") { return .Stonecutter }
+    if menu_class.ends_with("SmithingMenu") { return .Smithing }
+    if menu_class.ends_with("AnvilMenu") { return .Anvil }
+    if menu_class.ends_with("BrewingStandMenu") { return .Brewing }
+    if menu_class.ends_with("InventoryMenu") || (screen_flags & marrow.MENU_SCREEN_FLAG_INVENTORY_SCREEN) != 0u32 {
+        return .Inventory2x2
+    }
+    .None
+}
+
+/// Returns `(inv_start, inv_end_excl, out_slot_or_neg1)` for a vanilla `MenuHandlerKind`.
+@budget(max_heap_allocs: 0)
+pub fn handler_inv_range(hk: MenuHandlerKind) -> (i32, i32, i32) {
+    match hk {
+        .Inventory2x2 => (9i32, 45i32, 0i32)
+        .Crafting3x3 => (10i32, 46i32, 0i32)
+        .Crafter3x3 => (9i32, 45i32, -1i32)
+        .Furnace => (3i32, 39i32, 2i32)
+        .BlastFurnace => (3i32, 39i32, 2i32)
+        .Smoker => (3i32, 39i32, 2i32)
+        .Stonecutter => (2i32, 38i32, 1i32)
+        .Smithing => (4i32, 40i32, 3i32)
+        .Anvil => (3i32, 39i32, 2i32)
+        .Brewing => (5i32, 41i32, -1i32)
+        .TomsCraftingTerminal => (0i32, 0i32, -1i32)
+        .None => (0i32, 0i32, -1i32)
+    }
+}
+
+/// Returns `(in_start, in_end_excl)` of the station's input slots to clear before filling.
+@budget(max_heap_allocs: 0)
+pub fn handler_input_range(hk: MenuHandlerKind) -> (i32, i32) {
+    match hk {
+        .Inventory2x2 => (1i32, 5i32)
+        .Crafting3x3 => (1i32, 10i32)
+        .Crafter3x3 => (0i32, 9i32)
+        .Furnace => (0i32, 1i32)
+        .BlastFurnace => (0i32, 1i32)
+        .Smoker => (0i32, 1i32)
+        .Stonecutter => (0i32, 1i32)
+        .Smithing => (0i32, 3i32)
+        .Anvil => (0i32, 2i32)
+        .Brewing => (0i32, 4i32)
+        .TomsCraftingTerminal => (0i32, 0i32)
+        .None => (0i32, 0i32)
+    }
+}
+
+/// Returns `true` when `hk` handles recipes of `kind`.
+@budget(max_heap_allocs: 0)
+pub fn handler_supports_kind(hk: MenuHandlerKind, kind: RecipeKind) -> bool {
+    match hk {
+        .Inventory2x2 => kind == .CraftingShaped || kind == .CraftingShapeless
+        .Crafting3x3 => kind == .CraftingShaped || kind == .CraftingShapeless
+        .Crafter3x3 => kind == .CraftingShaped || kind == .CraftingShapeless
+        .TomsCraftingTerminal => kind == .CraftingShaped || kind == .CraftingShapeless
+        .Furnace => kind == .Smelting
+        .BlastFurnace => kind == .Blasting
+        .Smoker => kind == .Smoking
+        .Stonecutter => kind == .Stonecutting
+        .Smithing => kind == .SmithingTransform || kind == .SmithingTrim
+        .Anvil => kind == .Anvil
+        .Brewing => kind == .Brewing
+        .None => false
+    }
+}
+
+/// Maps recipe input index `ii` to a concrete menu slot index, or `-1` if it doesn't fit.
+@budget(max_heap_allocs: 0)
+priv fn fl_target_slot(hk: MenuHandlerKind, rec: EmiRecipe, sl: IngredientSlot, ii: u64) -> i32 {
+    match hk {
+        .Inventory2x2 => {
+            if rec.kind == .CraftingShaped {
+                let w: i32 = rec.width.to_i32()
+                let h: i32 = rec.height.to_i32()
+                if w > 2i32 || h > 2i32 { return -1i32 }
+                let si: i32 = sl.slot_idx.to_i32()
+                let gx: i32 = si % 3i32
+                let gy: i32 = si / 3i32
+                if gx >= 2i32 || gy >= 2i32 { return -1i32 }
+                1i32 + gy * 2i32 + gx
+            } else {
+                if ii >= 4u64 { -1i32 } else { 1i32 + ii.to_i32() }
+            }
+        }
+        .Crafting3x3 => {
+            if rec.kind == .CraftingShaped {
+                let si: i32 = sl.slot_idx.to_i32()
+                if si < 0i32 || si >= 9i32 { -1i32 } else { 1i32 + si }
+            } else {
+                if ii >= 9u64 { -1i32 } else { 1i32 + ii.to_i32() }
+            }
+        }
+        .Crafter3x3 => {
+            if rec.kind == .CraftingShaped {
+                let si: i32 = sl.slot_idx.to_i32()
+                if si < 0i32 || si >= 9i32 { -1i32 } else { si }
+            } else {
+                if ii >= 9u64 { -1i32 } else { ii.to_i32() }
+            }
+        }
+        .Furnace => if ii == 0u64 { 0i32 } else { -1i32 }
+        .BlastFurnace => if ii == 0u64 { 0i32 } else { -1i32 }
+        .Smoker => if ii == 0u64 { 0i32 } else { -1i32 }
+        .Stonecutter => if ii == 0u64 { 0i32 } else { -1i32 }
+        .Smithing => if ii < 3u64 { ii.to_i32() } else { -1i32 }
+        .Anvil => if ii < 2u64 { ii.to_i32() } else { -1i32 }
+        .Brewing => if ii == 0u64 { 0i32 } else if ii == 1u64 { 3i32 } else { -1i32 }
+        .TomsCraftingTerminal => if ii < 9u64 { ii.to_i32() } else { -1i32 }
+        .None => -1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fl_slot_matches_shadow(cat: EmiCatalog, rx: EmiRecipeIndex, sl: IngredientSlot, sh: ShadowSlot) -> bool {
+    if sh.count <= 0i32 || sh.entry_idx == NONE_U32 || sl.atom_len == 0u32 { return false }
+    if ridx_slot_matches(rx, sl, sh.entry_idx) { return true }
+    // Also match base item hash when ingredient is a non-subtype item and player holds a plain stack.
+    let ao: u64 = sl.atom_off.to_u64()
+    let al: u64 = sl.atom_len.to_u64()
+    let i: u64 = 0u64
+    while i < al {
+        let ae: u32 = rx.atom_pool[ao + i]
+        if ae.to_u64() < cat.entries.len() && !cat.entries[ae.to_u64()].is_subtype {
+            if cat.entries[ae.to_u64()].base_hash == sh.base_hash { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Checks whether `recipe_idx` can be filled in `hk` given `slots`, returning missing-slot mask and max batches.
+pub fn filler_check(
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    hk: MenuHandlerKind,
+    recipe_idx: u32,
+    slots: [ShadowSlot],
+) -> FillCheck {
+    let none: FillCheck = FillCheck { supported: false, too_small: false, can_craft: false, missing_mask: 0u16, max_batches: 0i32 }
+    if recipe_idx.to_u64() >= rx.recipes.len() { return none }
+    let ru: u64 = recipe_idx.to_u64()
+    let kind: RecipeKind = rx.recipes[ru].kind
+    if !handler_supports_kind(hk, kind) { return none }
+    if hk == .TomsCraftingTerminal {
+        return FillCheck { supported: true, too_small: false, can_craft: rx.recipes[ru].mrcp_id != 0u32, missing_mask: 0u16, max_batches: 64i32 }
+    }
+    let io: u64 = rx.recipes[ru].in_off.to_u64()
+    let il: u64 = rx.recipes[ru].in_len.to_u64()
+    if il == 0u64 || il > 16u64 { return none }
+    // Verify fit (especially 2x2 inventory grid).
+    let req_idx: Vec<u64> = Vec.new<u64>()
+    let req_dst: Vec<i32> = Vec.new<i32>()
+    for ii in 0u64..il {
+        let sl: IngredientSlot = rx.in_pool[io + ii]
+        if sl.atom_len == 0u32 { continue }
+        let dst: i32 = fl_target_slot(hk, rx.recipes[ru], sl, req_idx.len())
+        if dst < 0i32 {
+            return FillCheck { supported: true, too_small: hk == .Inventory2x2, can_craft: false, missing_mask: 0u16, max_batches: 0i32 }
+        }
+        req_idx.push(ii)
+        req_dst.push(dst)
+    }
+    if req_idx.is_empty() { return none }
+    let (inv0, inv1, _): (i32, i32, i32) = handler_inv_range(hk)
+    let (in0, in1): (i32, i32) = handler_input_range(hk)
+    if inv1.to_u64() > slots.len() { return none }
+    // Build available counts from input + player inventory slots.
+    let avail: Vec<i32> = Vec.filled<i32>(slots.len(), 0i32)
+    for s in in0..in1 { avail[s.to_u64()] = slots[s.to_u64()].count }
+    for s in inv0..inv1 { avail[s.to_u64()] = slots[s.to_u64()].count }
+    // Check 1 batch first (to compute exact missing_mask), then compute max_batches (1..=64).
+    let missing: u16 = 0u16
+    let rem1: Vec<i32> = Vec.with_capacity<i32>(avail.len())
+    for i in 0u64..avail.len() { rem1.push(avail[i]) }
+    let max_stack_cap: i32 = 64i32
+    for r in 0u64..req_idx.len() {
+        let ii: u64 = req_idx[r]
+        let sl: IngredientSlot = rx.in_pool[io + ii]
+        let need: i32 = clamp_i64(sl.amount, 1i64, 64i64).to_i32()
+        let found: bool = false
+        for s in 0u64..slots.len() {
+            if rem1[s] >= need && fl_slot_matches_shadow(cat, rx, sl, slots[s]) {
+                rem1[s] -= need
+                let ms: i32 = if slots[s].max_stack > 0i32 { slots[s].max_stack } else { 64i32 }
+                if ms / need < max_stack_cap { max_stack_cap = ms / need }
+                found = true
+                break
+            }
+        }
+        if !found {
+            missing = missing | (1u16 << ii.to_u16())
+        }
+    }
+    if missing != 0u16 {
+        return FillCheck { supported: true, too_small: false, can_craft: false, missing_mask: missing, max_batches: 0i32 }
+    }
+    // Count how many full batches fit (each dst slot holds one matching eq_id stack up to max_stack).
+    let batches: i32 = 1i32
+    let rem: Vec<i32> = move rem1
+    while batches < max_stack_cap && batches < 64i32 {
+        let ok: bool = true
+        for r in 0u64..req_idx.len() {
+            let sl: IngredientSlot = rx.in_pool[io + req_idx[r]]
+            let need: i32 = clamp_i64(sl.amount, 1i64, 64i64).to_i32()
+            let got: bool = false
+            for s in 0u64..slots.len() {
+                if rem[s] >= need && fl_slot_matches_shadow(cat, rx, sl, slots[s]) {
+                    rem[s] -= need
+                    got = true
+                    break
+                }
+            }
+            if !got {
+                ok = false
+                break
+            }
+        }
+        if !ok { break }
+        batches += 1i32
+    }
+    FillCheck { supported: true, too_small: false, can_craft: true, missing_mask: 0u16, max_batches: batches }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fl_same_stack(a: ShadowSlot, b: ShadowSlot) -> bool {
+    a.count > 0i32 && b.count > 0i32 && a.base_hash == b.base_hash
+        && (if a.eq_id != 0u64 && b.eq_id != 0u64 { a.eq_id == b.eq_id } else { a.entry_idx == b.entry_idx })
+}
+
+priv fn fl_emit_click(mut ops: Vec<QueuedMenuOp>, cid: i32, slot: i32, btn: i32, kind: u32) {
+    if ops.len() < MAX_FILL_QUEUE {
+        ops.push(QueuedMenuOp { container_id: cid, slot: slot, button: btn, kind: kind, is_button: false })
+    }
+}
+
+/// Plans an exact, item-conserving sequence of `MenuWrite.menu_click` ops to fill `recipe_idx`.
+/// Returns empty `Vec` if the recipe cannot be filled safely (or cursor is non-empty and cannot be stowed).
+pub fn filler_plan(
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    hk: MenuHandlerKind,
+    container_id: i32,
+    recipe_idx: u32,
+    slots_in: [ShadowSlot],
+    carried_in: ShadowSlot,
+    want_max: bool,
+    dest: CraftDest,
+) -> Vec<QueuedMenuOp> {
+    let ops: Vec<QueuedMenuOp> = Vec.new<QueuedMenuOp>()
+    let chk: FillCheck = filler_check(cat, rx, hk, recipe_idx, slots_in)
+    if !chk.can_craft || hk == .TomsCraftingTerminal || hk == .None { return ops }
+    let (inv0, inv1, out_slot): (i32, i32, i32) = handler_inv_range(hk)
+    let (in0, in1): (i32, i32) = handler_input_range(hk)
+    let slots: Vec<ShadowSlot> = Vec.with_capacity<ShadowSlot>(slots_in.len())
+    for i in 0u64..slots_in.len() { slots.push(slots_in[i]) }
+    let cur: ShadowSlot = carried_in
+
+    // 1. Stow any carried cursor stack into an inventory slot first.
+    if cur.count > 0i32 {
+        if !fl_stow_cursor(mut slots, mut cur, mut ops, container_id, inv0, inv1) {
+            return Vec.new<QueuedMenuOp>()
+        }
+    }
+    // 2. Clear existing items out of the station's input slots back into inventory.
+    for s in in0..in1 {
+        if slots[s.to_u64()].count > 0i32 {
+            fl_pickup(mut slots, mut cur, mut ops, container_id, s, 0i32)
+            if !fl_stow_cursor(mut slots, mut cur, mut ops, container_id, inv0, inv1) {
+                return Vec.new<QueuedMenuOp>()
+            }
+        }
+    }
+    // 3. Collect required (recipe_in_slot, dst_menu_slot) targets.
+    let ru: u64 = recipe_idx.to_u64()
+    let io: u64 = rx.recipes[ru].in_off.to_u64()
+    let il: u64 = rx.recipes[ru].in_len.to_u64()
+    let req_sl: Vec<IngredientSlot> = Vec.new<IngredientSlot>()
+    let req_dst: Vec<i32> = Vec.new<i32>()
+    for ii in 0u64..il {
+        let sl: IngredientSlot = rx.in_pool[io + ii]
+        if sl.atom_len == 0u32 { continue }
+        let dst: i32 = fl_target_slot(hk, rx.recipes[ru], sl, req_sl.len())
+        if dst < 0i32 { return Vec.new<QueuedMenuOp>() }
+        req_sl.push(sl)
+        req_dst.push(dst)
+    }
+    // 4. Choose one concrete (base_hash, eq_id, entry_idx) per target slot (preferring largest matching stack).
+    let chosen: Vec<ShadowSlot> = Vec.new<ShadowSlot>()
+    let batch_target: i32 = if want_max { chk.max_batches } else { 1i32 }
+    // Compute how many batches can be placed with homogeneous eq_id per target slot.
+    let sim_rem: Vec<i32> = Vec.filled<i32>(slots.len(), 0i32)
+    for s in inv0..inv1 { sim_rem[s.to_u64()] = slots[s.to_u64()].count }
+    for r in 0u64..req_sl.len() {
+        let sl: IngredientSlot = req_sl[r]
+        let best_s: i32 = -1i32
+        let best_cnt: i32 = 0i32
+        for s in inv0..inv1 {
+            let su: u64 = s.to_u64()
+            if sim_rem[su] > best_cnt && fl_slot_matches_shadow(cat, rx, sl, slots[su]) {
+                best_cnt = sim_rem[su]
+                best_s = s
+            }
+        }
+        if best_s < 0i32 { return Vec.new<QueuedMenuOp>() }
+        chosen.push(slots[best_s.to_u64()])
+        sim_rem[best_s.to_u64()] -= clamp_i64(sl.amount, 1i64, 64i64).to_i32()
+    }
+    // Refine `batches` so each unique chosen stack kind has enough total items across inventory.
+    let batches: i32 = batch_target
+    if batches > 1i32 {
+        for r in 0u64..chosen.len() {
+            let key: ShadowSlot = chosen[r]
+            let per_batch: i32 = 0i32
+            for r2 in 0u64..chosen.len() {
+                if fl_same_stack(key, chosen[r2]) {
+                    per_batch += clamp_i64(req_sl[r2].amount, 1i64, 64i64).to_i32()
+                }
+            }
+            let have: i32 = 0i32
+            for s in inv0..inv1 {
+                if fl_same_stack(key, slots[s.to_u64()]) { have += slots[s.to_u64()].count }
+            }
+            let max_b: i32 = if per_batch > 0i32 { have / per_batch } else { 0i32 }
+            let slot_cap: i32 = key.max_stack / clamp_i64(req_sl[r].amount, 1i64, 64i64).to_i32()
+            if max_b < batches { batches = max_b }
+            if slot_cap < batches { batches = slot_cap }
+        }
+        if batches < 1i32 { batches = 1i32 }
+    }
+    // 5. Place exact `need_per_dst` into each target slot using real PICKUP LMB/RMB clicks.
+    let need_left: Vec<i32> = Vec.with_capacity<i32>(req_dst.len())
+    for r in 0u64..req_dst.len() {
+        need_left.push(clamp_i64(req_sl[r].amount, 1i64, 64i64).to_i32() * batches)
+    }
+    // Group by source stack to minimize pickup/putdown clicks.
+    for r in 0u64..req_dst.len() {
+        while need_left[r] > 0i32 {
+            let key: ShadowSlot = chosen[r]
+            // Find an inventory slot holding `key`.
+            let src: i32 = -1i32
+            for s in inv0..inv1 {
+                if fl_same_stack(key, slots[s.to_u64()]) {
+                    src = s
+                    break
+                }
+            }
+            if src < 0i32 { return Vec.new<QueuedMenuOp>() }
+            fl_pickup(mut slots, mut cur, mut ops, container_id, src, 0i32)
+            // Distribute from `cur` to all remaining target slots wanting `key`.
+            for r2 in r..req_dst.len() {
+                if cur.count <= 0i32 { break }
+                if need_left[r2] <= 0i32 || !fl_same_stack(cur, chosen[r2]) { continue }
+                let dst: i32 = req_dst[r2]
+                if cur.count <= need_left[r2] {
+                    let placed: i32 = cur.count
+                    fl_pickup(mut slots, mut cur, mut ops, container_id, dst, 0i32)
+                    need_left[r2] -= placed
+                } else {
+                    // Place one at a time via RMB (exact, universally supported by every vanilla menu).
+                    while need_left[r2] > 0i32 && cur.count > 0i32 {
+                        fl_pickup(mut slots, mut cur, mut ops, container_id, dst, 1i32)
+                        need_left[r2] -= 1i32
+                    }
+                }
+            }
+            // Return any leftover cursor items to `src` (now empty).
+            if cur.count > 0i32 {
+                fl_pickup(mut slots, mut cur, mut ops, container_id, src, 0i32)
+                if cur.count > 0i32 {
+                    if !fl_stow_cursor(mut slots, mut cur, mut ops, container_id, inv0, inv1) {
+                        return Vec.new<QueuedMenuOp>()
+                    }
+                }
+            }
+            if ops.len() >= MAX_FILL_QUEUE {
+                return Vec.new<QueuedMenuOp>()
+            }
+        }
+    }
+    // 6. Optional quick-craft extraction from the result slot (server validates recipe match!).
+    if out_slot >= 0i32 && (hk == .Inventory2x2 || hk == .Crafting3x3 || hk == .Smithing || hk == .Anvil) {
+        if dest == .Inventory {
+            fl_emit_click(mut ops, container_id, out_slot, 0i32, marrow.MENU_CLICK_QUICK_MOVE)
+        } else if dest == .Cursor {
+            fl_emit_click(mut ops, container_id, out_slot, 0i32, marrow.MENU_CLICK_PICKUP)
+        }
+    }
+    ops
+}
+
+/// Simulates a single vanilla `PICKUP` click on `(slots, cur)` (exported for conservation tests).
+pub fn filler_sim_pickup(mut slots: Vec<ShadowSlot>, mut cur: ShadowSlot, slot: i32, btn: i32) {
+    if slot < 0i32 || slot.to_u64() >= slots.len() { return }
+    let su: u64 = slot.to_u64()
+    let st: ShadowSlot = slots[su]
+    if cur.count <= 0i32 {
+        if st.count <= 0i32 { return }
+        if btn == 0i32 {
+            cur = st
+            slots[su] = shadow_empty()
+        } else {
+            let take: i32 = (st.count + 1i32) / 2i32
+            cur = ShadowSlot { entry_idx: st.entry_idx, base_hash: st.base_hash, eq_id: st.eq_id, count: take, max_stack: st.max_stack }
+            let rem: i32 = st.count - take
+            slots[su] = if rem <= 0i32 { shadow_empty() } else { ShadowSlot { entry_idx: st.entry_idx, base_hash: st.base_hash, eq_id: st.eq_id, count: rem, max_stack: st.max_stack } }
+        }
+    } else if st.count <= 0i32 {
+        if btn == 0i32 {
+            slots[su] = cur
+            cur = shadow_empty()
+        } else {
+            slots[su] = ShadowSlot { entry_idx: cur.entry_idx, base_hash: cur.base_hash, eq_id: cur.eq_id, count: 1i32, max_stack: cur.max_stack }
+            cur.count -= 1i32
+            if cur.count <= 0i32 { cur = shadow_empty() }
+        }
+    } else if fl_same_stack(st, cur) {
+        let room: i32 = st.max_stack - st.count
+        if room <= 0i32 { return }
+        let add: i32 = if btn == 0i32 { if cur.count < room { cur.count } else { room } } else { 1i32 }
+        slots[su].count += add
+        cur.count -= add
+        if cur.count <= 0i32 { cur = shadow_empty() }
+    } else {
+        slots[su] = cur
+        cur = st
+    }
+}
+
+priv fn fl_pickup(mut slots: Vec<ShadowSlot>, mut cur: ShadowSlot, mut ops: Vec<QueuedMenuOp>, cid: i32, slot: i32, btn: i32) {
+    filler_sim_pickup(mut slots, mut cur, slot, btn)
+    fl_emit_click(mut ops, cid, slot, btn, marrow.MENU_CLICK_PICKUP)
+}
+
+priv fn fl_stow_cursor(mut slots: Vec<ShadowSlot>, mut cur: ShadowSlot, mut ops: Vec<QueuedMenuOp>, cid: i32, inv0: i32, inv1: i32) -> bool {
+    // Merge into existing partial stacks first.
+    for s in inv0..inv1 {
+        if cur.count <= 0i32 { return true }
+        let st: ShadowSlot = slots[s.to_u64()]
+        if fl_same_stack(st, cur) && st.count < st.max_stack {
+            fl_pickup(mut slots, mut cur, mut ops, cid, s, 0i32)
+        }
+    }
+    // Then place into first empty inventory slot.
+    for s in inv0..inv1 {
+        if cur.count <= 0i32 { return true }
+        if slots[s.to_u64()].count <= 0i32 {
+            fl_pickup(mut slots, mut cur, mut ops, cid, s, 0i32)
+        }
+    }
+    cur.count <= 0i32
+}
+
+/// Computes the list of craftable `recipe_idx` values for the `Craftables` sidebar.
+pub fn compute_craftables(
+    cat: EmiCatalog,
+    rx: EmiRecipeIndex,
+    hk: MenuHandlerKind,
+    slots: [ShadowSlot],
+    mut out: Vec<u32>,
+) {
+    out.clear()
+    if hk == .None || hk == .TomsCraftingTerminal || !rx.ready { return }
+    for ri in 0u64..rx.recipes.len() {
+        let kind: RecipeKind = rx.recipes[ri].kind
+        if !handler_supports_kind(hk, kind) { continue }
+        if rx.recipes[ri].out_len == 0u16 || rx.recipes[ri].is_special { continue }
+        let chk: FillCheck = filler_check(cat, rx, hk, ri.to_u32(), slots)
+        if chk.can_craft {
+            out.push(ri.to_u32())
+            if out.len() >= 512u64 { break }
+        }
+    }
+}

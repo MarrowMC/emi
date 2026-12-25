@@ -594,3 +594,202 @@ test "SimHost blocks spoofed CreateItem in Survival non-op and allows Creative/o
     }
     std.sync.Shared.release_mutex(move sim)
 }
+
+test "SB-11 relocated status-effect layout is zero-alloc across all 6 EffectLocation modes" {
+    let menu: IRect = irect(232i32, 97i32, 176i32, 166i32)
+    let rects: [IRect; 8] = [irect_empty(); 8]
+    // Top: centered 24x24 row above inventory panel (and above creative tabs).
+    let (nt, bt, ct): (u64, IRect, bool) = effects_compute_layout(.Top, menu, 640i32, 360i32, 3u64, false, false, mut rects)
+    assert nt == 3u64 && ct && bt.y + bt.h <= menu.y - 2i32 && bt.h == 24i32
+    let (ntc, btc, _): (u64, IRect, bool) = effects_compute_layout(.Top, menu, 640i32, 360i32, 2u64, true, false, mut rects)
+    assert ntc == 2u64 && btc.y + btc.h <= menu.y - 30i32
+    // Left full, LeftCompressed (with & without recipe book), RightCompressed, Right, Hidden.
+    let (nl, bl, cl): (u64, IRect, bool) = effects_compute_layout(.Left, menu, 640i32, 360i32, 2u64, false, false, mut rects)
+    assert nl == 2u64 && !cl && bl.w == 120i32 && bl.x + bl.w == menu.x - 2i32
+    let (nlc, blc, clc): (u64, IRect, bool) = effects_compute_layout(.LeftCompressed, menu, 640i32, 360i32, 6u64, false, true, mut rects)
+    assert nlc == 6u64 && clc && blc.w == 32i32 && blc.x + blc.w == menu.x - 184i32
+    // 6 effects compress vertically: step = 132/5 = 26, total_h = 5*26 + 32 = 162.
+    assert blc.h == 162i32
+    let (nrc, brc, crc): (u64, IRect, bool) = effects_compute_layout(.RightCompressed, menu, 640i32, 360i32, 1u64, false, false, mut rects)
+    assert nrc == 1u64 && crc && brc.x == menu.x + menu.w + 2i32 && brc.w == 32i32
+    let (nr, _, _): (u64, IRect, bool) = effects_compute_layout(.Right, menu, 640i32, 360i32, 2u64, false, false, mut rects)
+    let (nh, _, _): (u64, IRect, bool) = effects_compute_layout(.Hidden, menu, 640i32, 360i32, 2u64, false, false, mut rects)
+    assert nr == 0u64 && nh == 0u64
+    // Formatting & sprite alias.
+    assert format_effect_duration(-1i32) == "Infinite"
+    assert format_effect_duration(1800i32) == "01:30"
+    assert format_effect_duration(73220i32) == "1:01:01"
+    assert format_effect_label("minecraft:speed", 0u32) == "Speed"
+    assert format_effect_label("minecraft:speed", 1u32) == "Speed II"
+    assert effect_sprite_alias("minecraft:night_vision") == "minecraft:mob_effect/night_vision"
+}
+
+test "SB-12 toggle_craftables_sidebar switches between Index and Craftables and appends when absent" {
+    let cfg: EmiConfig = config_default()
+    let ch: ChromeLayout = chrome_layout_empty()
+    assert ch.bars[1u64].page_type_idx == 0u32
+    assert toggle_craftables_sidebar(mut cfg, mut ch)
+    assert ch.bars[1u64].page_type_idx == 1u32
+    assert !toggle_craftables_sidebar(mut cfg, mut ch)
+    assert ch.bars[1u64].page_type_idx == 0u32
+    // When no sidebar lists Craftables, append to right and select it.
+    cfg.right.pages = [.Index]
+    assert toggle_craftables_sidebar(mut cfg, mut ch)
+    assert cfg.right.pages.len() == 2u64 && ch.bars[1u64].page_type_idx == 1u32
+}
+
+test "RF-06 find_selectable_recipe_button matches exact hash+count and selected flag (zero-alloc)" {
+    let h_slab: u64 = prim.id_hash_full("minecraft:stone_slab")
+    let h_stair: u64 = prim.id_hash_full("minecraft:stone_stairs")
+    let h_brick: u64 = prim.id_hash_full("minecraft:stone_bricks")
+    let buf: [u8; 64] = [0u8; 64]
+    assert marrow.encode_selectable_recipe(marrow.SelectableRecipeEntry { result_hash: h_slab, result_count: 1u32, flags: 0u32 }, mut buf[0u64..16u64])
+    assert marrow.encode_selectable_recipe(marrow.SelectableRecipeEntry { result_hash: h_stair, result_count: 1u32, flags: marrow.SELECTABLE_RECIPE_FLAG_SELECTED }, mut buf[16u64..32u64])
+    assert marrow.encode_selectable_recipe(marrow.SelectableRecipeEntry { result_hash: h_slab, result_count: 2u32, flags: 0u32 }, mut buf[32u64..48u64])
+    let (i0, s0): (i32, bool) = find_selectable_recipe_button(buf, 3u64, h_slab, 2u32)
+    assert i0 == 2i32 && !s0
+    let (i1, s1): (i32, bool) = find_selectable_recipe_button(buf, 3u64, h_stair, 1u32)
+    assert i1 == 1i32 && s1
+    let (i2, _): (i32, bool) = find_selectable_recipe_button(buf, 3u64, h_slab, 4u32)
+    assert i2 == 0i32
+    let (i3, _): (i32, bool) = find_selectable_recipe_button(buf, 3u64, h_brick, 1u32)
+    assert i3 == -1i32
+}
+
+test "RC-21 creative_tab_stacks ordering, op_blocks filtering, variant dedup, and trim/dye helpers" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let cat: EmiCatalog = catalog_new()
+    let e_a: u32 = catalog_upsert(mut cat, "minecraft:apple", "minecraft:apple", "Apple", "", .Item, 64u16, 0u32, "", "", false, false)
+    let e_s: u32 = catalog_upsert(mut cat, "minecraft:stone", "minecraft:stone", "Stone", "", .Item, 64u16, 0u32, "", "", false, false)
+    let e_h: u32 = catalog_upsert(mut cat, "minecraft:goat_horn", "minecraft:goat_horn", "Goat Horn", "", .Item, 1u16, 0u32, "", "", false, false)
+    let e_b: u32 = catalog_upsert(mut cat, "minecraft:barrier", "minecraft:barrier", "Barrier", "", .Item, 64u16, 0u32, "", "", false, false)
+    let e_w: u32 = catalog_upsert(mut cat, "minecraft:water", "minecraft:water", "Water", "", .Fluid, 1u16, 0u32, "", "", false, false)
+    let t_build: u64 = prim.id_hash_full("minecraft:building_blocks")
+    let t_op: u64 = prim.id_hash_full("minecraft:op_blocks")
+    let snap: [marrow.CreativeTabEntry; 5] = [
+        marrow.CreativeTabEntry { item_hash: prim.id_hash_full("minecraft:stone"), meta_id: 0u32, tab_hash: t_build },
+        marrow.CreativeTabEntry { item_hash: prim.id_hash_full("minecraft:goat_horn"), meta_id: 77u32, tab_hash: t_build },
+        marrow.CreativeTabEntry { item_hash: prim.id_hash_full("minecraft:goat_horn"), meta_id: 77u32, tab_hash: t_build },
+        marrow.CreativeTabEntry { item_hash: prim.id_hash_full("minecraft:barrier"), meta_id: 0u32, tab_hash: t_op },
+        marrow.CreativeTabEntry { item_hash: prim.id_hash_full("minecraft:apple"), meta_id: 0u32, tab_hash: t_build },
+    ]
+    let scratch: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let p: EmiPersistentData = persistent_data_new()
+    provide { marrow.SimHost(sim) } {
+        let nv: u32 = catalog_apply_creative_snapshot(mut cat, snap, mut scratch)
+        assert nv == 1u32
+        assert cat.creative_loaded
+        catalog_rebuild_index(mut cat, .Creative, false, p)
+        // Exact creative order: stone, goat_horn/v77, apple, then water fluid (barrier & bare goat_horn excluded).
+        assert cat.index_order.len() == 4u64
+        assert cat.index_order[0u64] == e_s
+        assert cat.entries[cat.index_order[1u64].to_u64()].meta_id == 77u32
+        assert cat.index_order[2u64] == e_a
+        assert cat.index_order[3u64] == e_w
+        assert !cat.entries[e_b.to_u64()].in_creative
+        assert !cat.entries[e_h.to_u64()].in_creative
+        catalog_rebuild_index(mut cat, .CreativePlusRegistered, false, p)
+        assert cat.index_order.len() == 6u64
+    }
+    assert trim_material_for_item("minecraft:gold_ingot") == "minecraft:gold"
+    assert trim_material_for_item("minecraft:resin_brick") == "minecraft:resin"
+    assert trim_material_for_item("minecraft:lapis_lazuli") == "minecraft:lapis"
+    assert dye_color_rgb("red") == 0xB02E26u32
+    assert firework_color_rgb("cyan") == 0x287697u32
+    assert strip_mc_section_codes("\u{00A7}bDiamond \u{00A7}#FF00AASword") == "Diamond Sword"
+    let pk: u64 = pack_item_meta_key(prim.id_hash_full("minecraft:iron_chestplate"), 42u32)
+    assert (pk & 0xFFFF_FFFFu64) == 42u64 && (pk >> 60u64) == 0u64
+    std.sync.Shared.release_mutex(move sim)
+}
+
+test "RC-22 EMID_REC_CRAFT_PROPS overrides static fuel/compost/remainder/repairable baselines" {
+    let cat: EmiCatalog = catalog_new()
+    let e_coal: u32 = catalog_upsert(mut cat, "minecraft:coal", "minecraft:coal", "Coal", "", .Item, 64u16, 0u32, "", "", false, false)
+    let e_milk: u32 = catalog_upsert(mut cat, "minecraft:milk_bucket", "minecraft:milk_bucket", "Milk Bucket", "", .Item, 1u16, 0u32, "", "", false, false)
+    let e_bkt: u32 = catalog_upsert(mut cat, "minecraft:bucket", "minecraft:bucket", "Bucket", "", .Item, 16u16, 0u32, "", "", false, false)
+    let e_pick: u32 = catalog_upsert(mut cat, "demo:custom_pick", "demo:custom_pick", "Custom Pick", "", .Item, 1u16, 250u32, "", "", false, false)
+    let e_gem: u32 = catalog_upsert(mut cat, "demo:gem", "demo:gem", "Gem", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:bone_meal", "minecraft:bone_meal", "Bone Meal", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = e_coal
+    let _ = e_pick
+    let _ = e_gem
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(EMID_MAGIC)
+    b.push_u16_le(1u16)
+    b.push_u16_le(EMID_FLAG_LIVE_PROPS)
+    // Live override: demo:gem is a 3200-tick 1.5x fuel AND 75% compostable; coal is omitted (removed as fuel!).
+    b.push_byte(EMID_REC_CRAFT_PROPS)
+    b.push_u64_le(prim.id_hash_full("demo:gem"))
+    b.push_u32_le(3200u32)
+    b.push_u32_le(1500u32)
+    b.push_u16_le(7500u16)
+    b.push_u16_le(0u16)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    b.push_byte(0u8)
+    // Live remainder: milk_bucket -> bucket.
+    b.push_byte(EMID_REC_CRAFT_PROPS)
+    b.push_u64_le(prim.id_hash_full("minecraft:milk_bucket"))
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u16_le(0u16)
+    b.push_u16_le(1u16)
+    b.push_u64_le(prim.id_hash_full("minecraft:bucket"))
+    b.push_u64_le(0u64)
+    b.push_byte(0u8)
+    // Live repairable: demo:custom_pick repaired by direct item demo:gem.
+    b.push_byte(EMID_REC_CRAFT_PROPS)
+    b.push_u64_le(prim.id_hash_full("demo:custom_pick"))
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    b.push_byte(1u8)
+    b.push_u64_le(prim.id_hash_full("demo:gem"))
+    b.push_byte(0u8)
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+
+    assert emid_apply_catalog_meta(mut cat, raw.view_of())
+    assert cat.live_props_loaded && cat.live_props_count == 3u32
+    assert catalog_remainder_of(cat, e_milk) == e_bkt
+    let rx: EmiRecipeIndex = recipe_index_new()
+    ridx_register_vanilla_categories(mut rx, cat)
+    assert emid_apply_recipes(mut rx, cat, raw.view_of()) == 0u32
+    ridx_build_vanilla_synthetics(mut rx, cat)
+    assert rx.by_id.contains(prim.id_hash_full("emi:/fuel/item/demo/gem"))
+    assert !rx.by_id.contains(prim.id_hash_full("emi:/fuel/item/minecraft/coal"))
+    assert rx.by_id.contains(prim.id_hash_full("emi:/composting/item/demo/gem"))
+    assert rx.by_id.contains(prim.id_hash_full("emi:/anvil/repairing/material/demo/custom_pick"))
+    let fi: u32 = rx.by_id.lookup(prim.id_hash_full("emi:/fuel/item/demo/gem")) ?? NONE_U32
+    assert rx.recipes[fi.to_u64()].aux_u32 == 3200u32 && rx.recipes[fi.to_u64()].aux_i32 == 1500i32
+}
+
+test "RC-23 screenshot PNG encoding, path sanitization, and SimHost Files.write_export traversal refusal" {
+    assert screenshot_rel_path_for_recipe("minecraft:piston") == "recipes/minecraft/piston.png"
+    assert screenshot_rel_path_for_recipe("emi:/crafting/firework_rocket/1") == "recipes/emi/crafting/firework_rocket/1.png"
+    assert screenshot_rel_path_for_recipe("evil:../../CON/bad\\name") == "recipes/evil/con_/bad_name.png"
+    assert parse_emi_command("/emi export ../escape.png") is .Export { path: _ }
+
+    let rgba: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    ]
+    let (png, ow, oh): (Vec<u8>, u32, u32) = encode_recipe_screenshot_png(rgba, 2u32, 2u32, 2i32, 2i32, 3i32)
+    assert ow == 6u32 && oh == 6u32 && marrow.files_has_png_magic(png.view_of())
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(sim) } {
+        assert emi_write_export("recipes/minecraft/piston.png", png.view_of()) == marrow.FILES_EXPORT_OK
+        assert emi_write_export("../escape.png", png.view_of()) == marrow.FILES_EXPORT_ERR_BAD_PATH
+        assert emi_write_export("recipes/../../escape.png", png.view_of()) == marrow.FILES_EXPORT_ERR_BAD_PATH
+        assert emi_write_export("/abs/escape.png", png.view_of()) == marrow.FILES_EXPORT_ERR_BAD_PATH
+        assert emi_write_export("recipes\\back.png", png.view_of()) == marrow.FILES_EXPORT_ERR_BAD_PATH
+        assert emi_write_export("recipes/CON.png", png.view_of()) == marrow.FILES_EXPORT_ERR_BAD_PATH
+        assert emi_write_export("recipes/bad.exe", png.view_of()) == marrow.FILES_EXPORT_ERR_BAD_EXT
+        assert emi_write_export("recipes/fake.png", [1u8, 2u8, 3u8]) == marrow.FILES_EXPORT_ERR_BAD_MAGIC
+    }
+    std.sync.Shared.release_mutex(move sim)
+}

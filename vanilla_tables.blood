@@ -4,8 +4,9 @@ namespace emi
 // compostable provider IDs, crafting remainders, and tool/armor repair tags).
 // Numeric burn ticks and compost chances are resolved against live
 // data/minecraft/context_int_provider/*.json when synced from the server, and modded
-// Marrow items are read live from MCNT MITX. Once GAP-EMI-04 / GAP-MA-04 lands,
-// runtime DataComponents queries replace these static vanilla baselines.
+// Marrow items are read live from MCNT MITX. When a live server EMID snapshot
+// carries EMID_FLAG_LIVE_PROPS (from WorldRead.item_craft_props), those live
+// DataComponents values override these offline/pre-sync baselines.
 
 /// Number of vanilla 26.4.1 cooking-fuel context_int_provider buckets.
 pub const FUEL_BUCKET_COUNT: u64 = 18u64

@@ -21,6 +21,8 @@ pub struct ConfigScreenState {
     pub query: str
     /// Whether the config search box is focused.
     pub search_focused: bool
+    /// `true` when a click requested focus on the config search box for the next frame.
+    pub want_focus_search: bool
     /// Vertical scroll offset in GUI pixels.
     pub scroll: i32
     /// Maximum vertical scroll offset.
@@ -52,6 +54,7 @@ pub fn config_screen_new() -> ConfigScreenState {
     ConfigScreenState {
         query: ""
         search_focused: false
+        want_focus_search: false
         scroll: 0i32
         max_scroll: 0i32
         collapsed: [false, false, false, false, true, true, true, true, false, true, true]
@@ -112,6 +115,7 @@ priv fn uc_row_label(id: u16) -> str {
     else if id == 41u16 { "Recipe Tree Button" }
     else if id == 42u16 { "Recipe Fill (+) Button" }
     else if id == 43u16 { "Recipe Screenshot Button" }
+    else if id == 44u16 { "Recipe Screenshot Scale" }
     else if id >= 100u16 && id < 140u16 {
         let sub: u16 = id % 10u16
         if sub == 0u16 { "Pages (LMB add, RMB pop)" }
@@ -164,6 +168,7 @@ priv fn uc_row_value(cfg: EmiConfig, cs: ConfigScreenState, id: u16) -> str {
     else if id == 41u16 { uc_bool(cfg.recipe_tree_btn) }
     else if id == 42u16 { uc_bool(cfg.recipe_fill_btn) }
     else if id == 43u16 { uc_bool(cfg.recipe_screenshot_btn) }
+    else if id == 44u16 { if cfg.recipe_screenshot_scale <= 0i32 { "Auto (GUI)" } else { "${cfg.recipe_screenshot_scale}x" } }
     else if id >= 100u16 && id < 140u16 {
         let sidx: u16 = (id - 100u16) / 10u16
         let sub: u16 = id % 10u16
@@ -210,7 +215,7 @@ priv fn uc_all_ids_for_group(g: u8) -> Vec<u16> {
     if g == 0u8 { [1u16, 2u16, 3u16, 4u16] }
     else if g == 1u8 { [10u16, 11u16, 12u16, 13u16] }
     else if g == 2u8 { [20u16, 21u16, 22u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 29u16, 30u16, 31u16, 32u16, 33u16, 34u16, 35u16, 36u16] }
-    else if g == 3u8 { [40u16, 41u16, 42u16, 43u16] }
+    else if g == 3u8 { [40u16, 41u16, 42u16, 43u16, 44u16] }
     else if g >= 4u8 && g <= 7u8 {
         let base: u16 = 100u16 + (g - 4u8).to_u16() * 10u16
         [base, base + 1u16, base + 2u16, base + 3u16, base + 4u16, base + 5u16, base + 6u16, base + 7u16]
@@ -243,10 +248,18 @@ pub fn render_config_screen(
     // Search box + top-right Presets / Reload.
     let sr: IRect = irect(p.x + 28i32, p.y + 20i32, p.w - 38i32, 16i32)
     cs.search_rect = sr
-    let ir: marrow.InputResult = marrow.Ui.text_edit(WIDGET_CFG_SEARCH_ID, cs.query, "Search config...", 64u32, irect_to_rect(sr), 0u8)
+    if cs.want_focus_search {
+        marrow.Ui.set_focus(prim.id_hash_full("mod:emi/$WIDGET_CFG_SEARCH_ID"))
+        cs.want_focus_search = false
+    }
+    let ir: marrow.InputResult = marrow.Ui.text_edit(WIDGET_CFG_SEARCH_ID, cs.query, "Search config...", 64u32, irect_to_rect(sr), marrow.EDIT_FLAG_KEEP_FOCUS_ON_SUBMIT)
     cs.search_focused = ir.focused
     if ir.changed {
         cs.query = ir.value
+        cs.scroll = 0i32
+    }
+    if ir.right_clicked {
+        cs.query = ""
         cs.scroll = 0i32
     }
 
@@ -323,13 +336,15 @@ pub fn render_config_screen(
             let is_cap: bool = row.id >= 200u16 && row.id < 226u16 && cs.capturing_bind == (row.id - 200u16).to_i32()
             draw_mc_button(br, val, bhov || is_cap, true, true)
             if hov {
-                if row.id == 20u16 || row.id == 21u16 {
-                    cs.hover_tip = "Saved; vanilla hook pending GAP-EMI-01"
+                if row.id == 20u16 {
+                    cs.hover_tip = "Action when clicking the vanilla recipe book button"
+                } else if row.id == 21u16 {
+                    cs.hover_tip = "Where active status effects appear on inventory screens"
                 } else if row.id == 43u16 {
-                    cs.hover_tip = "Saved; PNG export pending GAP-EMI-02"
+                    cs.hover_tip = "Show camera button to save PNGs to exports/emi/recipes/"
                 } else if row.id >= 200u16 && row.id < 226u16 {
                     cs.hover_tip = "LMB: rebind (Esc clears) | RMB: reset default"
-                } else if row.id == 32u16 || row.id == 33u16 || row.id == 34u16 || (row.id >= 100u16 && row.id < 140u16 && (row.id % 10u16 >= 2u16 && row.id % 10u16 <= 4u16)) {
+                } else if row.id == 32u16 || row.id == 33u16 || row.id == 34u16 || row.id == 44u16 || (row.id >= 100u16 && row.id < 140u16 && (row.id % 10u16 >= 2u16 && row.id % 10u16 <= 4u16)) {
                     cs.hover_tip = "LMB: increase | RMB: decrease"
                 }
             }
@@ -432,6 +447,7 @@ priv fn uc_mutate(mut cs: ConfigScreenState, mut cfg: EmiConfig, id: u16, d: i32
     else if id == 41u16 { cfg.recipe_tree_btn = !cfg.recipe_tree_btn }
     else if id == 42u16 { cfg.recipe_fill_btn = !cfg.recipe_fill_btn }
     else if id == 43u16 { cfg.recipe_screenshot_btn = !cfg.recipe_screenshot_btn }
+    else if id == 44u16 { cfg.recipe_screenshot_scale = clamp_i32(cfg.recipe_screenshot_scale + d, 0i32, 8i32) }
     else if id >= 100u16 && id < 140u16 {
         let sidx: u16 = (id - 100u16) / 10u16
         let sub: u16 = id % 10u16

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Clean Mod Menu and Config Screens**: EMI now hides its `[EMI]` button, search bar, and sidebars on non-container `MarrowScreen`s such as Mod Menu, Controlling, and BetterF3, while keeping the overlay active on vanilla containers and modded inventory screens that publish slots.
+
+### Sidebars, Search & Inventory Integration
+
+#### Bug fixes
+
+- Stopped treating zero-slot, empty-bounds, or full-viewport foreign `MarrowScreen`s (including screens where `Ui.menu_screen_info()` returns `.None`) as container overlays, preventing the `[EMI]` button and search bar outline from leaking under Mod Menu's footer buttons (refs [MarrowMC/marrow#938](https://github.com/MarrowMC/marrow/issues/938)).
+- Added standard panel-frame padding around foreign `MarrowScreen` slot bounding boxes so EMI sidebars stay clear of modded container borders, while keeping Tom's Simple Storage Crafting Terminal, Inmis backpacks, and Farmer's Delight Cooking Pot supported.
+- Gated `on_screen_mouse` on an active container or EMI overlay surface and cleared lingering search focus when a container closes, so stale sidebar or search-bar hitboxes never capture clicks or scrolls on menu or config screens.
+
 ## 2026-12-26 v0.0.1
 
 ### Highlights

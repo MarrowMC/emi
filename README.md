@@ -6,7 +6,7 @@ Not made by, endorsed by, or affiliated with Emi (`emilyploszaj`) or the upstrea
 
 ## Status
 
-**`v0.0.1` (89/89 applicable parity rows complete, 4 N/A for standalone Marrow; see `PARITY.md`).** Built on Marrow `0.3.9` post-release `22ea7d81` (`SDK_SCHEMA_HASH = 0xCFFF218DBBE7C501`, targeting Marrow `v0.3.10+`), Blood `0.0.22`, and unmodified vanilla Minecraft `26.4.1`.
+**`v0.0.2` (89/89 applicable parity rows complete, 4 N/A for standalone Marrow; see `PARITY.md`).** Built on Marrow `ea87bda8` (`SDK_SCHEMA_HASH = 0xAB1CF759741AB108`, targeting Marrow `v0.3.10+`), Blood `0.0.22`, and unmodified vanilla Minecraft `26.4.1`.
 
 ## Features
 

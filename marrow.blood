@@ -3,7 +3,7 @@
 Mod {
     id: "emi"
     name: "EMI (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     description: "Featureful and accessible item and recipe viewer with four configurable sidebars, syntax-highlighted search, recipe filling, and an interactive recipe tree (Bill of Materials). Unofficial Marrow port of emilyploszaj/emi."
     icon: "assets/emi/icon.png"
     side: .Both

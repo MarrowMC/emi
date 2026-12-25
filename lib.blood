@@ -524,8 +524,84 @@ priv fn lb_play_click() needs { marrow.Ui } {
     )
 }
 
+@budget(max_heap_allocs: 0)
 priv fn lb_is_our_screen_id(id: u32) -> bool {
     id == SCREEN_ID_RECIPE.to_u32() || id == SCREEN_ID_BOM.to_u32() || id == SCREEN_ID_CONFIG.to_u32()
+}
+
+/// Returns `true` when a foreign `MarrowScreen` is a real container/inventory surface that should
+/// display EMI's sidebars, `[EMI]` button, and search bar. Rejects EMI's own screens, zero-slot
+/// pause/menu/config screens (such as Mod Menu, Controlling, and BetterF3), empty slot bounds,
+/// and full-viewport screens.
+@budget(max_heap_allocs: 0)
+pub fn is_foreign_container_marrow_screen(
+    gui_id: u32,
+    msi_opt: Option<marrow.MenuScreenInfo>,
+    slot_count: u32,
+    vw: i32,
+    vh: i32,
+) -> bool {
+    if gui_id == 0u32 || lb_is_our_screen_id(gui_id) { return false }
+    if msi_opt is .Some(msi) {
+        if (msi.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) == 0u32 { return false }
+        if slot_count == 0u32 {
+            return gui_id == TS_SCREEN_CRAFTING_TERMINAL
+        }
+        if msi.image_width <= 0i32 || msi.image_height <= 0i32 {
+            return gui_id == TS_SCREEN_CRAFTING_TERMINAL
+        }
+        if vw > 0i32 && vh > 0i32 && msi.image_width >= vw - 16i32 && msi.image_height >= vh - 16i32 {
+            return false
+        }
+        return true
+    }
+    // `menu_bridge` clears virtual `MenuScreenInfo` when a `MarrowScreen` emits zero `Ui.slot_ex` slots.
+    // Only keep Tom's Simple Storage Crafting Terminal eligible on frame 0 before its first slot pass.
+    gui_id == TS_SCREEN_CRAFTING_TERMINAL
+}
+
+/// Computes the padded panel rect for a foreign container `MarrowScreen` from its virtual
+/// `MenuScreenInfo` slot bounding box (adding standard stone-panel frame padding around the slots).
+@budget(max_heap_allocs: 0)
+pub fn foreign_marrow_panel_rect(msi: marrow.MenuScreenInfo, vw: i32, vh: i32) -> IRect {
+    if msi.image_width <= 0i32 || msi.image_height <= 0i32 {
+        return irect((vw - 194i32) / 2i32, (vh - 220i32) / 2i32, 194i32, 220i32)
+    }
+    let x0: i32 = if msi.left_pos > 8i32 { msi.left_pos - 8i32 } else { 0i32 }
+    let y0: i32 = if msi.top_pos > 18i32 { msi.top_pos - 18i32 } else { 0i32 }
+    let x1_raw: i32 = msi.left_pos + msi.image_width + 8i32
+    let y1_raw: i32 = msi.top_pos + msi.image_height + 8i32
+    let x1: i32 = if vw > 0i32 && x1_raw > vw { vw } else { x1_raw }
+    let y1: i32 = if vh > 0i32 && y1_raw > vh { vh } else { y1_raw }
+    let w: i32 = if x1 > x0 { x1 - x0 } else { msi.image_width }
+    let h: i32 = if y1 > y0 { y1 - y0 } else { msi.image_height }
+    irect(x0, y0, w, h)
+}
+
+priv fn lb_clear_closed_surface(mut st: ClientState, was_open: bool, gui_open: bool, gui_id: u32) needs { marrow.Ui } {
+    st.handler_kind = .None
+    st.container_id = -1i32
+    st.slot_count = 0u64
+    st.menu_hovered_slot = -1i32
+    if was_open && !st.owns_marrow_screen {
+        if st.search_focused {
+            marrow.Ui.set_focus(0u64)
+            st.search_focused = false
+        }
+        st.want_focus_search = false
+        if st.mode != .None {
+            // Underlying container screen closed externally; close modal overlay cleanly.
+            st.mode = .None
+            st.nav_back.clear()
+            st.nav_fwd.clear()
+        }
+    }
+    if st.owns_marrow_screen && (!gui_open || !lb_is_our_screen_id(gui_id)) && st.pending_open_screen == 0u16 && st.open_screen_grace == 0u8 {
+        st.owns_marrow_screen = false
+        st.mode = .None
+        st.nav_back.clear()
+        st.nav_fwd.clear()
+    }
 }
 
 priv fn lb_load_save(mut st: ClientState) needs { marrow.Save } {
@@ -912,11 +988,24 @@ priv fn lb_sync_menu_and_player(mut st: ClientState) needs { marrow.Ui, marrow.W
             return
         }
         if is_ms {
+            let was_open: bool = st.container_open || st.foreign_marrow_open
+            let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
+            let vw: i32 = vwf.to_i32()
+            let vh: i32 = vhf.to_i32()
+            let mi_slots: u32 = match marrow.Ui.menu_info() {
+                .Some(mi) => mi.slot_count
+                .None => 0u32
+            }
             st.container_open = false
-            st.foreign_marrow_open = true
-            st.menu_rect = irect(msi.left_pos, msi.top_pos, msi.image_width, msi.image_height)
-            st.menu_flags = msi.flags
-            st.handler_kind = classify_menu_handler("", msi.flags, true, gui_id)
+            if is_foreign_container_marrow_screen(gui_id, .Some(msi), mi_slots, vw, vh) {
+                st.foreign_marrow_open = true
+                st.menu_rect = foreign_marrow_panel_rect(msi, vw, vh)
+                st.menu_flags = msi.flags
+                st.handler_kind = classify_menu_handler("", msi.flags, true, gui_id)
+            } else {
+                st.foreign_marrow_open = false
+                lb_clear_closed_surface(mut st, was_open, gui_open, gui_id)
+            }
             return
         }
         st.container_open = true
@@ -980,32 +1069,16 @@ priv fn lb_sync_menu_and_player(mut st: ClientState) needs { marrow.Ui, marrow.W
         }
     } else {
         let was_open: bool = st.container_open || st.foreign_marrow_open
+        let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
+        let vw: i32 = vwf.to_i32()
+        let vh: i32 = vhf.to_i32()
         st.container_open = false
-        st.foreign_marrow_open = gui_open && gui_id != 0u32 && !lb_is_our_screen_id(gui_id)
+        st.foreign_marrow_open = gui_open && is_foreign_container_marrow_screen(gui_id, .None, 0u32, vw, vh)
         if st.foreign_marrow_open {
-            let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
-            let vw: i32 = vwf.to_i32()
-            let vh: i32 = vhf.to_i32()
             st.menu_rect = irect((vw - 194i32) / 2i32, (vh - 220i32) / 2i32, 194i32, 220i32)
             st.handler_kind = classify_menu_handler("", 0u32, true, gui_id)
         } else {
-            st.handler_kind = .None
-            st.container_id = -1i32
-            st.slot_count = 0u64
-            st.menu_hovered_slot = -1i32
-            if was_open && !st.owns_marrow_screen && st.mode != .None {
-                // Underlying container screen closed externally; close modal overlay cleanly.
-                st.mode = .None
-                st.nav_back.clear()
-                st.nav_fwd.clear()
-                st.search_focused = false
-            }
-            if st.owns_marrow_screen && (!gui_open || !lb_is_our_screen_id(gui_id)) && st.pending_open_screen == 0u16 && st.open_screen_grace == 0u8 {
-                st.owns_marrow_screen = false
-                st.mode = .None
-                st.nav_back.clear()
-                st.nav_fwd.clear()
-            }
+            lb_clear_closed_surface(mut st, was_open, gui_open, gui_id)
             // Refresh `inv_counts` from `WorldRead.player_slot_get` when viewing standalone `BoMScreen`.
             if st.mode == .BoM && pn > 0u32 && (st.ticks % 10u64) == 0u64 && st.rx.ready {
                 let pid: u32 = pids[0u64]
@@ -3148,6 +3221,8 @@ pub fn on_screen_mouse() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Me
     let .Ready { lease } = marrow.state_try_claim_client<std.Box<ClientState>>() else { return }
     defer marrow.state_release<std.Box<ClientState>>(move lease)
     let sl: [ClientState] = std.Box.view_of_mut<ClientState>(mut lease.value)
+    let active: bool = sl[0u64].container_open || sl[0u64].foreign_marrow_open || sl[0u64].owns_marrow_screen || sl[0u64].mode != .None
+    if !active { return }
     let mx: i32 = ev.x.to_i32()
     let my: i32 = ev.y.to_i32()
     if ev.kind == marrow.SCREEN_MOUSE_PRESS_PRE {

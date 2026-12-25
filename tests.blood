@@ -793,3 +793,57 @@ test "RC-23 screenshot PNG encoding, path sanitization, and SimHost Files.write_
     }
     std.sync.Shared.release_mutex(move sim)
 }
+
+test "foreign MarrowScreen gating hides EMI on Mod Menu/config screens and keeps slotted containers" {
+    let vw: i32 = 640i32
+    let vh: i32 = 360i32
+    // Zero-slot screens where `Ui.menu_screen_info()` is `.None` (Mod Menu, BetterF3, Inmis config, closed, own).
+    assert !is_foreign_container_marrow_screen(0u32, .None, 0u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(0x4D4Du32, .None, 0u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(0x4246u32, .None, 0u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(0x494Eu32, .None, 0u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(SCREEN_ID_RECIPE.to_u32(), .None, 0u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(SCREEN_ID_BOM.to_u32(), .None, 0u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(SCREEN_ID_CONFIG.to_u32(), .None, 0u32, vw, vh)
+
+    // `.Some(msi)` with `MENU_SCREEN_FLAG_MARROW_SCREEN` and zero slots, empty bounds, or full-viewport bounds.
+    let msi_zero: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+    msi_zero.flags = marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
+    msi_zero.left_pos = 240i32
+    msi_zero.top_pos = 100i32
+    msi_zero.image_width = 160i32
+    msi_zero.image_height = 140i32
+    assert !is_foreign_container_marrow_screen(0x4D4Du32, .Some(msi_zero), 0u32, vw, vh)
+
+    let msi_empty_box: marrow.MenuScreenInfo = msi_zero
+    msi_empty_box.image_width = 0i32
+    assert !is_foreign_container_marrow_screen(0x494Du32, .Some(msi_empty_box), 27u32, vw, vh)
+
+    let msi_full: marrow.MenuScreenInfo = msi_zero
+    msi_full.left_pos = 0i32
+    msi_full.top_pos = 0i32
+    msi_full.image_width = 632i32
+    msi_full.image_height = 352i32
+    assert !is_foreign_container_marrow_screen(0x4D4Du32, .Some(msi_full), 4u32, vw, vh)
+
+    // Missing `MENU_SCREEN_FLAG_MARROW_SCREEN` or EMI's own screen ID is rejected.
+    let msi_vanilla: marrow.MenuScreenInfo = msi_zero
+    msi_vanilla.flags = 0u32
+    assert !is_foreign_container_marrow_screen(0x494Du32, .Some(msi_vanilla), 45u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(SCREEN_ID_CONFIG.to_u32(), .Some(msi_zero), 9u32, vw, vh)
+
+    // Real slotted foreign containers: Inmis backpack (0x494D), Farmer's Delight Cooking Pot (1), Tom's Crafting Terminal (0x5402).
+    assert is_foreign_container_marrow_screen(0x494Du32, .Some(msi_zero), 63u32, vw, vh)
+    assert is_foreign_container_marrow_screen(1u32, .Some(msi_zero), 45u32, vw, vh)
+    assert is_foreign_container_marrow_screen(TS_SCREEN_CRAFTING_TERMINAL, .Some(msi_zero), 90u32, vw, vh)
+    assert is_foreign_container_marrow_screen(TS_SCREEN_CRAFTING_TERMINAL, .None, 0u32, vw, vh)
+
+    // Panel padding expands slot bounds and clamps cleanly to the viewport.
+    let pr: IRect = foreign_marrow_panel_rect(msi_zero, vw, vh)
+    assert pr.x == 232i32 && pr.y == 82i32 && pr.w == 176i32 && pr.h == 166i32
+    let msi_edge: marrow.MenuScreenInfo = msi_zero
+    msi_edge.left_pos = 2i32
+    msi_edge.top_pos = 4i32
+    let pe: IRect = foreign_marrow_panel_rect(msi_edge, vw, vh)
+    assert pe.x == 0i32 && pe.y == 0i32 && pe.w == 170i32 && pe.h == 152i32
+}

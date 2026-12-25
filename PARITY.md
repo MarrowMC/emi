@@ -2,7 +2,8 @@
 
 - **Upstream repo:** https://github.com/emilyploszaj/emi (MIT, `Copyright (c) 2022 Emi`, `LICENSE` blob `61ebf791c83fd2208f9201c363687ac9a0f9fa34`)
 - **Pinned release / commit:** `1.1.24+1.21.1` (`322171ee1d85cb1809bb7afd23d432b685756247`) + 13 commits to `1.21` HEAD (`bb8caa4c6fc113df70a53717fd520c09786d2234`)
-- **Target:** Standalone Marrow (`snap-22ea7d81`, `marrow 0.3.9` post-release, `SDK_SCHEMA_HASH = 0xCFFF218DBBE7C501`), Blood `0.0.22`, unmodified vanilla Minecraft `26.4.1`
+- **Target:** Standalone Marrow (`sdk: "^0.3.9"`), Blood `0.0.23`, unmodified vanilla Minecraft `26.4.1`
+- **Verified snapshot:** `snap-22ea7d81` (`marrow 0.3.9` post-release, `SDK_SCHEMA_HASH = 0xCFFF218DBBE7C501`)
 - **Release gate:** `READY` (`89/89` applicable rows done, `0` blocked, `4` N/A)
 
 ## Summary

@@ -122,7 +122,7 @@ pub fn render_bom_screen(
     in_hud_phase: bool,
 ) needs { marrow.Ui } {
     // 1. Neutral deepslate blueprint backdrop with subtle 24px pixel grid.
-    fill_rect(0i32, 0i32, vw, vh, 0x1010_12F4u32)
+    fill_rect(0i32, 0i32, vw, vh, 0x1818_1CF4u32)
     let sc: f32 = bom_zoom_scale(bom.zoom)
     let step: i32 = clamp_i32((24.0f32 * sc).to_i32(), 12i32, 48i32)
     let gx0: i32 = ((vw / 2i32 + (bom.off_x * sc).to_i32()) % step + step) % step
@@ -154,12 +154,16 @@ pub fn render_bom_screen(
         let (lx, ly): (i32, i32) = bom_screen_to_local(bom, vw, vh, mx, my)
         let tx: f32 = (vw / 2i32).to_f32() + bom.off_x * sc
         let ty: f32 = (vh / 2i32).to_f32() + bom.off_y * sc
+        if vh > 28i32 {
+            marrow.Ui.push_clip(marrow.rect(0.0f32, 28.0f32, vw.to_f32(), (vh - 28i32).to_f32()))
+        }
         let pushed: bool = if in_hud_phase { marrow.Ui.push_pose(tx, ty, sc, sc, 0.0f32) } else { false }
         let use_sc: f32 = if pushed { 1.0f32 } else { sc }
         let ox: f32 = if pushed { 0.0f32 } else { tx }
         let oy: f32 = if pushed { 0.0f32 } else { ty }
         ub_draw_tree_body(tree, bom.layout, bom.crafting_mode, cat, rx, ox, oy, use_sc, lx, ly, cycle)
         if pushed { marrow.Ui.pop_pose() }
+        if vh > 28i32 { marrow.Ui.pop_clip() }
     } else {
         draw_text_centered("No Recipe Tree selected", vw / 2i32, vh / 2i32 - 8i32, 1.0f32, COL_INK_LIGHT, true)
         draw_text_centered("Click the tree button on any recipe, or run /emi tree goal <id>", vw / 2i32, vh / 2i32 + 6i32, 1.0f32, COL_INK_MUTED, true)
@@ -269,7 +273,8 @@ priv fn ub_draw_tree_body(
                 if mn > 0u64 { cat.tags[ti.to_u64()].members[cycle % mn] } else { nd.entry_idx }
             } else { nd.entry_idx }
         } else { nd.entry_idx }
-        draw_entry_icon(cat, disp_e, nx + ico_pad, ny + ico_pad, ico_s, COL_WHITE, true)
+        let ntint: u32 = if nd.cycle_cut { 0xFF99_99E0u32 } else { COL_WHITE }
+        draw_entry_icon(cat, disp_e, nx + ico_pad, ny + ico_pad, ico_s, ntint, true)
         // Mini status corner markers: folded (+), tag (#), cycle (!), alt recipe dot.
         if nd.folded {
             fill_rect(nx + box_s - 5i32, ny + 1i32, 4i32, 4i32, COL_WARN)
@@ -290,7 +295,7 @@ priv fn ub_draw_tree_body(
             else if craft_mode && nd.progress == .Completed { COL_OK }
             else if craft_mode && nd.progress == .Partial { COL_WARN }
             else { COL_WHITE }
-        let ts: f32 = clamp_f32(sc, 0.75f32, 1.5f32)
+        let ts: f32 = clamp_f32(sc, 0.75f32, 2.0f32)
         draw_text_centered(lbl, ub_sx(ox, sc, ln.cx), ny + box_s + 1i32, ts, lcol, true)
     }
 
@@ -301,12 +306,13 @@ priv fn ub_draw_tree_body(
     let by: i32 = ub_sx(oy, sc, br.y)
     let bw: i32 = ub_ss(sc, br.w)
     let bh: i32 = ub_ss(sc, br.h)
+    let bts: f32 = clamp_f32(sc, 0.75f32, 2.0f32)
     fill_rect(bx, by, bw, bh, if bhov { 0x2E38_30FFu32 } else { 0x1A1E_1CFFu32 })
     draw_border(bx, by, bw, bh, if bhov { COL_EMI_GREEN } else { 0x4A54_4CFFu32 })
-    draw_text_centered("x${format_compact_count(tree.batches)}", bx + bw / 2i32, by + (bh - 8i32) / 2i32, clamp_f32(sc, 0.75f32, 1.5f32), if bhov { COL_EMI_GREEN } else { COL_INK_LIGHT }, true)
+    draw_text_centered("x${format_compact_count(tree.batches)}", bx + bw / 2i32, by + (bh - (8.0f32 * bts).to_i32()) / 2i32, bts, if bhov { COL_EMI_GREEN } else { COL_INK_LIGHT }, true)
 
     // 4. Total Cost & Leftovers headers + cells.
-    let ts: f32 = clamp_f32(sc, 0.75f32, 1.5f32)
+    let ts: f32 = clamp_f32(sc, 0.75f32, 2.0f32)
     let ch_lbl: str = if craft_mode { "Total Cost (Remaining)" } else { "Total Cost" }
     let cy_hdr: i32 = ub_sx(oy, sc, lay.cost_y)
     fill_rect(ub_sx(ox, sc, -90i32), cy_hdr - 5i32, ub_ss(sc, 180i32), 1i32, 0x3E3E_46FFu32)

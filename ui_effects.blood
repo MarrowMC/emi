@@ -1,0 +1,397 @@
+namespace emi
+
+// Relocated inventory status-effect rendering (`SB-11`, `ui.effect-location`),
+// sandboxed recipe-card PNG screenshot export (`RC-23`, `EmiScreenshotRecorder`),
+// and component-preview color/trim-material mappings (`RC-21`).
+
+/// Maximum active status effects laid out and rendered on inventory screens.
+pub const MAX_RENDERED_EFFECTS: u64 = 32u64
+
+/// Vanilla 26.4.1 HUD compact effect card sprite (`24x24`).
+priv const TEX_EFF_BG_HUD: str = "minecraft:hud/effect_background"
+/// Vanilla 26.4.1 inventory effect card sprite (`32x32`, 9-sliceable).
+priv const TEX_EFF_BG_INV: str = "minecraft:container/inventory/effect_background"
+
+/// Computes screen-space card rects for relocated `EffectsInInventory` rendering.
+/// Returns `(drawn_count, bounding_rect, is_compact)`.
+/// Returns `(0, empty, false)` for `.Right` (rendered natively by vanilla) and `.Hidden`.
+@budget(max_heap_allocs: 0)
+pub fn effects_compute_layout(
+    loc: EffectLocation,
+    menu: IRect,
+    vw: i32,
+    vh: i32,
+    count: u64,
+    is_creative: bool,
+    recipe_book_open: bool,
+    mut out_rects: [IRect],
+) -> (u64, IRect, bool) {
+    if count == 0u64 || out_rects.is_empty() || menu.w <= 0i32 || menu.h <= 0i32 {
+        return (0u64, irect_empty(), false)
+    }
+    if loc == .Right || loc == .Hidden {
+        return (0u64, irect_empty(), false)
+    }
+    let n: u64 = if count < out_rects.len() { count } else { out_rects.len() }
+    let ni: i32 = n.to_i32()
+    let _vh: i32 = vh
+
+    if loc == .Top {
+        let sz: i32 = 24i32
+        let top_anchor: i32 = if is_creative { menu.y - 30i32 } else { menu.y - 2i32 }
+        let y: i32 = top_anchor - sz
+        if y < 2i32 {
+            // Not enough headroom above the panel; clamp to top edge if still above menu.
+            let cy: i32 = 2i32
+            if cy + sz > top_anchor + 2i32 {
+                return (0u64, irect_empty(), true)
+            }
+            let max_span: i32 = if menu.w > sz { menu.w } else { sz }
+            let step: i32 = if ni <= 1i32 { 25i32 } else {
+                let fit: i32 = (max_span - sz) / (ni - 1i32)
+                clamp_i32(fit, 10i32, 25i32)
+            }
+            let total_w: i32 = (ni - 1i32) * step + sz
+            let x0: i32 = menu.x + (menu.w - total_w) / 2i32
+            for i in 0u64..n {
+                out_rects[i] = irect(x0 + i.to_i32() * step, cy, sz, sz)
+            }
+            return (n, irect(x0, cy, total_w, sz), true)
+        }
+        let max_span: i32 = if menu.w > sz { menu.w } else { sz }
+        let step: i32 = if ni <= 1i32 { 25i32 } else {
+            let fit: i32 = (max_span - sz) / (ni - 1i32)
+            clamp_i32(fit, 10i32, 25i32)
+        }
+        let total_w: i32 = (ni - 1i32) * step + sz
+        let x0: i32 = clamp_i32(menu.x + (menu.w - total_w) / 2i32, 2i32, if vw > total_w + 2i32 { vw - total_w - 2i32 } else { 2i32 })
+        for i in 0u64..n {
+            out_rects[i] = irect(x0 + i.to_i32() * step, y, sz, sz)
+        }
+        return (n, irect(x0, y, total_w, sz), true)
+    }
+
+    // Vertical column matching vanilla 26.4.1 `EffectsInInventory` step spacing.
+    let card_h: i32 = 32i32
+    let step_y: i32 = if ni > 5i32 { 132i32 / (ni - 1i32) } else { 33i32 }
+    let total_h: i32 = (ni - 1i32) * step_y + card_h
+    let left_edge: i32 = if recipe_book_open { menu.x - 182i32 } else { menu.x }
+    let (x, card_w, compact): (i32, i32, bool) = match loc {
+        .LeftCompressed => {
+            let avail: i32 = left_edge - 2i32
+            if avail < 32i32 { (0i32, 0i32, true) } else { (left_edge - 34i32, 32i32, true) }
+        }
+        .RightCompressed => {
+            let rx: i32 = menu.x + menu.w + 2i32
+            let avail: i32 = vw - rx
+            if avail < 32i32 { (0i32, 0i32, true) } else { (rx, 32i32, true) }
+        }
+        .Left => {
+            let avail: i32 = left_edge - 2i32
+            if avail >= 120i32 { (left_edge - 122i32, 120i32, false) }
+            else if avail >= 32i32 { (left_edge - 34i32, 32i32, true) }
+            else { (0i32, 0i32, true) }
+        }
+        _ => (0i32, 0i32, true)
+    }
+    if card_w <= 0i32 {
+        return (0u64, irect_empty(), true)
+    }
+    for i in 0u64..n {
+        out_rects[i] = irect(x, menu.y + i.to_i32() * step_y, card_w, card_h)
+    }
+    (n, irect(x, menu.y, card_w, total_h), compact)
+}
+
+/// Formats a `MobEffectInstance` remaining duration in ticks as `MM:SS` (or `Infinite` when `< 0`).
+pub fn format_effect_duration(duration_ticks: i32) -> str {
+    if duration_ticks < 0i32 { return "Infinite" }
+    let secs: i32 = duration_ticks / 20i32
+    if secs >= 3600i32 {
+        let h: i32 = secs / 3600i32
+        let m: i32 = (secs % 3600i32) / 60i32
+        let s: i32 = secs % 60i32
+        let mp: str = if m < 10i32 { "0$m" } else { "$m" }
+        let sp: str = if s < 10i32 { "0$s" } else { "$s" }
+        return "$h:$mp:$sp"
+    }
+    let m: i32 = secs / 60i32
+    let s: i32 = secs % 60i32
+    let mp: str = if m < 10i32 { "0$m" } else { "$m" }
+    let sp: str = if s < 10i32 { "0$s" } else { "$s" }
+    "$mp:$sp"
+}
+
+/// Formats an effect display label (e.g. `"Speed II"`) from its registry ID and 0-based amplifier.
+pub fn format_effect_label(effect_id: str, amplifier: u32) -> str {
+    let (_, path): (str, str) = split_id(effect_id)
+    let base: str = if path.is_empty() { "Effect" } else { title_case_path(path) }
+    if amplifier == 0u32 { return base }
+    let lvl: u32 = amplifier + 1u32
+    if lvl <= 10u32 { "$base ${roman_level(lvl)}" } else { "$base $lvl" }
+}
+
+/// Returns the `HostAssetsCodec` sprite alias (`"<ns>:mob_effect/<path>"`) for a mob effect ID.
+pub fn effect_sprite_alias(effect_id: str) -> str {
+    let (ns, path): (str, str) = split_id(effect_id)
+    if ns.is_empty() || path.is_empty() { return "" }
+    "$ns:mob_effect/$path"
+}
+
+priv fn ue_draw_inv_card_bg(r: IRect) needs { marrow.Ui } {
+    if r.w == 24i32 && r.h == 24i32 {
+        if !draw_sprite_px(TEX_EFF_BG_HUD, 0i32, 0i32, 24i32, 24i32, r, COL_WHITE) {
+            draw_dark_panel(r)
+        }
+        return
+    }
+    if r.w == 32i32 && r.h == 32i32 {
+        if !draw_sprite_px(TEX_EFF_BG_INV, 0i32, 0i32, 32i32, 32i32, r, COL_WHITE) {
+            draw_dark_panel(r)
+        }
+        return
+    }
+    // 3-slice horizontal stretch of vanilla's 32x32 `effect_background` (6px crisp beveled ends).
+    let end_w: i32 = 6i32
+    if r.w > end_w * 2i32 && r.h == 32i32 {
+        let ok_l: bool = draw_sprite_px(TEX_EFF_BG_INV, 0i32, 0i32, end_w, 32i32, irect(r.x, r.y, end_w, 32i32), COL_WHITE)
+        if ok_l {
+            let _ = draw_sprite_px(TEX_EFF_BG_INV, end_w, 0i32, 32i32 - end_w * 2i32, 32i32, irect(r.x + end_w, r.y, r.w - end_w * 2i32, 32i32), COL_WHITE)
+            let _ = draw_sprite_px(TEX_EFF_BG_INV, 32i32 - end_w, 0i32, end_w, 32i32, irect(r.x + r.w - end_w, r.y, end_w, 32i32), COL_WHITE)
+            return
+        }
+    }
+    draw_dark_panel(r)
+}
+
+/// Renders relocated active status-effect cards inside `HUD_PHASE_CONTAINER_WIDGETS`.
+pub fn render_relocated_effects(
+    effects: [marrow.ActiveEffect],
+    effect_ids: Map<u64, str>,
+    rects: [IRect],
+    drawn: u64,
+    compact: bool,
+    mx: i32,
+    my: i32,
+) needs { marrow.Ui } {
+    for i in 0u64..drawn {
+        if i >= effects.len() || i >= rects.len() { break }
+        let eff: marrow.ActiveEffect = effects[i]
+        let r: IRect = rects[i]
+        ue_draw_inv_card_bg(r)
+        let eid: str = effect_ids.lookup(eff.effect_hash) ?? ""
+        let ix: i32 = if compact { r.x + (r.w - 18i32) / 2i32 } else { r.x + 6i32 }
+        let iy: i32 = r.y + (r.h - 18i32) / 2i32
+        let drew_icon: bool = if !eid.is_empty() {
+            let alias: str = effect_sprite_alias(eid)
+            draw_sprite_px(alias, 0i32, 0i32, 18i32, 18i32, irect(ix, iy, 18i32, 18i32), COL_WHITE)
+        } else { false }
+        if !drew_icon {
+            fill_rect(ix + 2i32, iy + 2i32, 14i32, 14i32, 0x3A6E_8CFFu32)
+            draw_border(ix + 2i32, iy + 2i32, 14i32, 14i32, COL_WHITE)
+        }
+        if !compact {
+            let lbl: str = format_effect_label(eid, eff.amplifier)
+            let dur: str = format_effect_duration(eff.duration_ticks)
+            marrow.Ui.push_clip(marrow.rect((r.x + 28i32).to_f32(), (r.y + 3i32).to_f32(), (r.w - 33i32).to_f32(), (r.h - 6i32).to_f32()))
+            draw_text(lbl, r.x + 28i32, r.y + 6i32, 1.0f32, COL_WHITE, true)
+            draw_text(dur, r.x + 28i32, r.y + 17i32, 1.0f32, 0xBFBF_BFFFu32, true)
+            marrow.Ui.pop_clip()
+        } else if irect_contains(r, mx, my) {
+            draw_border(r.x, r.y, r.w, r.h, 0xFFFF_FFAAu32)
+        }
+    }
+}
+
+/// Returns `true` if `seg` (lowercase ASCII) is a Windows reserved device name.
+priv fn ue_is_reserved_win_name(seg: str) -> bool {
+    if seg == "con" || seg == "prn" || seg == "aux" || seg == "nul" || seg == "conin$$" || seg == "conout$$" {
+        return true
+    }
+    if seg.len() == 4u64 {
+        let p: str = seg[0u64..3u64].clone()
+        let d: u8 = seg.byte(3u64)
+        if (p == "com" || p == "lpt") && d >= '1' && d <= '9' {
+            return true
+        }
+    }
+    false
+}
+
+/// Sanitizes a single recipe ID path segment to safe lowercase `[a-z0-9_-]`.
+priv fn ue_sanitize_seg(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let n: u64 = raw.len()
+    for i in 0u64..n {
+        let c: u8 = raw.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let v: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let s: str = std.text.from_utf8_slice(v.view_of()) ?? ""
+    if s.is_empty() || s == "." || s == ".." { return "item" }
+    if ue_is_reserved_win_name(s) { return "${s}_" }
+    if s.len() > 64u64 { s[0u64..64u64].clone() } else { s }
+}
+
+/// Converts a recipe ID (e.g. `"minecraft:piston"`, `"emi:/crafting/firework_rocket/1"`)
+/// into a safe relative PNG export path under `<gameDir>/exports/emi/`.
+pub fn screenshot_rel_path_for_recipe(recipe_id: str) -> str {
+    let (ns0, path0): (str, str) = split_id(recipe_id)
+    let ns: str = ue_sanitize_seg(if ns0.is_empty() { "emi" } else { ns0 })
+    let parts: Vec<str> = path0.split("/")
+    let rel: str = "recipes/$ns"
+    let segs: u32 = 0u32
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        if p.is_empty() || p == "." || p == ".." { continue }
+        let clean: str = ue_sanitize_seg(p)
+        if rel.len() + 1u64 + clean.len() + 4u64 > 180u64 { break }
+        rel.push("/")
+        rel.push(clean)
+        segs += 1u32
+        if segs >= 6u32 { break }
+    }
+    if segs == 0u32 { rel.push("/recipe") }
+    rel.push(".png")
+    rel
+}
+
+/// Nearest-neighbor resamples a top-down straight-alpha `RGBA8` buffer from `(sw, sh)` to `(dw, dh)`.
+pub fn scale_rgba8_nearest(src: [u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == 0u32 || sh == 0u32 || dw == 0u32 || dh == 0u32 { return Vec.new<u8>() }
+    let need_src: u64 = sw.to_u64() * sh.to_u64() * 4u64
+    if src.len() < need_src { return Vec.new<u8>() }
+    let total_dst: u64 = dw.to_u64() * dh.to_u64() * 4u64
+    let out: Vec<u8> = Vec.filled<u8>(total_dst, 0u8)
+    let sw_u: u64 = sw.to_u64()
+    let sh_u: u64 = sh.to_u64()
+    let dw_u: u64 = dw.to_u64()
+    let dh_u: u64 = dh.to_u64()
+    for y in 0u64..dh_u {
+        let sy: u64 = (y * sh_u) / dh_u
+        let srow: u64 = sy * sw_u * 4u64
+        let drow: u64 = y * dw_u * 4u64
+        for x in 0u64..dw_u {
+            let sx: u64 = (x * sw_u) / dw_u
+            let si: u64 = srow + sx * 4u64
+            let di: u64 = drow + x * 4u64
+            out[di] = src[si]
+            out[di + 1u64] = src[si + 1u64]
+            out[di + 2u64] = src[si + 2u64]
+            out[di + 3u64] = src[si + 3u64]
+        }
+    }
+    out
+}
+
+/// Encodes a top-down `RGBA8` capture into a compressed PNG, optionally rescaling to
+/// `logical_w * scale` x `logical_h * scale` when `scale > 0` (capped to `1024` px per axis).
+/// Returns `(png_bytes, out_w, out_h)`.
+pub fn encode_recipe_screenshot_png(
+    rgba: [u8],
+    cw: u32,
+    ch: u32,
+    logical_w: i32,
+    logical_h: i32,
+    scale: i32,
+) -> (Vec<u8>, u32, u32) {
+    if cw == 0u32 || ch == 0u32 || rgba.len() < cw.to_u64() * ch.to_u64() * 4u64 {
+        return (Vec.new<u8>(), 0u32, 0u32)
+    }
+    if scale > 0i32 && logical_w > 0i32 && logical_h > 0i32 {
+        let tw0: i32 = logical_w * clamp_i32(scale, 1i32, 8i32)
+        let th0: i32 = logical_h * clamp_i32(scale, 1i32, 8i32)
+        let tw: u32 = clamp_i32(tw0, 1i32, 1024i32).to_u32()
+        let th: u32 = clamp_i32(th0, 1i32, 1024i32).to_u32()
+        if tw != cw || th != ch {
+            let scaled: Vec<u8> = scale_rgba8_nearest(rgba, cw, ch, tw, th)
+            let png: Vec<u8> = image.encode_png_rgba8_compressed(tw, th, scaled.view_of(), false)
+            return (move png, tw, th)
+        }
+    }
+    let png: Vec<u8> = image.encode_png_rgba8_compressed(cw, ch, rgba, false)
+    (move png, cw, ch)
+}
+
+/// Writes `bytes` to `<gameDir>/exports/emi/<rel_path>` via sandboxed `marrow.Files.write_export`.
+/// Returns `marrow.FILES_EXPORT_OK` (`0`) or a negative `marrow.FILES_EXPORT_ERR_*` code.
+pub fn emi_write_export(rel_path: str, bytes: [u8]) -> i32 needs { marrow.Files } {
+    marrow.Files.write_export(rel_path, bytes)
+}
+
+/// Maps a Minecraft `26.4.1` `#minecraft:trim_materials` item ID to its `trim_material` registry ID.
+pub fn trim_material_for_item(item_id: str) -> str {
+    if item_id == "minecraft:amethyst_shard" { return "minecraft:amethyst" }
+    if item_id == "minecraft:copper_ingot" { return "minecraft:copper" }
+    if item_id == "minecraft:diamond" { return "minecraft:diamond" }
+    if item_id == "minecraft:emerald" { return "minecraft:emerald" }
+    if item_id == "minecraft:gold_ingot" { return "minecraft:gold" }
+    if item_id == "minecraft:iron_ingot" { return "minecraft:iron" }
+    if item_id == "minecraft:lapis_lazuli" { return "minecraft:lapis" }
+    if item_id == "minecraft:netherite_ingot" { return "minecraft:netherite" }
+    if item_id == "minecraft:quartz" { return "minecraft:quartz" }
+    if item_id == "minecraft:redstone" { return "minecraft:redstone" }
+    if item_id == "minecraft:resin_brick" { return "minecraft:resin" }
+    let (ns, p): (str, str) = split_id(item_id)
+    if ns.is_empty() || p.is_empty() { return "" }
+    if p.ends_with("_ingot") && p.len() > 6u64 { return "$ns:${p[0u64..(p.len() - 6u64)]}" }
+    if p.ends_with("_shard") && p.len() > 6u64 { return "$ns:${p[0u64..(p.len() - 6u64)]}" }
+    if p.ends_with("_brick") && p.len() > 6u64 { return "$ns:${p[0u64..(p.len() - 6u64)]}" }
+    item_id.clone()
+}
+
+/// Returns vanilla `DyeColor` diffuse/leather-dye RGB (`0x00RRGGBB`) for a dye color name.
+@budget(max_heap_allocs: 0)
+pub fn dye_color_rgb(name: str) -> u32 {
+    if name == "white" { 0xF9FFFEu32 }
+    else if name == "orange" { 0xF9801Du32 }
+    else if name == "magenta" { 0xC74EBDu32 }
+    else if name == "light_blue" { 0x3AB3DAu32 }
+    else if name == "yellow" { 0xFED83Du32 }
+    else if name == "lime" { 0x80C71Fu32 }
+    else if name == "pink" { 0xF38BAAu32 }
+    else if name == "gray" { 0x474F52u32 }
+    else if name == "light_gray" { 0x9D9D97u32 }
+    else if name == "cyan" { 0x169C9Cu32 }
+    else if name == "purple" { 0x8932B8u32 }
+    else if name == "blue" { 0x3C44AAu32 }
+    else if name == "brown" { 0x835432u32 }
+    else if name == "green" { 0x5E7C16u32 }
+    else if name == "red" { 0xB02E26u32 }
+    else if name == "black" { 0x1D1D21u32 }
+    else { 0xA06540u32 }
+}
+
+/// Returns vanilla `DyeColor` firework-star RGB (`0x00RRGGBB`) for a dye color name.
+@budget(max_heap_allocs: 0)
+pub fn firework_color_rgb(name: str) -> u32 {
+    if name == "white" { 0xF0F0F0u32 }
+    else if name == "orange" { 0xEB8844u32 }
+    else if name == "magenta" { 0xC354CDu32 }
+    else if name == "light_blue" { 0x6689D3u32 }
+    else if name == "yellow" { 0xDECF2Au32 }
+    else if name == "lime" { 0x41CD34u32 }
+    else if name == "pink" { 0xD88198u32 }
+    else if name == "gray" { 0x434343u32 }
+    else if name == "light_gray" { 0xABABABu32 }
+    else if name == "cyan" { 0x287697u32 }
+    else if name == "purple" { 0x7B2FBEu32 }
+    else if name == "blue" { 0x253192u32 }
+    else if name == "brown" { 0x51301Au32 }
+    else if name == "green" { 0x3B511Au32 }
+    else if name == "red" { 0xB3312Cu32 }
+    else { 0x1E1B1Bu32 }
+}
+
+/// Packs `(base_hash, meta_id)` into the canonical `ItemView.key` (`ResourceKind.Item | id28 | meta_id`).
+@budget(max_heap_allocs: 0)
+pub fn pack_item_meta_key(base_hash: u64, meta_id: u32) -> u64 {
+    let id28: u32 = content.canonical_fold_id28(base_hash)
+    resource.key_new(resource.ResourceKind.Item, id28, meta_id).bits
+}

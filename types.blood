@@ -379,7 +379,7 @@ pub enum RecipeBookAction {
     ToggleVisibility
 }
 
-/// Inventory status-effect location setting (suppression pending `GAP-EMI-01`).
+/// Inventory status-effect location setting (`ui.effect-location`).
 @derive(Copy, Eq)
 pub enum EffectLocation {
     /// Above the inventory panel.
@@ -626,7 +626,7 @@ pub struct EmiConfig {
     pub recipe_tree_btn: bool
     /// `ui.recipe-fill-button`.
     pub recipe_fill_btn: bool
-    /// `ui.recipe-screenshot-button` (export pending `GAP-EMI-02`).
+    /// `ui.recipe-screenshot-button` (exports PNG to `exports/emi/recipes/`).
     pub recipe_screenshot_btn: bool
     /// `ui.recipe-screenshot-scale`.
     pub recipe_screenshot_scale: i32

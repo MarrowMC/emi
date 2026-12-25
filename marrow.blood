@@ -7,7 +7,7 @@ Mod {
     description: "Featureful and accessible item and recipe viewer with four configurable sidebars, syntax-highlighted search, recipe filling, and an interactive recipe tree (Bill of Materials). Unofficial Marrow port of emilyploszaj/emi."
     icon: "assets/emi/icon.png"
     side: .Both
-    sdk: "^0.3.8"
+    sdk: "^0.3.9"
     mc: ["26.4.1"]
     license: "MIT"
     authors: ["MarrowMC", "Emi (upstream)"]
@@ -22,6 +22,7 @@ Mod {
         Link { key: "Upstream", url: "https://github.com/emilyploszaj/emi" }
     ]
     namespaces: ["emi"]
+    include_c_tags: true
     has_config_screen: true
     has_services: true
     provides: ["emi.api.v1"]
@@ -29,7 +30,7 @@ Mod {
         "emi.API_SERVICE_ID",
         "emi.API_VERSION"
     ]
-    caps: [.WorldRead, .WorldWrite, .Input, .Hud, .MenuWrite, .Assets, .Net, .Save]
+    caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .MenuWrite, .Assets, .Net, .Save, .Files]
     hooks: [
         .Init,
         .Shutdown,
@@ -59,6 +60,13 @@ Mod {
             executable: true
             children: [
                 Literal { name: "config", perm_level: 0, executable: true },
+                Literal {
+                    name: "export"
+                    perm_level: 0
+                    children: [
+                        Arg { name: "path", kind: .Greedy, executable: true }
+                    ]
+                },
                 Literal { name: "reload", perm_level: 2, executable: true },
                 Literal {
                     name: "view"

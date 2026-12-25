@@ -11,6 +11,10 @@ priv const EMID_REC_COMPOST_BUCKET: u8 = 2u8
 priv const EMID_REC_ENCHANT: u8 = 3u8
 priv const EMID_REC_RECIPE: u8 = 4u8
 priv const EMID_REC_TRANSFORM: u8 = 5u8
+/// Live `WorldRead.item_craft_props` record (fuel, compost, remainder, repairable).
+pub const EMID_REC_CRAFT_PROPS: u8 = 6u8
+/// `EMID` v1 header flag (offset 6): live `WorldRead.item_craft_props` snapshot is authoritative.
+pub const EMID_FLAG_LIVE_PROPS: u16 = 1u16
 
 // Compact EMID recipe kind codes.
 priv const ERK_SHAPED: u8 = 0u8
@@ -104,8 +108,9 @@ priv fn rl_basename(path: str) -> str {
     if s.ends_with(".json") && s.len() > 5u64 { s[0u64..(s.len() - 5u64)].clone() } else { s }
 }
 
-/// Builds the compact `EMID` v1 datapack snapshot on the server from live `ResourceManager`.
-pub fn emid_build_server_snapshot() -> Vec<u8> needs { marrow.Data } {
+/// Builds the compact `EMID` v1 datapack snapshot on the server from live `ResourceManager`
+/// and live `WorldRead.item_craft_props` / `enchantment_check`.
+pub fn emid_build_server_snapshot() -> Vec<u8> needs { marrow.Data, marrow.WorldRead } {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
     b.push_u32_le(EMID_MAGIC)
     b.push_u16_le(1u16)
@@ -159,6 +164,96 @@ pub fn emid_build_server_snapshot() -> Vec<u8> needs { marrow.Data } {
         }
     }
 
+    // 2b. Live `Data.registry_ids("minecraft:enchantment")` (catches dynamic/non-JSON enchantments)
+    // and live `WorldRead.item_craft_props` (`COOKING_FUEL`, `COMPOSTABLE`, `REPAIRABLE`, `getCraftingRemainder`).
+    let seen_ench: Set<u64> = Set.new<u64>()
+    for i in 0u64..enchs.len() {
+        let eid: str = resource_id_to_entry_id(enchs[i].0, "enchantment")
+        let _ = seen_ench.insert(prim.id_hash_full(eid))
+    }
+    let e_probe: [u8; 1] = [0u8; 1]
+    let e_reg_h: u64 = prim.id_hash_full("minecraft:enchantment")
+    let e_len: i64 = marrow.Data.registry_ids(e_reg_h, mut e_probe[0u64..0u64])
+    if e_len > 0i64 && e_len <= 262_144i64 {
+        let ebuf: Vec<u8> = Vec.filled<u8>(e_len.to_u64(), 0u8)
+        let egot: i64 = marrow.Data.registry_ids(e_reg_h, mut ebuf.items.slice_mut(0u64, e_len.to_u64()))
+        if egot > 0i64 {
+            let erlen: u64 = if egot.to_u64() < ebuf.len() { egot.to_u64() } else { ebuf.len() }
+            let es: str = std.text.from_utf8_slice(ebuf.view_of()[0u64..erlen]) ?? ""
+            let elines: Vec<str> = es.split("\n")
+            let book_h: u64 = prim.id_hash_full("minecraft:book")
+            for li in 0u64..elines.len() {
+                let eid: str = elines[li].trim()
+                if !is_valid_id(eid) { continue }
+                let eh: u64 = prim.id_hash_full(eid)
+                if seen_ench.contains(eh) { continue }
+                let _ = seen_ench.insert(eh)
+                let ml: u32 = if marrow.WorldRead.enchantment_check(book_h, 0u32, eh) is .Some(ec) {
+                    if ec.max_level > 0u8 { clamp_i32(ec.max_level.to_i32(), 1i32, 10i32).to_u32() } else { 1u32 }
+                } else { 1u32 }
+                let (_, ep): (str, str) = split_id(eid)
+                let dname: str = title_case_path(ep)
+                if b.len() + 256u64 < EMID_MAX_BYTES {
+                    b.push_byte(EMID_REC_ENCHANT)
+                    emid_push_str(mut b, eid)
+                    b.push_byte(ml.to_u8())
+                    b.push_byte(1u8)
+                    emid_push_str(mut b, "")
+                    emid_push_str(mut b, dname)
+                }
+            }
+        }
+    }
+
+    let any_live_props: bool = false
+    let i_probe: [u8; 1] = [0u8; 1]
+    let i_reg_h: u64 = prim.id_hash_full("minecraft:item")
+    let i_len: i64 = marrow.Data.registry_ids(i_reg_h, mut i_probe[0u64..0u64])
+    if i_len > 0i64 && i_len <= 2_097_152i64 {
+        let ibuf: Vec<u8> = Vec.filled<u8>(i_len.to_u64(), 0u8)
+        let igot: i64 = marrow.Data.registry_ids(i_reg_h, mut ibuf.items.slice_mut(0u64, i_len.to_u64()))
+        if igot > 0i64 {
+            let irlen: u64 = if igot.to_u64() < ibuf.len() { igot.to_u64() } else { ibuf.len() }
+            let raw_i: [u8] = ibuf.view_of()[0u64..irlen]
+            let rep_buf: [u64; 32] = [0u64; 32]
+            let cur: u64 = 0u64
+            while cur < irlen {
+                let s0: u64 = cur
+                while cur < irlen && raw_i[cur] != 10u8 && raw_i[cur] != 13u8 { cur += 1u64 }
+                if cur > s0 {
+                    let iid: str = std.text.from_utf8_slice(raw_i[s0..cur]) ?? ""
+                    if !iid.is_empty() && iid != "minecraft:air" {
+                        let ih: u64 = prim.id_hash_full(iid)
+                        if marrow.WorldRead.item_craft_props(ih, 0u32, mut rep_buf) is .Some(cp) {
+                            any_live_props = true
+                            if cp.fuel_burn_ticks > 0u32 || cp.compost_chance_bps > 0u16
+                                || cp.craft_remainder_hash != 0u64 || cp.repair_tag_hash != 0u64
+                                || cp.repair_count > 0u32
+                            {
+                                let rn: u64 = if cp.repair_count.to_u64() < 32u64 { cp.repair_count.to_u64() } else { 32u64 }
+                                if b.len() + 38u64 + rn * 8u64 < EMID_MAX_BYTES {
+                                    b.push_byte(EMID_REC_CRAFT_PROPS)
+                                    b.push_u64_le(ih)
+                                    b.push_u32_le(cp.fuel_burn_ticks)
+                                    b.push_u32_le(cp.fuel_speed_x1000)
+                                    b.push_u16_le(cp.compost_chance_bps)
+                                    b.push_u16_le(cp.craft_remainder_count)
+                                    b.push_u64_le(cp.craft_remainder_hash)
+                                    b.push_u64_le(cp.repair_tag_hash)
+                                    b.push_byte(rn.to_u8())
+                                    for ri in 0u64..rn {
+                                        b.push_u64_le(rep_buf[ri])
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                while cur < irlen && (raw_i[cur] == 10u8 || raw_i[cur] == 13u8) { cur += 1u64 }
+            }
+        }
+    }
+
     // 3. Live `block_transformer/*.json` (axe stripping/scraping/unwaxing, hoe, shovel, honeycomb).
     let bts: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "block_transformer", ".json")
     for i in 0u64..bts.len() {
@@ -192,7 +287,12 @@ pub fn emid_build_server_snapshot() -> Vec<u8> needs { marrow.Data } {
     }
 
     b.push_byte(EMID_REC_END)
-    std.bytes.Bytes.into_vec(move b)
+    let out: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    if any_live_props && out.len() >= 8u64 {
+        out[6u64] = (EMID_FLAG_LIVE_PROPS & 0xFFu16).to_u8()
+        out[7u64] = (EMID_FLAG_LIVE_PROPS >> 8u16).to_u8()
+    }
+    out
 }
 
 priv fn rl_parse_compost_bps(doc: JDoc) -> i64 {
@@ -565,9 +665,8 @@ pub fn emid_encode_recipe_json(mut b: std.bytes.Bytes, rid: str, raw: [u8]) {
         let add: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "addition"))
         let pat: str = j_get_str(doc, 0u32, "pattern")
         if tpl.is_empty() || base.is_empty() || add.is_empty() { return }
-        let (_, pp): (str, str) = split_id(pat)
-        let note: str = "${title_case_path(pp)} Trim"
-        rl_write_rec(mut b, rid, "minecraft:smithing", ERK_SMITH_TRIM, 0u8, 0u8, 2u8, 0u32, 0i32, note,
+        let pat_id: str = if pat.is_empty() { "minecraft:coast" } else { normalize_id(pat) }
+        rl_write_rec(mut b, rid, "minecraft:smithing", ERK_SMITH_TRIM, 0u8, 0u8, 2u8, 0u32, 0i32, pat_id,
             [(0u8, 0u8, 1i64, tpl), (1u8, 0u8, 1i64, base), (2u8, 0u8, 1i64, add)],
             [("minecraft:iron_chestplate", 1i64, 10000u16)])
         return
@@ -628,7 +727,14 @@ pub fn emid_apply_catalog_meta(mut cat: EmiCatalog, raw: [u8]) -> bool {
     if raw.len() < 8u64 || wire.get_u32_le(raw, 0u64) != EMID_MAGIC || wire.get_u16_le(raw, 4u64) != 1u16 {
         return false
     }
+    let hdr_flags: u16 = wire.get_u16_le(raw, 6u64)
+    let has_live: bool = (hdr_flags & EMID_FLAG_LIVE_PROPS) != 0u16
     cat.enchantments.clear()
+    if has_live {
+        cat.live_props_loaded = true
+        cat.live_props_count = 0u32
+        cat.mod_extras = Map.new<u64, ModItemExtra>()
+    }
     let pos: u64 = 8u64
     while pos < raw.len() {
         let tag: u8 = raw[pos]
@@ -655,6 +761,37 @@ pub fn emid_apply_catalog_meta(mut cat: EmiCatalog, raw: [u8]) -> bool {
             let .Some(sup) = emid_read_str(raw, mut pos) else { return false }
             let .Some(dn) = emid_read_str(raw, mut pos) else { return false }
             cat.enchantments.push((move eid, ml, move sup, cost, move dn))
+        } else if tag == EMID_REC_CRAFT_PROPS {
+            if pos + 37u64 > raw.len() { return false }
+            let ih: u64 = wire.get_u64_le(raw, pos)
+            let ft: u32 = wire.get_u32_le(raw, pos + 8u64)
+            let fs: u32 = wire.get_u32_le(raw, pos + 12u64)
+            let cb: u16 = wire.get_u16_le(raw, pos + 16u64)
+            let rc: u16 = wire.get_u16_le(raw, pos + 18u64)
+            let rh: u64 = wire.get_u64_le(raw, pos + 20u64)
+            let rth: u64 = wire.get_u64_le(raw, pos + 28u64)
+            let rn: u64 = raw[pos + 36u64].to_u64()
+            pos += 37u64
+            if rn > 32u64 || pos + rn * 8u64 > raw.len() { return false }
+            let rhs: Vec<u64> = Vec.with_capacity<u64>(rn)
+            for ri in 0u64..rn {
+                rhs.push(wire.get_u64_le(raw, pos + ri * 8u64))
+            }
+            pos += rn * 8u64
+            cat.mod_extras.insert(ih, ModItemExtra {
+                fuel_ticks: ft
+                fuel_speed_x1000: if fs == 0u32 { 1000u32 } else { fs }
+                compost_bps: cb
+                craft_remainder: ""
+                rem_hash: rh
+                rem_count: rc
+                repair_spec: ""
+                repair_tag_hash: rth
+                repair_hashes: move rhs
+                from_live: true
+            })
+            cat.live_props_loaded = true
+            cat.live_props_count += 1u32
         } else {
             // Recipes and transforms always follow meta records; stop early on first pass.
             break
@@ -739,6 +876,12 @@ pub fn emid_apply_recipes(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8]) ->
             pos += 2u64
             let .Some(_) = emid_read_str(raw, mut pos) else { break }
             let .Some(_) = emid_read_str(raw, mut pos) else { break }
+        } else if tag == EMID_REC_CRAFT_PROPS {
+            if pos + 37u64 > raw.len() { break }
+            let rn: u64 = raw[pos + 36u64].to_u64()
+            pos += 37u64
+            if rn > 32u64 || pos + rn * 8u64 > raw.len() { break }
+            pos += rn * 8u64
         } else if tag == EMID_REC_TRANSFORM {
             if pos >= raw.len() { break }
             let tool: u8 = raw[pos]
@@ -1074,6 +1217,48 @@ pub fn ridx_build_vanilla_synthetics(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
             }
         }
     }
+    // 4b. Colored firework stars (gunpowder + dye -> `minecraft:firework_star/<dye>`).
+    if gp_e != NONE_U32 {
+        for i in 0u64..dyes.len() {
+            let d: str = dyes[i].clone()
+            let de: u32 = catalog_find(cat, prim.id_hash_full("minecraft:${d}_dye"))
+            let fe: u32 = catalog_find(cat, prim.id_hash_full("minecraft:firework_star/$d"))
+            if de != NONE_U32 && fe != NONE_U32 {
+                let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, gp_e, 1i64, false, 0u8)
+                let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, de, 1i64, false, 1u8)
+                let _ = ridx_push_recipe(mut rx, cat, "emi:/crafting/firework_star/$d", c_craft, .CraftingShapeless, 0u8, 0u8, false, true,
+                    [i0, i1], [OutputSlot { entry_idx: fe, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "Small Ball", NONE_U32)
+            }
+        }
+    }
+    // 4c. Armor/item dyeing (`#minecraft:cauldron_can_remove_dye` + 16 dyes, live `minecraft:dyed_color` preview).
+    let dye_atoms: Vec<u32> = Vec.new<u32>()
+    for i in 0u64..dyes.len() {
+        let de: u32 = catalog_find(cat, prim.id_hash_full("minecraft:${dyes[i]}_dye"))
+        if de != NONE_U32 { dye_atoms.push(de) }
+    }
+    if !dye_atoms.is_empty() {
+        let (da, _): (Vec<u32>, u64) = resolve_ing_spec(cat, "#minecraft:cauldron_can_remove_dye|#minecraft:dyeable", false)
+        for i in 0u64..da.len() {
+            let it_e: u32 = da[i]
+            let (dns, dp): (str, str) = split_id(cat.entries[it_e.to_u64()].base_id)
+            let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, it_e, 1i64, false, 0u8)
+            let i1: IngredientSlot = ridx_make_list_ing(mut rx, cat, dye_atoms.view_of(), 0u64, 1i64, false, 1u8)
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/crafting/dye/$dns/$dp", c_craft, .CraftingShapeless, 0u8, 0u8, false, true,
+                [i0, i1], [OutputSlot { entry_idx: it_e, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "Dye", NONE_U32)
+        }
+    }
+    // 4d. Banner pattern duplication (16 colors, live `minecraft:banner_patterns` preview).
+    for i in 0u64..dyes.len() {
+        let d: str = dyes[i].clone()
+        let be: u32 = catalog_find(cat, prim.id_hash_full("minecraft:${d}_banner"))
+        if be != NONE_U32 {
+            let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, be, 1i64, true, 0u8)
+            let i1: IngredientSlot = ridx_make_single_ing(mut rx, cat, be, 1i64, false, 1u8)
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/crafting/banner_duplicate/$d", c_craft, .CraftingShapeless, 0u8, 0u8, false, true,
+                [i0, i1], [OutputSlot { entry_idx: be, amount: 1i64, chance_bps: 10000u16 }], 0u32, 0i32, 0u64, "Copy pattern", NONE_U32)
+        }
+    }
     // 5. Anvil repairing, crafting tool repair, and grindstone repairing/disenchanting.
     for ei in 0u64..cat.entries.len() {
         if cat.entries[ei].is_subtype || cat.entries[ei].kind != .Item || cat.entries[ei].data_hidden { continue }
@@ -1081,17 +1266,44 @@ pub fn ridx_build_vanilla_synthetics(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
         let e32: u32 = ei.to_u32()
         let bid: str = cat.entries[ei].base_id.clone()
         let (ns, bp): (str, str) = split_id(bid)
-        let rspec: str = if cat.mod_extras.get_view(cat.entries[ei].base_hash) is .Some(ex) {
-            if !ex.repair_spec.is_empty() { ex.repair_spec.clone() } else { vanilla_repair_spec(bid) }
-        } else { vanilla_repair_spec(bid) }
-        if !rspec.is_empty() {
-            let (ra, rt): (Vec<u32>, u64) = resolve_ing_spec(cat, rspec, false)
-            if !ra.is_empty() {
-                let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 0u8)
-                let i1: IngredientSlot = ridx_make_list_ing(mut rx, cat, ra.view_of(), rt, 1i64, false, 1u8)
-                let _ = ridx_push_recipe(mut rx, cat, "emi:/anvil/repairing/material/$ns/$bp", c_anvil, .Anvil, 0u8, 0u8, false, true,
-                    [i0, i1], [OutputSlot { entry_idx: e32, amount: 1i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "Repair +25%", NONE_U32)
+        let ra: Vec<u32> = Vec.new<u32>()
+        let rt: u64 = 0u64
+        if cat.mod_extras.get_view(cat.entries[ei].base_hash) is .Some(ex) {
+            if ex.from_live {
+                if ex.repair_tag_hash != 0u64 {
+                    if cat.tag_by_hash.lookup(ex.repair_tag_hash) is .Some(ti) {
+                        rt = ex.repair_tag_hash
+                        for mi in 0u64..cat.tags[ti.to_u64()].members.len() {
+                            let me: u32 = cat.tags[ti.to_u64()].members[mi]
+                            if !ra.contains(me) { ra.push(me) }
+                        }
+                    }
+                }
+                if ra.is_empty() {
+                    for ri in 0u64..ex.repair_hashes.len() {
+                        let re: u32 = catalog_find(cat, ex.repair_hashes[ri])
+                        if re != NONE_U32 && !ra.contains(re) { ra.push(re) }
+                    }
+                    if !ra.is_empty() && ex.repair_tag_hash != 0u64 { rt = ex.repair_tag_hash }
+                }
+            } else if !ex.repair_spec.is_empty() {
+                let (a0, t0): (Vec<u32>, u64) = resolve_ing_spec(cat, ex.repair_spec, false)
+                ra = move a0
+                rt = t0
             }
+        } else if !cat.live_props_loaded {
+            let rspec: str = vanilla_repair_spec(bid)
+            if !rspec.is_empty() {
+                let (a0, t0): (Vec<u32>, u64) = resolve_ing_spec(cat, rspec, false)
+                ra = move a0
+                rt = t0
+            }
+        }
+        if !ra.is_empty() {
+            let i0: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 0u8)
+            let i1: IngredientSlot = ridx_make_list_ing(mut rx, cat, ra.view_of(), rt, 1i64, false, 1u8)
+            let _ = ridx_push_recipe(mut rx, cat, "emi:/anvil/repairing/material/$ns/$bp", c_anvil, .Anvil, 0u8, 0u8, false, true,
+                [i0, i1], [OutputSlot { entry_idx: e32, amount: 1i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "Repair +25%", NONE_U32)
         }
         let a0: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 0u8)
         let a1: IngredientSlot = ridx_make_single_ing(mut rx, cat, e32, 1i64, false, 1u8)
@@ -1115,7 +1327,14 @@ pub fn ridx_build_vanilla_synthetics(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
         let cost: u32 = cat.enchantments[i].3
         let ename: str = cat.enchantments[i].4.clone()
         let (_, ep): (str, str) = split_id(eid)
-        let (sa, st): (Vec<u32>, u64) = resolve_ing_spec(cat, sup, false)
+        let (sa0, st0): (Vec<u32>, u64) = resolve_ing_spec(cat, sup, false)
+        let eh: u64 = prim.id_hash_full(eid)
+        let (sa, st): (Vec<u32>, u64) = if cat.live_ench_items.get_view(eh) is .Some(lv) {
+            let cp: Vec<u32> = Vec.with_capacity<u32>(lv.len())
+            for k in 0u64..lv.len() { cp.push(lv[k]) }
+            let keep_tag: u64 = if cp.len() == sa0.len() { st0 } else { 0u64 }
+            (move cp, keep_tag)
+        } else { (move sa0, st0) }
         let eb_max: u32 = catalog_find(cat, prim.id_hash_full("minecraft:enchanted_book/$ep/$max_l"))
         if !sa.is_empty() && eb_max != NONE_U32 {
             let i0: IngredientSlot = ridx_make_list_ing(mut rx, cat, sa.view_of(), st, 1i64, false, 0u8)
@@ -1163,10 +1382,10 @@ pub fn ridx_build_vanilla_synthetics(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
             let _ = ridx_push_recipe(mut rx, cat, "emi:/world/unique/minecraft/mud", c_world, .WorldInteraction, 0u8, 0u8, true, false,
                 [i0, i1], [OutputSlot { entry_idx: mud, amount: 1i64, chance_bps: 10000u16 }], 0u32, 1i32, 0u64, "", NONE_U32)
         }
-        // Cauldron washing for #minecraft:dyeable.
+        // Cauldron washing for #minecraft:cauldron_can_remove_dye (26.4.1).
         let caul: u32 = catalog_find(cat, prim.id_hash_full("minecraft:cauldron"))
         if caul != NONE_U32 {
-            let (da, _): (Vec<u32>, u64) = resolve_ing_spec(cat, "#minecraft:dyeable", false)
+            let (da, _): (Vec<u32>, u64) = resolve_ing_spec(cat, "#minecraft:cauldron_can_remove_dye|#minecraft:dyeable", false)
             for i in 0u64..da.len() {
                 let de: u32 = da[i]
                 let (_, dp): (str, str) = split_id(cat.entries[de.to_u64()].base_id)
@@ -1233,15 +1452,15 @@ pub fn ridx_build_vanilla_synthetics(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
             }
         }
     }
-    // 8. Fuel recipes (vanilla 26.4.1 baseline + live context_int_provider + MCNT MITX, tag-compressed).
+    // 8. Fuel recipes (live `WorldRead.item_craft_props` when synced; offline baseline + MITX otherwise).
     let vf: Map<u64, u8> = Map.new<u64, u8>()
-    populate_vanilla_fuels(mut vf)
+    if !cat.live_props_loaded { populate_vanilla_fuels(mut vf) }
     let fuel_vals: Map<u32, u32> = Map.new<u32, u32>()
     for ei in 0u64..cat.entries.len() {
         if cat.entries[ei].is_subtype || cat.entries[ei].kind != .Item || cat.entries[ei].data_hidden { continue }
         let bh: u64 = cat.entries[ei].base_hash
         let ticks: u32 = if cat.mod_extras.get_view(bh) is .Some(ex) { ex.fuel_ticks } else { 0u32 }
-        if ticks == 0u32 {
+        if ticks == 0u32 && !cat.live_props_loaded {
             if vf.lookup(bh) is .Some(bi) {
                 if bi.to_u64() < FUEL_BUCKET_COUNT { ticks = cat.fuel_ticks[bi.to_u64()] }
             }
@@ -1250,15 +1469,15 @@ pub fn ridx_build_vanilla_synthetics(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
     }
     rl_emit_compressed_map(mut rx, cat, fuel_vals, c_fuel, .Fuel, "fuel", NONE_U32)
 
-    // 9. Composting recipes (vanilla 26.4.1 baseline + live context_int_provider + MCNT MITX, tag-compressed).
+    // 9. Composting recipes (live `WorldRead.item_craft_props` when synced; offline baseline + MITX otherwise).
     let vc: Map<u64, u8> = Map.new<u64, u8>()
-    populate_vanilla_compostables(mut vc)
+    if !cat.live_props_loaded { populate_vanilla_compostables(mut vc) }
     let comp_vals: Map<u32, u32> = Map.new<u32, u32>()
     for ei in 0u64..cat.entries.len() {
         if cat.entries[ei].is_subtype || cat.entries[ei].kind != .Item || cat.entries[ei].data_hidden { continue }
         let bh: u64 = cat.entries[ei].base_hash
         let bps: u32 = if cat.mod_extras.get_view(bh) is .Some(ex) { ex.compost_bps.to_u32() } else { 0u32 }
-        if bps == 0u32 {
+        if bps == 0u32 && !cat.live_props_loaded {
             if vc.lookup(bh) is .Some(bi) {
                 if bi.to_u64() < COMPOST_BUCKET_COUNT { bps = cat.compost_bps[bi.to_u64()].to_u32() }
             }
@@ -1337,8 +1556,11 @@ priv fn rl_emit_compressed_map(
             let _ = ridx_push_recipe(mut rx, cat, "emi:/$prefix/item/$ns/$p", cat_idx, kind, 0u8, 0u8, false, false,
                 [ing], [OutputSlot { entry_idx: out_entry, amount: 1i64, chance_bps: v.to_u16() }], v, 0i32, 0u64, "", NONE_U32)
         } else {
+            let spd: i32 = if kind == .Fuel {
+                if cat.mod_extras.get_view(cat.entries[ei].base_hash) is .Some(ex) { ex.fuel_speed_x1000.to_i32() } else { 1000i32 }
+            } else { 0i32 }
             let _ = ridx_push_recipe(mut rx, cat, "emi:/$prefix/item/$ns/$p", cat_idx, kind, 0u8, 0u8, false, false,
-                [ing], [], v, 0i32, 0u64, "", NONE_U32)
+                [ing], [], v, spd, 0u64, "", NONE_U32)
         }
     }
 }

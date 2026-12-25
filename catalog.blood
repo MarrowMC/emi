@@ -68,6 +68,10 @@ pub struct CatalogEntry {
     pub tag_len: u16
     /// Whether this entry has an enchantment glint (e.g. enchanted books).
     pub glint: bool
+    /// Client-interned `DataComponentPatch` `meta_id` (`0` when empty).
+    pub meta_id: u32
+    /// 0-based position in live `CreativeModeTabs.searchTab()`, or `NONE_U32` when absent.
+    pub creative_rank: u32
 }
 
 /// One named item, block, or fluid tag in `EmiCatalog`.
@@ -86,16 +90,28 @@ pub struct EmiTag {
     pub members: Vec<u32>
 }
 
-/// Modded/vanilla extra item properties (from `MCNT` `MITX` or `vanilla_tables.blood`).
+/// Modded/vanilla extra item properties (from live `WorldRead.item_craft_props` or `MCNT` `MITX`).
 pub struct ModItemExtra {
     /// Fuel burn ticks (`0` if not a fuel).
     pub fuel_ticks: u32
+    /// Fuel cooking speed multiplier scaled by `1000` (`1000` = `1.0x`, `0` if unset).
+    pub fuel_speed_x1000: u32
     /// Compost chance in basis points (`0` if not compostable).
     pub compost_bps: u16
-    /// Crafting remainder item ID (empty if none).
+    /// Crafting remainder item ID (from `MCNT` `MITX`, empty if none).
     pub craft_remainder: str
-    /// Anvil repair spec (`"#tag"` or `"ns:item"`, empty if none).
+    /// Live crafting remainder item hash (from `Item.getCraftingRemainder()`, `0` if none).
+    pub rem_hash: u64
+    /// Live crafting remainder stack count (`0` if none).
+    pub rem_count: u16
+    /// Anvil repair spec (`"#tag"` or `"ns:item"`, from `MCNT` `MITX`, empty if none).
     pub repair_spec: str
+    /// Live `DataComponents.REPAIRABLE` named tag hash (`0` if none or direct list).
+    pub repair_tag_hash: u64
+    /// Live `DataComponents.REPAIRABLE` resolved item hashes (up to 32).
+    pub repair_hashes: Vec<u64>
+    /// `true` when populated from live `WorldRead.item_craft_props`.
+    pub from_live: bool
 }
 
 /// One recipe filter loaded from `assets/emi/recipe/filters/*.json`.
@@ -188,6 +204,22 @@ pub struct EmiCatalog {
     pub index_filters: Vec<(str, EmiRegex, bool)>
     /// Hash of `assets/emi` recipe defaults loaded.
     pub default_recipe_ids: Vec<str>
+    /// `true` once a live `Ui.creative_tab_stacks(0, ...)` snapshot has been applied.
+    pub creative_loaded: bool
+    /// Total entries reported by the latest live `Ui.creative_tab_stacks(0, ...)` snapshot.
+    pub creative_count: u32
+    /// Ordered `entry_idx` list matching live `CreativeModeTabs.searchTab()` (non-operator).
+    pub creative_order: Vec<u32>
+    /// Packed `pack_item_meta_key(base_hash, meta_id) -> entry_idx` for component-bearing stacks.
+    pub by_base_meta: Map<u64, u32>
+    /// `true` once live `WorldRead.item_craft_props` arrived via `EMID_FLAG_LIVE_PROPS`.
+    pub live_props_loaded: bool
+    /// Number of non-empty live `EMID_REC_CRAFT_PROPS` records loaded.
+    pub live_props_count: u32
+    /// Live `WorldRead.enchantment_check`-verified enchantable `entry_idx` lists keyed by `xxh64(ench_id)`.
+    pub live_ench_items: Map<u64, Vec<u32>>
+    /// Number of subtype entries whose SNBT was interned on the client.
+    pub interned_subtypes: u32
 }
 
 /// Creates an empty `EmiCatalog`.
@@ -224,6 +256,14 @@ pub fn catalog_new() -> EmiCatalog {
         index_added: Vec.new<(str, str)>()
         index_filters: Vec.new<(str, EmiRegex, bool)>()
         default_recipe_ids: Vec.new<str>()
+        creative_loaded: false
+        creative_count: 0u32
+        creative_order: Vec.new<u32>()
+        by_base_meta: Map.new<u64, u32>()
+        live_props_loaded: false
+        live_props_count: 0u32
+        live_ench_items: Map.new<u64, Vec<u32>>()
+        interned_subtypes: 0u32
     }
 }
 
@@ -318,6 +358,8 @@ pub fn catalog_upsert(
         tag_off: 0u32
         tag_len: 0u16
         glint: glint
+        meta_id: 0u32
+        creative_rank: NONE_U32
     })
     c.by_hash.insert(h, idx)
     if !is_subtype && kind == .Item {
@@ -401,9 +443,15 @@ pub fn catalog_load_mcnt_extras(mut c: EmiCatalog, raw: [u8]) -> u32 {
                     || !ex.craft_remainder.is_empty() || !ex.repair_id.is_empty() {
                     c.mod_extras.insert(bh, ModItemExtra {
                         fuel_ticks: ex.fuel_burn_ticks
+                        fuel_speed_x1000: 1000u32
                         compost_bps: ex.compost_chance_bps
                         craft_remainder: ex.craft_remainder.clone()
+                        rem_hash: 0u64
+                        rem_count: 0u16
                         repair_spec: ex.repair_id.clone()
+                        repair_tag_hash: 0u64
+                        repair_hashes: Vec.new<u64>()
+                        from_live: false
                     })
                     added += 1u32
                 }
@@ -418,10 +466,17 @@ pub fn catalog_remainder_of(c: EmiCatalog, entry_idx: u32) -> u32 {
     if entry_idx.to_u64() >= c.entries.len() { return NONE_U32 }
     let bh: u64 = c.entries[entry_idx.to_u64()].base_hash
     if c.mod_extras.get_view(bh) is .Some(ex) {
-        if !ex.craft_remainder.is_empty() {
+        if ex.rem_hash != 0u64 {
+            return catalog_find(c, ex.rem_hash)
+        }
+        if !ex.from_live && !ex.craft_remainder.is_empty() {
             return catalog_find(c, prim.id_hash_full(ex.craft_remainder))
         }
+        if ex.from_live {
+            return NONE_U32
+        }
     }
+    if c.live_props_loaded { return NONE_U32 }
     let vr: str = vanilla_craft_remainder(c.entries[entry_idx.to_u64()].base_id)
     if vr.is_empty() { NONE_U32 } else { catalog_find(c, prim.id_hash_full(vr)) }
 }
@@ -511,6 +566,219 @@ pub fn catalog_expand_subtypes(mut c: EmiCatalog) {
             let _ = catalog_upsert(mut c, "minecraft:shield/$d", "minecraft:shield", "${title_case_path(d)} Shield", "minecraft:combat", .Item, 1u16, 336u32, snbt, "", true, false)
         }
     }
+    // 5. Colored firework stars (16 dye colors, `minecraft:firework_explosion`).
+    if catalog_find(c, prim.id_hash_full("minecraft:firework_star")) != NONE_U32 {
+        let dyes: Vec<str> = dye_color_names()
+        for i in 0u64..dyes.len() {
+            let d: str = dyes[i].clone()
+            let rgb: u32 = firework_color_rgb(d)
+            let snbt: str = "{\"minecraft:firework_explosion\":{\"shape\":\"small_ball\",\"colors\":[I;$rgb]}}"
+            let _ = catalog_upsert(mut c, "minecraft:firework_star/$d", "minecraft:firework_star", "Firework Star", "minecraft:ingredients", .Item, 64u16, 0u32, snbt, "Small Ball, ${title_case_path(d)}", true, false)
+        }
+    }
+    // 6. Ominous bottles (amplifiers 0..=4, `minecraft:ominous_bottle_amplifier`).
+    if catalog_find(c, prim.id_hash_full("minecraft:ominous_bottle")) != NONE_U32 {
+        for amp in 1u32..=4u32 {
+            let snbt: str = "{\"minecraft:ominous_bottle_amplifier\":$amp}"
+            let _ = catalog_upsert(mut c, "minecraft:ominous_bottle/$amp", "minecraft:ominous_bottle", "Ominous Bottle", "minecraft:food_and_drinks", .Item, 64u16, 0u32, snbt, "Bad Omen ${roman_level(amp + 1u32)}", true, false)
+        }
+    }
+}
+
+/// Strips legacy Minecraft `§x` formatting codes from a tooltip line for clean search/display.
+pub fn strip_mc_section_codes(s: str) -> str {
+    let n: u64 = s.len()
+    let has_sec: bool = false
+    for i in 0u64..n {
+        if s.byte(i) == 0xC2u8 && i + 1u64 < n && s.byte(i + 1u64) == 0xA7u8 {
+            has_sec = true
+            break
+        }
+    }
+    if !has_sec { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 0xC2u8 && i + 1u64 < n && s.byte(i + 1u64) == 0xA7u8 {
+            if i + 2u64 < n && s.byte(i + 2u64) == '#' && i + 9u64 <= n {
+                i += 9u64
+            } else if i + 2u64 < n {
+                i += 3u64
+            } else {
+                i += 2u64
+            }
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    let v: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    std.text.from_utf8_slice(v.view_of()) ?? ""
+}
+
+/// Client-interns `DataComponentPatch` SNBT for all subtype entries in `c` that lack a `meta_id`.
+/// Returns the count of newly interned entries.
+pub fn catalog_intern_subtypes(mut c: EmiCatalog) -> u32 needs { marrow.Ui } {
+    let added: u32 = 0u32
+    let en: u64 = c.entries.len()
+    for i in 0u64..en {
+        if !c.entries[i].is_subtype || c.entries[i].kind != .Item { continue }
+        if c.entries[i].meta_id != 0u32 || c.entries[i].snbt.is_empty() { continue }
+        let snbt: str = c.entries[i].snbt.clone()
+        let mid: u32 = marrow.Ui.component_intern_snbt_client(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
+        if mid != 0u32 && mid != marrow.META_ID_INVALID {
+            c.entries[i].meta_id = mid
+            c.entries[i].tooltip_baked = false
+            let mk: u64 = pack_item_meta_key(c.entries[i].base_hash, mid)
+            if c.by_base_meta.lookup(mk) is .Some(prev) {
+                let pu: u64 = prev.to_u64()
+                if pu < c.entries.len() && c.entries[pu].snbt.is_empty() {
+                    let _ = c.index_removed.insert(c.entries[pu].hash)
+                    c.entries[pu].in_creative = false
+                    c.by_base_meta.insert(mk, i.to_u32())
+                }
+            } else {
+                c.by_base_meta.insert(mk, i.to_u32())
+            }
+            added += 1u32
+        }
+    }
+    c.interned_subtypes += added
+    added
+}
+
+/// Applies an ordered `Ui.creative_tab_stacks(0, ...)` snapshot to `c`, setting `creative_order`,
+/// `creative_rank`, and `in_creative`, and inserting any newly discovered component-bearing variants
+/// (such as goat horn instruments, painting variants, ominous bottles, and modded `#753` variants).
+pub fn catalog_apply_creative_snapshot(
+    mut c: EmiCatalog,
+    entries: [marrow.CreativeTabEntry],
+    mut scratch: Vec<u8>,
+) -> u32 needs { marrow.Ui } {
+    if entries.is_empty() { return 0u32 }
+    if scratch.len() < 4096u64 { scratch = Vec.filled<u8>(4096u64, 0u8) }
+    for i in 0u64..c.entries.len() {
+        c.entries[i].creative_rank = NONE_U32
+        c.entries[i].in_creative = c.entries[i].kind == .Fluid
+    }
+    c.creative_order.clear()
+    let op_h: u64 = prim.id_hash_full("minecraft:op_blocks")
+    let seen: Set<u32> = Set.new<u32>()
+    let new_variants: u32 = 0u32
+    for i in 0u64..entries.len() {
+        let e: marrow.CreativeTabEntry = entries[i]
+        if e.item_hash == 0u64 { continue }
+        let bi: u32 = catalog_find(c, e.item_hash)
+        if bi == NONE_U32 { continue }
+        let is_op: bool = e.tab_hash == op_h
+        let target: u32 = if e.meta_id == 0u32 || e.meta_id == marrow.META_ID_INVALID {
+            bi
+        } else {
+            let mk: u64 = pack_item_meta_key(e.item_hash, e.meta_id)
+            if c.by_base_meta.lookup(mk) is .Some(existing) {
+                existing
+            } else {
+                let bu: u64 = bi.to_u64()
+                let bid: str = c.entries[bu].base_id.clone()
+                let bname: str = c.entries[bu].name.clone()
+                let btab: str = if is_op { "minecraft:op_blocks" } else { c.entries[bu].tab_id.clone() }
+                let bms: u16 = c.entries[bu].max_stack
+                let bmd: u32 = c.entries[bu].max_damage
+                let bglint: bool = c.entries[bu].glint || bid == "minecraft:enchanted_book"
+                let disp: str = bname
+                let sub: str = ""
+                let tacc: str = ""
+                let tn: i64 = marrow.Ui.item_tooltip_lines(e.item_hash, e.meta_id, mut scratch.items.slice_mut(0u64, 4096u64))
+                if tn >= 4i64 {
+                    let rlen: u64 = if tn.to_u64() < 4096u64 { tn.to_u64() } else { 4096u64 }
+                    let raw: [u8] = scratch.view_of()[0u64..rlen]
+                    if marrow.decode_tooltip_lines_header(raw) is .Some((cnt, _)) {
+                        let off: u64 = 4u64
+                        for li in 0u16..cnt {
+                            let .Some((sp, noff)) = marrow.decode_tooltip_line_at(raw, off) else { break }
+                            off = noff
+                            let t0: str = std.text.from_utf8_slice(raw[sp.text_off..(sp.text_off + sp.text_len)]) ?? ""
+                            let clean: str = strip_mc_section_codes(t0).trim()
+                            if clean.is_empty() { continue }
+                            if li == 0u16 {
+                                disp = clean
+                            } else {
+                                if sub.is_empty() { sub = clean.clone() }
+                                if !tacc.is_empty() { tacc.push(" ") }
+                                tacc.push(ascii_lower(clean))
+                            }
+                        }
+                    }
+                }
+                let vid: str = "$bid/v${e.meta_id}"
+                let ni: u32 = catalog_upsert(mut c, vid, bid, disp, btab, .Item, bms, bmd, "", sub, true, bglint)
+                c.entries[ni.to_u64()].meta_id = e.meta_id
+                c.entries[ni.to_u64()].tooltip_baked = true
+                if !tacc.is_empty() { c.entries[ni.to_u64()].tooltip_lower = move tacc }
+                c.by_base_meta.insert(mk, ni)
+                new_variants += 1u32
+                ni
+            }
+        }
+        if !is_op && !seen.contains(target) {
+            let _ = seen.insert(target)
+            let tu: u64 = target.to_u64()
+            c.entries[tu].in_creative = true
+            c.entries[tu].creative_rank = c.creative_order.len().to_u32()
+            c.creative_order.push(target)
+        }
+    }
+    c.creative_loaded = !c.creative_order.is_empty()
+    c.creative_count = entries.len().to_u32()
+    new_variants
+}
+
+/// Verifies enchantment `max_level` and `canEnchant` applicability against live
+/// `WorldRead.enchantment_check` (`Registries.ENCHANTMENT`). Returns verified enchantment count.
+pub fn catalog_refresh_enchantments_live(mut c: EmiCatalog) -> u32 needs { marrow.WorldRead } {
+    c.live_ench_items = Map.new<u64, Vec<u32>>()
+    if c.enchantments.is_empty() { return 0u32 }
+    let verified: u32 = 0u32
+    let en: u64 = c.enchantments.len()
+    for i in 0u64..en {
+        let eid: str = c.enchantments[i].0.clone()
+        let sup: str = c.enchantments[i].2.clone()
+        let eh: u64 = prim.id_hash_full(eid)
+        let (cands, _): (Vec<u32>, u64) = resolve_ing_spec(c, sup, false)
+        let ok_list: Vec<u32> = Vec.new<u32>()
+        let saw_live: bool = false
+        let live_max: u32 = c.enchantments[i].1
+        if !cands.is_empty() {
+            for ci in 0u64..cands.len() {
+                let ei: u32 = cands[ci]
+                let bh: u64 = c.entries[ei.to_u64()].base_hash
+                if marrow.WorldRead.enchantment_check(bh, 0u32, eh) is .Some(ec) {
+                    saw_live = true
+                    if ec.max_level > 0u8 { live_max = ec.max_level.to_u32() }
+                    if ec.can_enchant && !ok_list.contains(ei) { ok_list.push(ei) }
+                }
+            }
+        } else {
+            // Dynamic enchantment without a JSON `supported_items` list: probe damageable items.
+            for ei in 0u64..c.entries.len() {
+                if c.entries[ei].is_subtype || c.entries[ei].kind != .Item || c.entries[ei].max_damage == 0u32 { continue }
+                let bh: u64 = c.entries[ei].base_hash
+                if marrow.WorldRead.enchantment_check(bh, 0u32, eh) is .Some(ec) {
+                    saw_live = true
+                    if ec.max_level > 0u8 { live_max = ec.max_level.to_u32() }
+                    if ec.can_enchant { ok_list.push(ei.to_u32()) }
+                }
+            }
+        }
+        if saw_live {
+            if live_max >= 1u32 && live_max <= 10u32 {
+                c.enchantments[i].1 = live_max
+            }
+            c.live_ench_items.insert(eh, move ok_list)
+            verified += 1u32
+        }
+    }
+    verified
 }
 
 priv fn cat_potion_label(path: str) -> (str, str) {
@@ -757,29 +1025,61 @@ pub fn catalog_rebuild_index(mut c: EmiCatalog, src: IndexSource, edit_mode: boo
         c.entries[ei].data_hidden = dh
         c.entries[ei].user_hidden = user_hs.contains(h) || user_hi.contains(bh)
     }
-    // Build `index_order` (vanilla items first, then modded items grouped by namespace, then fluids).
+    // Build `index_order` (live `CreativeModeTabs.searchTab()` order for Creative modes when loaded,
+    // otherwise vanilla items -> modded items -> fluids).
     c.index_order.clear()
     if !c.index_disabled {
-        for pass in 0u32..3u32 {
-            for ei in 0u64..en {
-                let is_fl: bool = c.entries[ei].kind == .Fluid
-                let is_mc: bool = c.entries[ei].ns == "minecraft"
-                let want_pass: bool = if pass == 0u32 { !is_fl && is_mc }
-                    else if pass == 1u32 { !is_fl && !is_mc }
-                    else { is_fl }
-                if !want_pass { continue }
-                if c.entries[ei].data_hidden { continue }
+        if c.creative_loaded && (src == .Creative || src == .CreativePlusRegistered) {
+            let emitted: Set<u32> = Set.new<u32>()
+            for ci in 0u64..c.creative_order.len() {
+                let e32: u32 = c.creative_order[ci]
+                let ei: u64 = e32.to_u64()
+                if ei >= en || emitted.contains(e32) { continue }
+                if c.entries[ei].data_hidden || !c.entries[ei].in_creative { continue }
                 if c.entries[ei].user_hidden && !edit_mode { continue }
-                if src == .Creative && !c.entries[ei].in_creative { continue }
-                if src == .CreativePlusRegistered && !c.entries[ei].in_creative { continue }
-                c.index_order.push(ei.to_u32())
+                let _ = emitted.insert(e32)
+                c.index_order.push(e32)
             }
-        }
-        if src == .CreativePlusRegistered {
+            // Append source fluids after creative-tab items.
             for ei in 0u64..en {
-                if c.entries[ei].data_hidden || c.entries[ei].in_creative { continue }
+                if c.entries[ei].kind != .Fluid { continue }
+                let e32: u32 = ei.to_u32()
+                if emitted.contains(e32) || c.entries[ei].data_hidden { continue }
                 if c.entries[ei].user_hidden && !edit_mode { continue }
-                c.index_order.push(ei.to_u32())
+                let _ = emitted.insert(e32)
+                c.index_order.push(e32)
+            }
+            if src == .CreativePlusRegistered {
+                for ei in 0u64..en {
+                    let e32: u32 = ei.to_u32()
+                    if emitted.contains(e32) || c.entries[ei].data_hidden { continue }
+                    if c.entries[ei].user_hidden && !edit_mode { continue }
+                    let _ = emitted.insert(e32)
+                    c.index_order.push(e32)
+                }
+            }
+        } else {
+            for pass in 0u32..3u32 {
+                for ei in 0u64..en {
+                    let is_fl: bool = c.entries[ei].kind == .Fluid
+                    let is_mc: bool = c.entries[ei].ns == "minecraft"
+                    let want_pass: bool = if pass == 0u32 { !is_fl && is_mc }
+                        else if pass == 1u32 { !is_fl && !is_mc }
+                        else { is_fl }
+                    if !want_pass { continue }
+                    if c.entries[ei].data_hidden { continue }
+                    if c.entries[ei].user_hidden && !edit_mode { continue }
+                    if src == .Creative && !c.entries[ei].in_creative { continue }
+                    if src == .CreativePlusRegistered && !c.entries[ei].in_creative { continue }
+                    c.index_order.push(ei.to_u32())
+                }
+            }
+            if src == .CreativePlusRegistered {
+                for ei in 0u64..en {
+                    if c.entries[ei].data_hidden || c.entries[ei].in_creative { continue }
+                    if c.entries[ei].user_hidden && !edit_mode { continue }
+                    c.index_order.push(ei.to_u32())
+                }
             }
         }
     }

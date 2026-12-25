@@ -35,7 +35,7 @@ pub enum RsHitKind {
     /// Back button.
     Back
     /// Recipe ingredient or output slot.
-    Slot { entry_idx: u32, tag_hash: u64, fluid_mb: i64, recipe_idx: u32, is_output: bool, rem_entry: u32, chance_bps: u16, catalyst: bool }
+    Slot { entry_idx: u32, meta_override: u32, tag_hash: u64, fluid_mb: i64, recipe_idx: u32, is_output: bool, rem_entry: u32, chance_bps: u16, catalyst: bool }
     /// Workstation icon (`cat_idx`, `entry_idx`).
     Workstation { cat_idx: u32, entry_idx: u32 }
     /// `+` Fill button for `recipe_idx`.
@@ -44,6 +44,8 @@ pub enum RsHitKind {
     TreeBtn { recipe_idx: u32 }
     /// Default-recipe heart button for `recipe_idx`.
     DefaultBtn { recipe_idx: u32, is_default: bool }
+    /// Screenshot camera button for `recipe_idx` (`card_rect` in logical GUI pixels).
+    ScreenshotBtn { recipe_idx: u32, card_rect: IRect }
     /// Tag-recipe inner page scroll/step.
     TagPrev
     /// Tag-recipe inner page next.
@@ -85,6 +87,10 @@ pub struct RecipeScreenState {
     pub hotspots: Vec<RsHotspot>
     /// Recipe index whose `+` button is currently hovered (`NONE_U32` if none).
     pub hover_fill_recipe: u32
+    /// `true` during a `POST_GUI` recipe-card screenshot frame (hides buttons & hover overlays).
+    pub hide_buttons_for_capture: bool
+    /// Bounded cache of `xxh64(snbt) -> client meta_id` for dynamic trim/dye/banner previews.
+    pub snbt_cache: Map<u64, u32>
 }
 
 /// Creates an empty `RecipeScreenState`.
@@ -101,6 +107,8 @@ pub fn recipe_screen_new() -> RecipeScreenState {
         panel: irect_empty()
         hotspots: Vec.new<RsHotspot>()
         hover_fill_recipe: NONE_U32
+        hide_buttons_for_capture: false
+        snbt_cache: Map.new<u64, u32>()
     }
 }
 
@@ -207,7 +215,7 @@ pub fn recipe_card_height(kind: RecipeKind) -> i32 {
         .Smoking => 50i32
         .Campfire => 44i32
         .Stonecutting => 32i32
-        .SmithingTransform => 36i32
+        .SmithingTransform => 44i32
         .SmithingTrim => 44i32
         .Anvil => 42i32
         .Grinding => 42i32
@@ -411,23 +419,53 @@ priv fn ur_draw_tab(r: IRect, selected: bool, hovered: bool) needs { marrow.Ui }
     }
 }
 
+priv fn ur_intern_snbt(mut rs: RecipeScreenState, snbt: str) -> u32 needs { marrow.Ui } {
+    if snbt.is_empty() { return 0u32 }
+    let h: u64 = prim.id_hash_full(snbt)
+    if rs.snbt_cache.lookup(h) is .Some(mid) {
+        return if mid == marrow.META_ID_INVALID { 0u32 } else { mid }
+    }
+    if rs.snbt_cache.len() >= 512u64 {
+        rs.snbt_cache = Map.new<u64, u32>()
+    }
+    let mid: u32 = marrow.Ui.component_intern_snbt_client(0u32, marrow.SNBT_ITEM_COMPONENTS, snbt)
+    rs.snbt_cache.insert(h, mid)
+    if mid == marrow.META_ID_INVALID { 0u32 } else { mid }
+}
+
 priv fn ur_draw_in_slot(
     mut rs: RecipeScreenState, cat: EmiCatalog, rx: EmiRecipeIndex,
     sl: IngredientSlot, x: i32, y: i32, ri: u32, cycle: u64, missing: bool, mx: i32, my: i32,
+) needs { marrow.Ui } {
+    ur_draw_in_slot_meta(mut rs, cat, rx, sl, x, y, ri, cycle, missing, 0u32, mx, my)
+}
+
+priv fn ur_draw_in_slot_meta(
+    mut rs: RecipeScreenState, cat: EmiCatalog, rx: EmiRecipeIndex,
+    sl: IngredientSlot, x: i32, y: i32, ri: u32, cycle: u64, missing: bool, meta_override: u32, mx: i32, my: i32,
 ) needs { marrow.Ui } {
     draw_slot_bg(x, y, false, false)
     if sl.atom_len == 0u32 { return }
     let ei: u32 = ridx_slot_entry(rx, sl, cycle)
     if ei == NONE_U32 { return }
     let has_rem: bool = sl.remainder_entry != NONE_U32 && sl.remainder_entry != ei
-    draw_stack_decorated(cat, ei, x + 1i32, y + 1i32, sl.amount, sl.tag_hash != 0u64, sl.catalyst, has_rem, sl.chance_bps, false)
-    if missing { fill_rect(x + 1i32, y + 1i32, 16i32, 16i32, COL_MISSING) }
+    if meta_override != 0u32 && cat.entries[ei.to_u64()].kind == .Item {
+        let key: u64 = pack_item_meta_key(cat.entries[ei.to_u64()].base_hash, meta_override)
+        draw_item_key_icon(key, cat.entries[ei.to_u64()].glint, x + 1i32, y + 1i32, 16i32, COL_WHITE, false)
+        if sl.catalyst {
+            fill_rect(x + 14i32, y + 1i32, 3i32, 3i32, 0x0000_00AAu32)
+            fill_rect(x + 15i32, y + 1i32, 2i32, 2i32, COL_WARN)
+        }
+    } else {
+        draw_stack_decorated(cat, ei, x + 1i32, y + 1i32, sl.amount, sl.tag_hash != 0u64, sl.catalyst, has_rem, sl.chance_bps, false)
+    }
+    if missing && !rs.hide_buttons_for_capture { fill_rect(x + 1i32, y + 1i32, 16i32, 16i32, COL_MISSING) }
     let sr: IRect = irect(x, y, 18i32, 18i32)
-    if irect_contains(sr, mx, my) { fill_rect(x + 1i32, y + 1i32, 16i32, 16i32, COL_HOVER) }
+    if !rs.hide_buttons_for_capture && irect_contains(sr, mx, my) { fill_rect(x + 1i32, y + 1i32, 16i32, 16i32, COL_HOVER) }
     let fmb: i64 = if cat.entries[ei.to_u64()].kind == .Fluid { sl.amount } else { 0i64 }
     rs.hotspots.push(RsHotspot {
         rect: sr
-        kind: .Slot { entry_idx: ei, tag_hash: sl.tag_hash, fluid_mb: fmb, recipe_idx: ri, is_output: false, rem_entry: sl.remainder_entry, chance_bps: sl.chance_bps, catalyst: sl.catalyst }
+        kind: .Slot { entry_idx: ei, meta_override: meta_override, tag_hash: sl.tag_hash, fluid_mb: fmb, recipe_idx: ri, is_output: false, rem_entry: sl.remainder_entry, chance_bps: sl.chance_bps, catalyst: sl.catalyst }
     })
 }
 
@@ -435,16 +473,33 @@ priv fn ur_draw_out_slot(
     mut rs: RecipeScreenState, cat: EmiCatalog,
     os: OutputSlot, x: i32, y: i32, large: bool, ri: u32, mx: i32, my: i32,
 ) needs { marrow.Ui } {
+    ur_draw_out_slot_meta(mut rs, cat, os, x, y, large, ri, 0u32, mx, my)
+}
+
+priv fn ur_draw_out_slot_meta(
+    mut rs: RecipeScreenState, cat: EmiCatalog,
+    os: OutputSlot, x: i32, y: i32, large: bool, ri: u32, meta_override: u32, mx: i32, my: i32,
+) needs { marrow.Ui } {
     draw_slot_bg(x, y, large, false)
     let pad: i32 = if large { 5i32 } else { 1i32 }
     let sz: i32 = if large { 26i32 } else { 18i32 }
-    draw_stack_decorated(cat, os.entry_idx, x + pad, y + pad, os.amount, false, false, false, os.chance_bps, false)
+    if meta_override != 0u32 && os.entry_idx.to_u64() < cat.entries.len() && cat.entries[os.entry_idx.to_u64()].kind == .Item {
+        let u: u64 = os.entry_idx.to_u64()
+        let key: u64 = pack_item_meta_key(cat.entries[u].base_hash, meta_override)
+        draw_item_key_icon(key, cat.entries[u].glint, x + pad, y + pad, 16i32, COL_WHITE, false)
+        if os.amount > 1i64 {
+            let lbl: str = format_compact_count(os.amount)
+            draw_text_right(lbl, x + pad + 17i32, y + pad + 9i32, 1.0f32, COL_WHITE, true)
+        }
+    } else {
+        draw_stack_decorated(cat, os.entry_idx, x + pad, y + pad, os.amount, false, false, false, os.chance_bps, false)
+    }
     let sr: IRect = irect(x, y, sz, sz)
-    if irect_contains(sr, mx, my) { fill_rect(x + 1i32, y + 1i32, sz - 2i32, sz - 2i32, COL_HOVER) }
+    if !rs.hide_buttons_for_capture && irect_contains(sr, mx, my) { fill_rect(x + 1i32, y + 1i32, sz - 2i32, sz - 2i32, COL_HOVER) }
     let fmb: i64 = if os.entry_idx.to_u64() < cat.entries.len() && cat.entries[os.entry_idx.to_u64()].kind == .Fluid { os.amount } else { 0i64 }
     rs.hotspots.push(RsHotspot {
         rect: sr
-        kind: .Slot { entry_idx: os.entry_idx, tag_hash: 0u64, fluid_mb: fmb, recipe_idx: ri, is_output: true, rem_entry: NONE_U32, chance_bps: os.chance_bps, catalyst: false }
+        kind: .Slot { entry_idx: os.entry_idx, meta_override: meta_override, tag_hash: 0u64, fluid_mb: fmb, recipe_idx: ri, is_output: true, rem_entry: NONE_U32, chance_bps: os.chance_bps, catalyst: false }
     })
 }
 
@@ -470,13 +525,15 @@ priv fn ur_render_card(
     let oo: u64 = rx.recipes[ru].out_off.to_u64()
     let ol: u64 = rx.recipes[ru].out_len.to_u64()
 
-    // Action buttons on the right edge of the card (Default, Tree, Fill).
+    // Action buttons on the right edge of the card (Screenshot, Default, Tree, Fill).
     let chk: FillCheck = filler_check(cat, rx, hk, ri, slots)
     let bx: i32 = cr.x + cr.w - 14i32
     let by_bot: i32 = cr.y + cr.h - 14i32
-    let show_fill: bool = cfg.recipe_fill_btn && chk.supported && ol > 0u64
-    let show_tree: bool = cfg.recipe_tree_btn && rx.recipes[ru].supports_tree && ol > 0u64
-    let show_def: bool = cfg.recipe_default_btn && rx.recipes[ru].supports_tree && ol > 0u64
+    let hide_btns: bool = rs.hide_buttons_for_capture
+    let show_fill: bool = !hide_btns && cfg.recipe_fill_btn && chk.supported && ol > 0u64
+    let show_tree: bool = !hide_btns && cfg.recipe_tree_btn && rx.recipes[ru].supports_tree && ol > 0u64
+    let show_def: bool = !hide_btns && cfg.recipe_default_btn && rx.recipes[ru].supports_tree && ol > 0u64
+    let show_shot: bool = !hide_btns && cfg.recipe_screenshot_btn
     let fill_hov: bool = false
     let cur_by: i32 = by_bot
     if show_fill {
@@ -501,6 +558,16 @@ priv fn ur_render_card(
         let vb: i32 = if is_def { 36i32 } else { 0i32 }
         draw_emi_sprite_btn(dr, 48i32, vb, irect_contains(dr, mx, my), true, "*")
         rs.hotspots.push(RsHotspot { rect: dr, kind: .DefaultBtn { recipe_idx: ri, is_default: is_def } })
+        cur_by -= 13i32
+    }
+    if show_shot {
+        let sr_btn: IRect = if cur_by >= cr.y + 2i32 {
+            irect(bx, cur_by, 12i32, 12i32)
+        } else {
+            irect(bx - 13i32, by_bot, 12i32, 12i32)
+        }
+        draw_emi_sprite_btn(sr_btn, 60i32, 0i32, irect_contains(sr_btn, mx, my), true, "S")
+        rs.hotspots.push(RsHotspot { rect: sr_btn, kind: .ScreenshotBtn { recipe_idx: ri, card_rect: cr } })
     }
     let miss_mask: u16 = if fill_hov { chk.missing_mask } else { 0u16 }
     let prog: f32 = ((time_ms % 2000u64).to_f32()) / 2000.0f32
@@ -515,6 +582,12 @@ priv fn ur_render_card(
                 draw_slot_bg(gx + c * 18i32, gy + r * 18i32, false, false)
             }
         }
+        let is_banner_dup: bool = rx.recipes[ru].id.starts_with("emi:/crafting/banner_duplicate/")
+        let is_dye_rec: bool = rx.recipes[ru].id.starts_with("emi:/crafting/dye/") || rx.recipes[ru].note == "Dyeable"
+        let banner_meta: u32 = if is_banner_dup {
+            let pat_col: str = if rx.recipes[ru].id.ends_with("/red") { "white" } else { "red" }
+            ur_intern_snbt(mut rs, "{\"minecraft:banner_patterns\":[{\"pattern\":\"minecraft:cross\",\"color\":\"$pat_col\"}]}")
+        } else { 0u32 }
         for ii in 0u64..il {
             let sl: IngredientSlot = rx.in_pool[io + ii]
             let si: i32 = if kind == .CraftingShaped { sl.slot_idx.to_i32() } else { ii.to_i32() }
@@ -522,7 +595,8 @@ priv fn ur_render_card(
                 let c: i32 = si % 3i32
                 let r: i32 = si / 3i32
                 let m: bool = (miss_mask & (1u16 << ii.to_u16())) != 0u16
-                ur_draw_in_slot(mut rs, cat, rx, sl, gx + c * 18i32, gy + r * 18i32, ri, cycle, m, mx, my)
+                let im: u32 = if is_banner_dup && ii == 0u64 { banner_meta } else { 0u32 }
+                ur_draw_in_slot_meta(mut rs, cat, rx, sl, gx + c * 18i32, gy + r * 18i32, ri, cycle, m, im, mx, my)
             }
         }
         draw_arrow(gx + 62i32, gy + 19i32, 0.0f32, false)
@@ -530,7 +604,18 @@ priv fn ur_render_card(
             draw_shapeless_icon(gx + 67i32, gy + 5i32)
         }
         if ol > 0u64 {
-            ur_draw_out_slot(mut rs, cat, rx.out_pool[oo], gx + 92i32, gy + 14i32, true, ri, mx, my)
+            let out_meta: u32 = if is_banner_dup {
+                banner_meta
+            } else if is_dye_rec && il >= 2u64 {
+                let de: u32 = ridx_slot_entry(rx, rx.in_pool[io + 1u64], cycle)
+                if de != NONE_U32 {
+                    let (_, dp): (str, str) = split_id(cat.entries[de.to_u64()].base_id)
+                    let cname: str = if dp.ends_with("_dye") && dp.len() > 4u64 { dp[0u64..(dp.len() - 4u64)].clone() } else { dp }
+                    let rgb: u32 = dye_color_rgb(cname)
+                    ur_intern_snbt(mut rs, "{\"minecraft:dyed_color\":$rgb}")
+                } else { 0u32 }
+            } else { 0u32 }
+            ur_draw_out_slot_meta(mut rs, cat, rx.out_pool[oo], gx + 92i32, gy + 14i32, true, ri, out_meta, mx, my)
         }
         if !rx.recipes[ru].note.is_empty() {
             draw_text(rx.recipes[ru].note, gx + 60i32, gy + 44i32, 1.0f32, COL_INK_DARK_MUTED, false)
@@ -569,19 +654,35 @@ priv fn ur_render_card(
         for ii in 0u64..il {
             let sl: IngredientSlot = rx.in_pool[io + ii]
             let s: i32 = clamp_i32(sl.slot_idx.to_i32(), 0i32, 2i32)
-            ur_draw_in_slot(mut rs, cat, rx, sl, gx + s * 19i32, gy, ri, cycle, (miss_mask & (1u16 << ii.to_u16())) != 0u16, mx, my)
+            let scyc: u64 = if kind == .SmithingTrim && s == 2i32 { cycle + 3u64 } else { cycle }
+            ur_draw_in_slot(mut rs, cat, rx, sl, gx + s * 19i32, gy, ri, scyc, (miss_mask & (1u16 << ii.to_u16())) != 0u16, mx, my)
         }
         draw_arrow(gx + 63i32, gy + 1i32, 0.0f32, false)
         if ol > 0u64 {
             let os: OutputSlot = rx.out_pool[oo]
+            let trim_meta: u32 = 0u32
             if kind == .SmithingTrim && il >= 2u64 {
                 let base_e: u32 = ridx_slot_entry(rx, rx.in_pool[io + 1u64], cycle)
                 if base_e != NONE_U32 { os.entry_idx = base_e }
+                if il >= 3u64 && !rx.recipes[ru].note.is_empty() {
+                    let add_e: u32 = ridx_slot_entry(rx, rx.in_pool[io + 2u64], cycle + 3u64)
+                    if add_e != NONE_U32 {
+                        let mat: str = trim_material_for_item(cat.entries[add_e.to_u64()].base_id)
+                        let pat: str = rx.recipes[ru].note.clone()
+                        if !mat.is_empty() && pat.contains(":") {
+                            trim_meta = ur_intern_snbt(mut rs, "{\"minecraft:trim\":{\"pattern\":\"$pat\",\"material\":\"$mat\"}}")
+                        }
+                    }
+                }
             }
-            ur_draw_out_slot(mut rs, cat, os, gx + 92i32, gy - 4i32, true, ri, mx, my)
+            ur_draw_out_slot_meta(mut rs, cat, os, gx + 92i32, gy - 4i32, true, ri, trim_meta, mx, my)
         }
         if !rx.recipes[ru].note.is_empty() {
-            draw_text(rx.recipes[ru].note, gx, gy + 22i32, 1.0f32, COL_INK_DARK_MUTED, false)
+            let nlbl: str = if kind == .SmithingTrim && rx.recipes[ru].note.contains(":") {
+                let (_, pp): (str, str) = split_id(rx.recipes[ru].note)
+                "${title_case_path(pp)} Trim"
+            } else { rx.recipes[ru].note.clone() }
+            draw_text(nlbl, gx, gy + 22i32, 1.0f32, COL_INK_DARK_MUTED, false)
         }
     } else if kind == .Anvil || kind == .Grinding {
         let gx: i32 = x0 + 10i32
@@ -621,7 +722,14 @@ priv fn ur_render_card(
     } else if kind == .WorldInteraction {
         let gx: i32 = x0 + 2i32
         let gy: i32 = cr.y + 8i32
-        if il > 0u64 { ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io], gx, gy, ri, cycle, false, mx, my) }
+        if il > 0u64 {
+            let wm: u32 = if rx.recipes[ru].id.starts_with("emi:/world/cauldron_washing/") {
+                let dyes: Vec<str> = dye_color_names()
+                let rgb: u32 = dye_color_rgb(dyes[cycle % dyes.len()])
+                ur_intern_snbt(mut rs, "{\"minecraft:dyed_color\":$rgb}")
+            } else { 0u32 }
+            ur_draw_in_slot_meta(mut rs, cat, rx, rx.in_pool[io], gx, gy, ri, cycle, false, wm, mx, my)
+        }
         draw_plus(gx + 21i32, gy + 3i32)
         let rx_pos: i32 = gx + 35i32
         for ii in 1u64..il {
@@ -646,7 +754,13 @@ priv fn ur_render_card(
         draw_flame(gx + 22i32, gy + 2i32, 1.0f32 - prog)
         let ticks: u32 = rx.recipes[ru].aux_u32
         let items_x1000: u32 = ticks * 5u32
-        draw_text("Smelts ${format_x1000(items_x1000)} items", gx + 40i32, gy + 5i32, 1.0f32, COL_INK_DARK, false)
+        let spd: i32 = rx.recipes[ru].aux_i32
+        let flbl: str = if spd > 0i32 && spd != 1000i32 {
+            "Smelts ${format_x1000(items_x1000)} (${format_x1000(spd.to_u32())}x)"
+        } else {
+            "Smelts ${format_x1000(items_x1000)} items"
+        }
+        draw_text(flbl, gx + 40i32, gy + 5i32, 1.0f32, COL_INK_DARK, false)
     } else if kind == .Composting {
         let gx: i32 = x0 + 4i32
         let gy: i32 = cr.y + 6i32
@@ -683,7 +797,7 @@ priv fn ur_render_card(
                 if rs.resolve_tag != 0u64 {
                     rs.hotspots.push(RsHotspot { rect: sr, kind: .ResolvePick { entry_idx: ei } })
                 } else {
-                    rs.hotspots.push(RsHotspot { rect: sr, kind: .Slot { entry_idx: ei, tag_hash: 0u64, fluid_mb: 0i64, recipe_idx: ri, is_output: false, rem_entry: NONE_U32, chance_bps: 10000u16, catalyst: false } })
+                    rs.hotspots.push(RsHotspot { rect: sr, kind: .Slot { entry_idx: ei, meta_override: 0u32, tag_hash: 0u64, fluid_mb: 0i64, recipe_idx: ri, is_output: false, rem_entry: NONE_U32, chance_bps: 10000u16, catalyst: false } })
                 }
             }
             if tpages > 1u32 {

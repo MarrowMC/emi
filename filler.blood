@@ -318,6 +318,33 @@ priv fn fl_emit_click(mut ops: Vec<QueuedMenuOp>, cid: i32, slot: i32, btn: i32,
     }
 }
 
+/// Finds the 0-based `StonecutterMenu` button index matching `(target_hash, target_count)`
+/// inside a packed `Ui.menu_selectable_recipes` buffer (`16` bytes LE per entry).
+/// Returns `(button_idx, already_selected)`, or `(-1, false)` when not present.
+@budget(max_heap_allocs: 0)
+pub fn find_selectable_recipe_button(raw: [u8], count: u64, target_hash: u64, target_count: u32) -> (i32, bool) {
+    if target_hash == 0u64 || count == 0u64 { return (-1i32, false) }
+    let fit: u64 = raw.len() / marrow.SELECTABLE_RECIPE_WIRE_BYTES
+    let n: u64 = if count < fit { count } else { fit }
+    let fb_idx: i32 = -1i32
+    let fb_sel: bool = false
+    for i in 0u64..n {
+        let off: u64 = i * marrow.SELECTABLE_RECIPE_WIRE_BYTES
+        let .Some(e) = marrow.decode_selectable_recipe(raw[off..(off + marrow.SELECTABLE_RECIPE_WIRE_BYTES)]) else { break }
+        if e.result_hash == target_hash {
+            let sel: bool = (e.flags & marrow.SELECTABLE_RECIPE_FLAG_SELECTED) != 0u32
+            if e.result_count == target_count {
+                return (i.to_i32(), sel)
+            }
+            if fb_idx < 0i32 {
+                fb_idx = i.to_i32()
+                fb_sel = sel
+            }
+        }
+    }
+    (fb_idx, fb_sel)
+}
+
 /// Plans an exact, item-conserving sequence of `MenuWrite.menu_click` ops to fill `recipe_idx`.
 /// Returns empty `Vec` if the recipe cannot be filled safely (or cursor is non-empty and cannot be stowed).
 pub fn filler_plan(

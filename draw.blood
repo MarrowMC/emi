@@ -20,6 +20,8 @@ pub struct PendingTooltip {
     pub active: bool
     /// Optional catalog `entry_idx` whose vanilla tooltip lines should be queried.
     pub entry_idx: u32
+    /// Optional client-interned `meta_id` override (e.g. dynamic smithing trim / dyed preview).
+    pub meta_override: u32
     /// Optional tag hash (adds `#ns:path` + member count).
     pub tag_hash: u64
     /// Optional fluid amount in mB (`> 0` displays formatted amount).
@@ -43,6 +45,7 @@ pub fn tooltip_empty() -> PendingTooltip {
     PendingTooltip {
         active: false
         entry_idx: NONE_U32
+        meta_override: 0u32
         tag_hash: 0u64
         fluid_mb: 0i64
         recipe_idx: NONE_U32
@@ -58,6 +61,7 @@ pub fn tooltip_empty() -> PendingTooltip {
 pub fn tooltip_clear(mut tip: PendingTooltip) {
     tip.active = false
     tip.entry_idx = NONE_U32
+    tip.meta_override = 0u32
     tip.tag_hash = 0u64
     tip.fluid_mb = 0i64
     tip.recipe_idx = NONE_U32
@@ -434,6 +438,26 @@ pub fn draw_entry_icon(
         }
         return
     }
+    let mid: u32 = cat.entries[u].meta_id
+    let key: u64 = if mid != 0u32 && mid != marrow.META_ID_INVALID {
+        pack_item_meta_key(cat.entries[u].base_hash, mid)
+    } else {
+        cat.entries[u].hash
+    }
+    draw_item_key_icon(key, cat.entries[u].glint, x, y, size, tint_rgba, exact_size)
+}
+
+/// Draws an item icon with an explicit `ItemView.key` (raw `xxh64` or packed `(base_hash, meta_id)`).
+pub fn draw_item_key_icon(
+    key: u64,
+    glint: bool,
+    x: i32,
+    y: i32,
+    size: i32,
+    tint_rgba: u32,
+    exact_size: bool,
+) needs { marrow.Ui } {
+    if key == 0u64 || size <= 0i32 { return }
     let iv: marrow.ItemView = marrow.ItemView {
         id: ""
         nbt_hash: 0u64
@@ -441,9 +465,9 @@ pub fn draw_entry_icon(
         max_damage: 0u32
         damage: 0u32
         cooldown01: 0.0f32
-        glint: cat.entries[u].glint
+        glint: glint
         is_fluid: false
-        key: cat.entries[u].hash
+        key: key
         count_i64: 1i64
     }
     let fl: u8 = marrow.UI_ITEM_FLAG_NO_DECORATIONS | marrow.UI_ITEM_FLAG_NO_POP
@@ -505,11 +529,17 @@ pub fn render_pending_tooltip(
     if tip.entry_idx != NONE_U32 && tip.entry_idx.to_u64() < cat.entries.len() {
         let u: u64 = tip.entry_idx.to_u64()
         let got_vanilla: bool = false
-        if cat.entries[u].kind == .Item && !cat.entries[u].is_subtype {
+        let use_meta: u32 = if tip.meta_override != 0u32 && tip.meta_override != marrow.META_ID_INVALID {
+            tip.meta_override
+        } else if cat.entries[u].meta_id != marrow.META_ID_INVALID {
+            cat.entries[u].meta_id
+        } else { 0u32 }
+        if cat.entries[u].kind == .Item && (!cat.entries[u].is_subtype || use_meta != 0u32) {
             if scratch.len() < 4096u64 { scratch = Vec.filled<u8>(4096u64, 0u8) }
-            let n: i64 = marrow.Ui.item_tooltip_lines(cat.entries[u].base_hash, 0u32, mut scratch.items.slice_mut(0u64, 4096u64))
+            let n: i64 = marrow.Ui.item_tooltip_lines(cat.entries[u].base_hash, use_meta, mut scratch.items.slice_mut(0u64, 4096u64))
             if n >= 4i64 {
-                let raw: [u8] = scratch.view_of()[0u64..n.to_u64()]
+                let rlen: u64 = if n.to_u64() < 4096u64 { n.to_u64() } else { 4096u64 }
+                let raw: [u8] = scratch.view_of()[0u64..rlen]
                 if marrow.decode_tooltip_lines_header(raw) is .Some((cnt, _)) {
                     let off: u64 = 4u64
                     for _ in 0u16..cnt {
@@ -638,6 +668,23 @@ pub fn draw_disabled_toast(vw: i32, bind_text: str) needs { marrow.Ui } {
     draw_dark_panel(r)
     draw_text("EMI is now hidden", r.x + 8i32, r.y + 6i32, 1.0f32, COL_WARN, true)
     draw_text("Press $bind_text to restore", r.x + 8i32, r.y + 16i32, 1.0f32, COL_INK_MUTED, true)
+    marrow.Ui.pop_layer()
+}
+
+/// Draws a crisp top-right status toast (e.g. after exporting a recipe screenshot PNG).
+pub fn draw_status_toast(vw: i32, title: str, detail: str, ok: bool) needs { marrow.Ui } {
+    let tw: i32 = marrow.Ui.measure_text(title, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW).to_i32()
+    let dw: i32 = marrow.Ui.measure_text(detail, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW).to_i32()
+    let max_t: i32 = if tw > dw { tw } else { dw }
+    let w: i32 = clamp_i32(max_t + 16i32, 160i32, clamp_i32(vw - 8i32, 160i32, 320i32))
+    let h: i32 = 30i32
+    let r: IRect = irect(vw - w - 4i32, 4i32, w, h)
+    marrow.Ui.push_layer(.Tooltip)
+    draw_dark_panel(r)
+    marrow.Ui.push_clip(marrow.rect((r.x + 6i32).to_f32(), (r.y + 4i32).to_f32(), (r.w - 12i32).to_f32(), (r.h - 8i32).to_f32()))
+    draw_text(title, r.x + 8i32, r.y + 6i32, 1.0f32, if ok { COL_OK } else { COL_DANGER }, true)
+    draw_text(detail, r.x + 8i32, r.y + 16i32, 1.0f32, COL_INK_MUTED, true)
+    marrow.Ui.pop_clip()
     marrow.Ui.pop_layer()
 }
 

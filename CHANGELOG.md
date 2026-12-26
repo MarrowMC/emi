@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-26 v0.0.3
+
+### Sidebars, Search & Inventory Integration
+
+#### Bug fixes
+
+- Restored the EMI sidebars, search bar, and `[EMI]` button over other mods' inventory screens (such as Farmer's Delight Cooking Pot, Tom's Simple Storage terminals, and Inmis backpacks) on Marrow `v0.3.11`, which reports screen ID `0` for screens of other mods.
+- Tom's Simple Storage Crafting Terminal is recognized by its owner and container ID on Marrow `v0.3.11`, so recipe filling keeps working there.
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights

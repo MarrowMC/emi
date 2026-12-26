@@ -838,6 +838,24 @@ test "foreign MarrowScreen gating hides EMI on Mod Menu/config screens and keeps
     assert is_foreign_container_marrow_screen(TS_SCREEN_CRAFTING_TERMINAL, .Some(msi_zero), 90u32, vw, vh)
     assert is_foreign_container_marrow_screen(TS_SCREEN_CRAFTING_TERMINAL, .None, 0u32, vw, vh)
 
+    // Marrow v0.3.11 reports ID 0 for screens of other mods: slotted containers stay, the rest stays hidden.
+    assert is_foreign_container_marrow_screen(0u32, .Some(msi_zero), 63u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(0u32, .Some(msi_zero), 0u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(0u32, .Some(msi_full), 4u32, vw, vh)
+    assert !is_foreign_container_marrow_screen(0u32, .Some(msi_vanilla), 45u32, vw, vh)
+    let mi_ts: marrow.MenuInfo = marrow.MenuInfo {
+        menu_type_hash: std.hash.xxh64("tomsstorage", 0u64),
+        container_id: marrow.marrow_screen_container_id(TS_SCREEN_CRAFTING_TERMINAL),
+        state_id: 0i32, slot_count: 90u32, player_slot_count: 36u32, data_count: 0u32, offer_count: 0u32,
+    }
+    assert foreign_handler_screen_id(0u32, .Some(mi_ts)) == TS_SCREEN_CRAFTING_TERMINAL
+    assert foreign_handler_screen_id(0x494Du32, .Some(mi_ts)) == 0x494Du32
+    assert foreign_handler_screen_id(0u32, .None) == 0u32
+    // Torchmaster uses the same number for a different screen.
+    let mi_tm: marrow.MenuInfo = mi_ts
+    mi_tm.menu_type_hash = std.hash.xxh64("torchmaster", 0u64)
+    assert foreign_handler_screen_id(0u32, .Some(mi_tm)) == 0u32
+
     // Panel padding expands slot bounds and clamps cleanly to the viewport.
     let pr: IRect = foreign_marrow_panel_rect(msi_zero, vw, vh)
     assert pr.x == 232i32 && pr.y == 82i32 && pr.w == 176i32 && pr.h == 166i32

@@ -529,10 +529,28 @@ priv fn lb_is_our_screen_id(id: u32) -> bool {
     id == SCREEN_ID_RECIPE.to_u32() || id == SCREEN_ID_BOM.to_u32() || id == SCREEN_ID_CONFIG.to_u32()
 }
 
+/// Returns the open screen's ID for picking a recipe-fill handler.
+///
+/// Since Marrow `v0.3.11`, `Ui.gui_screen_id()` returns `0` for a screen of another mod. Tom's Simple
+/// Storage Crafting Terminal is then recognized by its owner hash and virtual `container_id`.
+@budget(max_heap_allocs: 0)
+pub fn foreign_handler_screen_id(gui_id: u32, mi_opt: Option<marrow.MenuInfo>) -> u32 {
+    if gui_id != 0u32 { return gui_id }
+    if mi_opt is .Some(mi) {
+        if mi.menu_type_hash == std.hash.xxh64("tomsstorage", 0u64)
+            && mi.container_id == marrow.marrow_screen_container_id(TS_SCREEN_CRAFTING_TERMINAL)
+        {
+            return TS_SCREEN_CRAFTING_TERMINAL
+        }
+    }
+    0u32
+}
+
 /// Returns `true` when a foreign `MarrowScreen` is a real container/inventory surface that should
 /// display EMI's sidebars, `[EMI]` button, and search bar. Rejects EMI's own screens, zero-slot
 /// pause/menu/config screens (such as Mod Menu, Controlling, and BetterF3), empty slot bounds,
-/// and full-viewport screens.
+/// and full-viewport screens. `gui_id` is `0` for screens of other mods since Marrow `v0.3.11`, so the
+/// `MARROW_SCREEN` flag decides whether a screen with ID `0` is a mod screen.
 @budget(max_heap_allocs: 0)
 pub fn is_foreign_container_marrow_screen(
     gui_id: u32,
@@ -541,7 +559,7 @@ pub fn is_foreign_container_marrow_screen(
     vw: i32,
     vh: i32,
 ) -> bool {
-    if gui_id == 0u32 || lb_is_our_screen_id(gui_id) { return false }
+    if lb_is_our_screen_id(gui_id) { return false }
     if msi_opt is .Some(msi) {
         if (msi.flags & marrow.MENU_SCREEN_FLAG_MARROW_SCREEN) == 0u32 { return false }
         if slot_count == 0u32 {
@@ -992,7 +1010,8 @@ priv fn lb_sync_menu_and_player(mut st: ClientState) needs { marrow.Ui, marrow.W
             let (vwf, vhf): (f32, f32) = marrow.Ui.viewport()
             let vw: i32 = vwf.to_i32()
             let vh: i32 = vhf.to_i32()
-            let mi_slots: u32 = match marrow.Ui.menu_info() {
+            let mi_opt: Option<marrow.MenuInfo> = marrow.Ui.menu_info()
+            let mi_slots: u32 = match mi_opt {
                 .Some(mi) => mi.slot_count
                 .None => 0u32
             }
@@ -1001,7 +1020,7 @@ priv fn lb_sync_menu_and_player(mut st: ClientState) needs { marrow.Ui, marrow.W
                 st.foreign_marrow_open = true
                 st.menu_rect = foreign_marrow_panel_rect(msi, vw, vh)
                 st.menu_flags = msi.flags
-                st.handler_kind = classify_menu_handler("", msi.flags, true, gui_id)
+                st.handler_kind = classify_menu_handler("", msi.flags, true, foreign_handler_screen_id(gui_id, mi_opt))
             } else {
                 st.foreign_marrow_open = false
                 lb_clear_closed_surface(mut st, was_open, gui_open, gui_id)

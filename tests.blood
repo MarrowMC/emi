@@ -176,6 +176,65 @@ test "search query supports @mod, #tag, $tooltip, %alias, quotes, regex, -, |, p
     assert t_search_zero_alloc(cat, q1, e_birch)
 }
 
+test "search_compile keeps leading slash on unclosed regex and stops bare prefixes at delimiters" {
+    let (cat, _): (EmiCatalog, EmiRecipeIndex) = t_make_sample_catalog()
+    let cfg: EmiConfig = config_default()
+    let out: Vec<u32> = Vec.new<u32>()
+
+    // Unclosed `/oak` is invalid and keeps its leading `/` as a raw token (never matches `oak`).
+    let u1: CompiledSearch = search_compile("/oak")
+    assert !u1.valid
+    assert u1.terms.len() == 1u64
+    assert !u1.terms[0u64].is_regex
+    assert u1.terms[0u64].text == "/oak"
+    search_filter_index(cat, u1, cfg, mut out)
+    assert out.is_empty()
+
+    // Prefixed unclosed regex `@/farmersdelight` does not strip `/` and match `farmersdelight`.
+    let u2: CompiledSearch = search_compile("@/farmersdelight")
+    assert !u2.valid
+    assert u2.terms.len() == 1u64
+    assert u2.terms[0u64].field == .Mod
+    assert !u2.terms[0u64].is_regex
+    assert u2.terms[0u64].text == "/farmersdelight"
+    search_filter_index(cat, u2, cfg, mut out)
+    assert out.is_empty()
+
+    // Unclosed `/oak` stops at whitespace/operator delimiters so later tokens still parse.
+    let u3: CompiledSearch = search_compile("/oak | piston")
+    assert !u3.valid
+    assert u3.terms.len() == 2u64
+    assert u3.terms[0u64].text == "/oak" && !u3.terms[0u64].is_regex
+    assert u3.terms[1u64].text == "piston" && !u3.terms[1u64].is_regex
+    search_filter_index(cat, u3, cfg, mut out)
+    assert out.len() == 1u64
+    assert cat.entries[out[0u64].to_u64()].id == "minecraft:piston"
+
+    // Escaped trailing slash without a closing delimiter remains unclosed and raw.
+    let u4: CompiledSearch = search_compile("/oak\\/")
+    assert !u4.valid
+    assert u4.terms.len() == 1u64
+    assert !u4.terms[0u64].is_regex
+    assert u4.terms[0u64].text == "/oak\\/"
+
+    // Closed regex with escaped slash and empty `//` stay valid.
+    let c1: CompiledSearch = search_compile("/oak\\/log/")
+    assert c1.valid && c1.terms.len() == 1u64 && c1.terms[0u64].is_regex
+    let c2: CompiledSearch = search_compile("//")
+    assert c2.valid && c2.is_empty
+
+    // Bare prefixes terminate at `&`, `(`, and tab just like raw tokens.
+    let b1: CompiledSearch = search_compile("@&piston")
+    assert b1.valid && b1.terms.len() == 1u64
+    assert b1.terms[0u64].field == .Default && b1.terms[0u64].text == "piston"
+    let b2: CompiledSearch = search_compile("#(piston | cake)")
+    assert b2.valid && b2.terms.len() == 2u64
+    assert b2.terms[0u64].field == .Default && b2.terms[1u64].field == .Default
+    let b3: CompiledSearch = search_compile("@\tpiston")
+    assert b3.valid && b3.terms.len() == 1u64
+    assert b3.terms[0u64].field == .Default && b3.terms[0u64].text == "piston"
+}
+
 test "BoM solver handles batches, remainders, tag resolution, inventory subtraction, cycles, and zero-alloc layout" {
     let (cat, rx): (EmiCatalog, EmiRecipeIndex) = t_make_sample_catalog()
     let bom: BoMState = bom_state_new()

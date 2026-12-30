@@ -103,6 +103,11 @@ priv fn sr_push_span(mut spans: Vec<marrow.TextStyleSpan>, s: u64, e: u64, rgba:
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn sr_is_delim(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 || ch == 124u8 || ch == 38u8 || ch == 40u8 || ch == 41u8
+}
+
 /// Compiles `query` into a `CompiledSearch` with ReDoS-safe regexes and syntax-highlight spans.
 pub fn search_compile(query: str) -> CompiledSearch {
     let n: u64 = query.len()
@@ -173,7 +178,7 @@ pub fn search_compile(query: str) -> CompiledSearch {
                 i += 1u64
             }
         }
-        if i >= n || query.byte(i) == 32u8 || query.byte(i) == 124u8 || query.byte(i) == 41u8 {
+        if i >= n || sr_is_delim(query.byte(i)) {
             if i > body_start {
                 sr_push_span(mut spans, body_start, i, sr_field_color(field, false))
             }
@@ -184,7 +189,8 @@ pub fn search_compile(query: str) -> CompiledSearch {
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         let lead: u8 = query.byte(i)
         if lead == 47u8 {
-            // `/regex/`
+            // `/regex/` (matches upstream EmiSearch.TOKENS: requires a closing `/`; otherwise
+            // falls back to a raw token keeping the leading `/` so `/foo` never matches `foo`).
             let slash0: u64 = i
             i += 1u64
             let closed: bool = false
@@ -208,14 +214,22 @@ pub fn search_compile(query: str) -> CompiledSearch {
                     i += 1u64
                 }
             }
-            is_rx = closed && !buf.is_empty()
-            if !closed { valid = false }
-            let col: u32 = sr_field_color(field, true)
-            sr_push_span(mut spans, body_start, slash0 + 1u64, 0xCC37_37FFu32)
             if closed {
+                is_rx = !buf.is_empty()
+                let col: u32 = sr_field_color(field, true)
+                sr_push_span(mut spans, body_start, slash0 + 1u64, 0xCC37_37FFu32)
                 sr_push_span(mut spans, slash0 + 1u64, i - 1u64, col)
                 sr_push_span(mut spans, i - 1u64, i, 0xCC37_37FFu32)
             } else {
+                valid = false
+                is_rx = false
+                buf = std.bytes.Bytes.new()
+                i = slash0
+                while i < n && !sr_is_delim(query.byte(i)) {
+                    buf.push_byte(query.byte(i))
+                    i += 1u64
+                }
+                sr_push_span(mut spans, body_start, slash0 + 1u64, 0xCC37_37FFu32)
                 sr_push_span(mut spans, slash0 + 1u64, i, 0xFF55_55FFu32)
             }
         } else if lead == 34u8 {
@@ -238,7 +252,7 @@ pub fn search_compile(query: str) -> CompiledSearch {
         } else {
             while i < n {
                 let ch: u8 = query.byte(i)
-                if ch == 32u8 || ch == 9u8 || ch == 124u8 || ch == 38u8 || ch == 40u8 || ch == 41u8 {
+                if sr_is_delim(ch) {
                     break
                 }
                 buf.push_byte(ch)

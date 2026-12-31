@@ -796,7 +796,7 @@ priv fn lb_hydrate_catalog_and_recipes(mut st: ClientState) needs { marrow.Core,
     let mtag_hex: str = marrow.Core.cfg_get_str(CFG_MTAG_HEX, "")
     let mrc2_hex: str = marrow.Core.cfg_get_str(CFG_MRC2_HEX, "")
     let vsig: u64 = if vcat_hex.is_empty() { 0u64 } else { prim.id_hash_full(vcat_hex) }
-    let tsig: u64 = if mtag_hex.is_empty() { 0u64 } else { prim.id_hash_full(mtag_hex) }
+    let tsig: u64 = if mtag_hex.is_empty() { host_tag_revision() } else { prim.id_hash_full(mtag_hex) }
     let rsig: u64 = if mrc2_hex.is_empty() { 0u64 } else { prim.id_hash_full(mrc2_hex) }
     if vsig == 0u64 { return }
     let cr_probe: [u8; 1] = [0u8; 1]
@@ -887,7 +887,7 @@ priv fn lb_hydrate_catalog_and_recipes(mut st: ClientState) needs { marrow.Core,
         catalog_apply_creative_snapshot(mut st.cat, cr_snap.view_of(), mut st.scratch)
     } else { 0u32 }
 
-    // Load tags (names via `Data.tag_ids`, memberships via `MTAG` v1).
+    // Load tags (names via `Data.tag_ids`, memberships via `MTAG` v1 or `Data.tag_entries`).
     if tsig != st.cat.mtag_sig || !st.cat.tags_loaded {
         st.cat.tags.clear()
         st.cat.tag_by_hash = Map.new<u64, u32>()
@@ -909,6 +909,9 @@ priv fn lb_hydrate_catalog_and_recipes(mut st: ClientState) needs { marrow.Core,
             if decode_hex(mtag_hex) is .Some(mb) {
                 let _ = catalog_load_mtag(mut st.cat, mb.view_of())
             }
+        } else {
+            let mb: Vec<u8> = host_tag_table()
+            let _ = catalog_load_mtag(mut st.cat, mb.view_of())
         }
         st.cat.mtag_sig = tsig
     }

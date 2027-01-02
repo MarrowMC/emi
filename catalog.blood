@@ -220,6 +220,10 @@ pub struct EmiCatalog {
     pub live_ench_items: Map<u64, Vec<u32>>
     /// Number of subtype entries whose SNBT was interned on the client.
     pub interned_subtypes: u32
+    /// Verified `MLOC` v2 localization blob from `.clot` section 13 (empty when absent).
+    pub mloc2_blob: Vec<u8>
+    /// Active lowercase locale code used for `MLOC` v2 lookups (defaults to `"en_us"`).
+    pub locale: str
 }
 
 /// Creates an empty `EmiCatalog`.
@@ -264,7 +268,96 @@ pub fn catalog_new() -> EmiCatalog {
         live_props_count: 0u32
         live_ench_items: Map.new<u64, Vec<u32>>()
         interned_subtypes: 0u32
+        mloc2_blob: Vec.new<u8>()
+        locale: "en_us"
     }
+}
+
+/// Stores a verified `MLOC` v2 localization section on `c`. Returns `true` when accepted.
+pub fn catalog_set_mloc2(mut c: EmiCatalog, raw: [u8]) -> bool {
+    if raw.is_empty() || !datapack.verify_mloc2(raw) {
+        return false
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { copy.push(raw[i]) }
+    c.mloc2_blob = move copy
+    true
+}
+
+/// Looks up a translation key in `c.mloc2_blob` using `c.locale` (with `en_us` fallback).
+pub fn catalog_translate(c: EmiCatalog, key: str) -> Option<str> {
+    if key.is_empty() || c.mloc2_blob.is_empty() { return .None }
+    let loc: str = if c.locale.is_empty() { "en_us" } else { c.locale.clone() }
+    let .Some(vb) = datapack.mloc2_get(c.mloc2_blob.view_of(), loc, key) else { return .None }
+    let s: str = std.text.from_utf8_slice(vb) ?? ""
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cat_chemical_tint(hash: u64) -> u32 {
+    let r: u32 = 96u32 + ((hash & 0x7Fu64).to_u32())
+    let g: u32 = 96u32 + (((hash >> 8u64) & 0x7Fu64).to_u32())
+    let b: u32 = 96u32 + (((hash >> 16u64) & 0x7Fu64).to_u32())
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | 0xFFu32
+}
+
+/// Ensures a volumetric (`Fluid` or `Chemical`) entry exists for `hash`, optionally using a known `id`.
+/// Returns the existing or newly inserted `entry_idx` (or `NONE_U32` when `hash == 0`).
+pub fn catalog_ensure_volumetric(mut c: EmiCatalog, hash: u64, id_hint: str, kind: StackKind) -> u32 {
+    if hash == 0u64 || !stack_kind_is_volumetric(kind) { return NONE_U32 }
+    let existing: u32 = catalog_find(c, hash)
+    if existing != NONE_U32 { return existing }
+    if !id_hint.is_empty() {
+        let norm: str = normalize_id(id_hint)
+        if prim.id_hash_full(norm) == hash {
+            return catalog_upsert(mut c, norm, norm, "", "", kind, 1u16, 0u32, "", "", false, false)
+        }
+    }
+    let hex: str = format_hex_u64(hash)
+    let short_hex: str = hex[0u64..8u64].clone()
+    let (id, disp): (str, str) = if kind == .Chemical {
+        ("emi:chemical/$hex", "Chemical $short_hex")
+    } else {
+        ("emi:fluid/$hex", "Fluid $short_hex")
+    }
+    let nl: str = ascii_lower(disp)
+    let (_, path): (str, str) = split_id(id)
+    let pl: str = ascii_lower(path)
+    let ml: str = ascii_lower(catalog_mod_name(c, "emi"))
+    let ft: u32 = if kind == .Chemical { cat_chemical_tint(hash) } else { 0x3F76_E4FFu32 }
+    let idx: u32 = c.entries.len().to_u32()
+    c.entries.push(CatalogEntry {
+        hash: hash
+        base_hash: hash
+        id: id.clone()
+        base_id: id
+        ns: "emi"
+        name: move disp
+        name_lower: move nl
+        path_lower: move pl
+        mod_lower: move ml
+        tooltip_lower: ""
+        alias_lower: ""
+        tab_id: ""
+        snbt: ""
+        subtitle: ""
+        kind: kind
+        max_stack: 1u16
+        max_damage: 0u32
+        fluid_tint: ft
+        is_subtype: false
+        in_creative: true
+        tooltip_baked: true
+        data_hidden: false
+        user_hidden: false
+        tag_off: 0u32
+        tag_len: 0u16
+        glint: false
+        meta_id: 0u32
+        creative_rank: NONE_U32
+    })
+    c.by_hash.insert(hash, idx)
+    idx
 }
 
 /// Folds a 64-bit `xxh64` item hash to Marrow's 28-bit `ResourceKey` ID.
@@ -307,7 +400,7 @@ pub fn catalog_upsert(
     let nl: str = ascii_lower(disp)
     let pl: str = ascii_lower(path)
     let ml: str = ascii_lower(catalog_mod_name(c, ns))
-    let in_cr: bool = if kind == .Fluid { true }
+    let in_cr: bool = if stack_kind_is_volumetric(kind) { true }
         else if !tab_id.is_empty() { tab_id != "minecraft:op_blocks" }
         else { !is_vanilla_operator_item(base_id) }
     let ms: u16 = if max_stack == 0u16 { 64u16 } else { max_stack }
@@ -330,6 +423,8 @@ pub fn catalog_upsert(
     let tl: str = if subtitle.is_empty() { "" } else { ascii_lower(subtitle) }
     let ft: u32 = if kind == .Fluid {
         if base_id == "minecraft:water" { 0x3F76_E4FFu32 } else { 0xFFFF_FFFFu32 }
+    } else if kind == .Chemical {
+        cat_chemical_tint(bh)
     } else { 0xFFFF_FFFFu32 }
     c.entries.push(CatalogEntry {
         hash: h
@@ -352,7 +447,7 @@ pub fn catalog_upsert(
         fluid_tint: ft
         is_subtype: is_subtype
         in_creative: in_cr
-        tooltip_baked: is_subtype || kind == .Fluid
+        tooltip_baked: is_subtype || stack_kind_is_volumetric(kind)
         data_hidden: false
         user_hidden: false
         tag_off: 0u32
@@ -659,7 +754,7 @@ pub fn catalog_apply_creative_snapshot(
     if scratch.len() < 4096u64 { scratch = Vec.filled<u8>(4096u64, 0u8) }
     for i in 0u64..c.entries.len() {
         c.entries[i].creative_rank = NONE_U32
-        c.entries[i].in_creative = c.entries[i].kind == .Fluid
+        c.entries[i].in_creative = stack_kind_is_volumetric(c.entries[i].kind)
     }
     c.creative_order.clear()
     let op_h: u64 = prim.id_hash_full("minecraft:op_blocks")
@@ -1042,7 +1137,7 @@ pub fn catalog_rebuild_index(mut c: EmiCatalog, src: IndexSource, edit_mode: boo
             }
             // Append source fluids after creative-tab items.
             for ei in 0u64..en {
-                if c.entries[ei].kind != .Fluid { continue }
+                if !stack_kind_is_volumetric(c.entries[ei].kind) { continue }
                 let e32: u32 = ei.to_u32()
                 if emitted.contains(e32) || c.entries[ei].data_hidden { continue }
                 if c.entries[ei].user_hidden && !edit_mode { continue }
@@ -1061,7 +1156,7 @@ pub fn catalog_rebuild_index(mut c: EmiCatalog, src: IndexSource, edit_mode: boo
         } else {
             for pass in 0u32..3u32 {
                 for ei in 0u64..en {
-                    let is_fl: bool = c.entries[ei].kind == .Fluid
+                    let is_fl: bool = stack_kind_is_volumetric(c.entries[ei].kind)
                     let is_mc: bool = c.entries[ei].ns == "minecraft"
                     let want_pass: bool = if pass == 0u32 { !is_fl && is_mc }
                         else if pass == 1u32 { !is_fl && !is_mc }
@@ -1112,10 +1207,13 @@ pub fn catalog_rebuild_index(mut c: EmiCatalog, src: IndexSource, edit_mode: boo
 pub fn parse_emi_stack_spec(raw: str) -> str {
     if raw.starts_with("item:") { return raw[5u64..raw.len()].clone() }
     if raw.starts_with("fluid:") { return raw[6u64..raw.len()].clone() }
+    if raw.starts_with("chemical:") { return raw[9u64..raw.len()].clone() }
     if raw.starts_with("#item:") { return "#${raw[6u64..raw.len()]}" }
     if raw.starts_with("#fluid:") { return "#${raw[7u64..raw.len()]}" }
+    if raw.starts_with("#chemical:") { return "#${raw[10u64..raw.len()]}" }
     if raw.starts_with("tag:item:") { return "#${raw[9u64..raw.len()]}" }
     if raw.starts_with("tag:fluid:") { return "#${raw[10u64..raw.len()]}" }
+    if raw.starts_with("tag:chemical:") { return "#${raw[13u64..raw.len()]}" }
     raw.clone()
 }
 
@@ -1294,10 +1392,14 @@ pub struct EmiRecipeIndex {
     pub categories: Vec<EmiCategory>
     /// `cat_id_hash -> cat_idx`.
     pub cat_by_hash: Map<u64, u32>
+    /// Alias recipe type `xxh64` hash -> canonical `cat_idx`.
+    pub cat_alias_by_hash: Map<u64, u32>
     /// All active recipes.
     pub recipes: Vec<EmiRecipe>
     /// `recipe_id_hash -> recipe_idx`.
     pub by_id: Map<u64, u32>
+    /// Compact `MRC2` `recipe_id_hash -> recipe_idx` for stable deduplication and lookup.
+    pub by_mrcp_id_hash: Map<u64, u32>
     /// Pooled input `IngredientSlot`s.
     pub in_pool: Vec<IngredientSlot>
     /// Pooled output `OutputSlot`s.
@@ -1327,8 +1429,10 @@ pub fn recipe_index_new() -> EmiRecipeIndex {
     EmiRecipeIndex {
         categories: Vec.new<EmiCategory>()
         cat_by_hash: Map.new<u64, u32>()
+        cat_alias_by_hash: Map.new<u64, u32>()
         recipes: Vec.new<EmiRecipe>()
         by_id: Map.new<u64, u32>()
+        by_mrcp_id_hash: Map.new<u64, u32>()
         in_pool: Vec.new<IngredientSlot>()
         out_pool: Vec.new<OutputSlot>()
         atom_pool: Vec.new<u32>()
@@ -1370,24 +1474,136 @@ pub fn ridx_add_category(
     rx.categories.push(EmiCategory {
         id: id.clone()
         id_hash: h
+        title_key: ""
         title: title.clone()
         icon_entry: ic_e
         icon_hash: ic_h
         order: order
         sort: sort
+        layout: ""
+        energy_unit: "FE"
         workstations: Vec.new<u64>()
+        aliases: Vec.new<u64>()
         owner_slot: owner_slot
     })
     rx.cat_by_hash.insert(h, idx)
     idx
 }
 
+/// Resolves a category's display title: `MLOC2` `title_key`, then fallback `title`, then readable `id`.
+pub fn ridx_resolve_category_title(cat: EmiCatalog, id: str, title_key: str, title: str) -> str {
+    if !title_key.is_empty() {
+        if catalog_translate(cat, title_key) is .Some(tr) {
+            return tr
+        }
+    }
+    if !title.is_empty() {
+        return title.clone()
+    }
+    let (_, path): (str, str) = split_id(id)
+    title_case_path(path)
+}
+
+/// Registers or enriches a category from `MRCC` v1 or `marrow_recipe_category/*.json` metadata.
+/// Honors `assets/emi/category/properties/*.json` overrides and preserves existing workstations/aliases.
+pub fn ridx_upsert_category_meta(
+    mut rx: EmiRecipeIndex,
+    cat: EmiCatalog,
+    id: str,
+    title_key: str,
+    title: str,
+    icon_id: str,
+    icon_hash0: u64,
+    order0: i32,
+    layout: str,
+    energy_unit: str,
+    owner_slot: u32,
+) -> u32 {
+    let norm_id: str = normalize_id(id)
+    if norm_id.is_empty() { return NONE_U32 }
+    let h: u64 = prim.id_hash_full(norm_id)
+    let order: i32 = order0
+    let sort: CategorySort = .None
+    let has_sort_ov: bool = false
+    let ic_h: u64 = if !icon_id.is_empty() { prim.id_hash_full(normalize_id(icon_id)) } else { icon_hash0 }
+    if cat.cat_props.get_view(h) is .Some(ov) {
+        if ov.has_order { order = ov.order }
+        if ov.has_sort {
+            sort = ov.sort
+            has_sort_ov = true
+        }
+        if !ov.icon_id.is_empty() { ic_h = prim.id_hash_full(ov.icon_id) }
+    }
+    let disp: str = ridx_resolve_category_title(cat, norm_id, title_key, title)
+    let eu: str = normalize_energy_unit(energy_unit)
+    let ic_e: u32 = catalog_find(cat, ic_h)
+    if rx.cat_by_hash.lookup(h) is .Some(existing) {
+        let u: u64 = existing.to_u64()
+        if !title_key.is_empty() { rx.categories[u].title_key = title_key.clone() }
+        rx.categories[u].title = move disp
+        if ic_h != 0u64 {
+            rx.categories[u].icon_hash = ic_h
+            rx.categories[u].icon_entry = ic_e
+        }
+        rx.categories[u].order = order
+        if has_sort_ov { rx.categories[u].sort = sort }
+        if !layout.is_empty() { rx.categories[u].layout = layout.clone() }
+        if !energy_unit.trim().is_empty() || rx.categories[u].energy_unit.is_empty() {
+            rx.categories[u].energy_unit = move eu
+        }
+        return existing
+    }
+    let idx: u32 = rx.categories.len().to_u32()
+    rx.categories.push(EmiCategory {
+        id: norm_id
+        id_hash: h
+        title_key: title_key.clone()
+        title: move disp
+        icon_entry: ic_e
+        icon_hash: ic_h
+        order: order
+        sort: sort
+        layout: layout.clone()
+        energy_unit: move eu
+        workstations: Vec.new<u64>()
+        aliases: Vec.new<u64>()
+        owner_slot: owner_slot
+    })
+    rx.cat_by_hash.insert(h, idx)
+    idx
+}
+
+/// Finds a category index by canonical `type_hash` or registered alias hash.
+@budget(max_heap_allocs: 0)
+pub fn ridx_find_category(rx: EmiRecipeIndex, type_hash: u64) -> Option<u32> {
+    if type_hash == 0u64 { return .None }
+    if rx.cat_by_hash.lookup(type_hash) is .Some(ci) { return .Some(ci) }
+    rx.cat_alias_by_hash.lookup(type_hash)
+}
+
+/// Adds a workstation `xxh64` item/block hash to category `cat_idx` (ordered, deduplicated).
+pub fn ridx_add_workstation_hash(mut rx: EmiRecipeIndex, cat_idx: u32, ws_hash: u64) {
+    if cat_idx.to_u64() >= rx.categories.len() || ws_hash == 0u64 { return }
+    if !rx.categories[cat_idx.to_u64()].workstations.contains(ws_hash) {
+        rx.categories[cat_idx.to_u64()].workstations.push(ws_hash)
+    }
+}
+
 /// Adds a workstation item ID to category `cat_idx`.
 pub fn ridx_add_workstation(mut rx: EmiRecipeIndex, cat_idx: u32, item_id: str) {
-    if cat_idx.to_u64() >= rx.categories.len() || item_id.is_empty() { return }
-    let h: u64 = prim.id_hash_full(item_id)
-    if !rx.categories[cat_idx.to_u64()].workstations.contains(h) {
-        rx.categories[cat_idx.to_u64()].workstations.push(h)
+    if item_id.is_empty() { return }
+    ridx_add_workstation_hash(mut rx, cat_idx, prim.id_hash_full(normalize_id(item_id)))
+}
+
+/// Adds an alias recipe type `xxh64` hash routed into category `cat_idx` (deduplicated).
+pub fn ridx_add_category_alias_hash(mut rx: EmiRecipeIndex, cat_idx: u32, alias_hash: u64) {
+    let u: u64 = cat_idx.to_u64()
+    if u >= rx.categories.len() || alias_hash == 0u64 || alias_hash == rx.categories[u].id_hash { return }
+    if !rx.categories[u].aliases.contains(alias_hash) {
+        rx.categories[u].aliases.push(alias_hash)
+    }
+    if !rx.cat_by_hash.contains(alias_hash) {
+        rx.cat_alias_by_hash.insert(alias_hash, cat_idx)
     }
 }
 
@@ -1434,7 +1650,7 @@ pub fn ridx_register_vanilla_categories(mut rx: EmiRecipeIndex, cat: EmiCatalog)
 /// Pushes an `IngredientSlot` for a single entry into `rx.atom_pool`.
 pub fn ridx_make_single_ing(mut rx: EmiRecipeIndex, cat: EmiCatalog, entry_idx: u32, amount: i64, catalyst: bool, slot_idx: u8) -> IngredientSlot {
     if entry_idx == NONE_U32 {
-        return IngredientSlot { atom_off: 0u32, atom_len: 0u32, amount: 0i64, tag_hash: 0u64, remainder_entry: NONE_U32, chance_bps: 10000u16, catalyst: false, slot_idx: slot_idx }
+        return IngredientSlot { atom_off: 0u32, atom_len: 0u32, amount: 0i64, tag_hash: 0u64, remainder_entry: NONE_U32, chance_bps: 10000u16, catalyst: false, optional: false, slot_idx: slot_idx }
     }
     let off: u32 = rx.atom_pool.len().to_u32()
     rx.atom_pool.push(entry_idx)
@@ -1447,6 +1663,7 @@ pub fn ridx_make_single_ing(mut rx: EmiRecipeIndex, cat: EmiCatalog, entry_idx: 
         remainder_entry: rem
         chance_bps: if catalyst { 0u16 } else { 10000u16 }
         catalyst: catalyst
+        optional: false
         slot_idx: slot_idx
     }
 }
@@ -1454,7 +1671,7 @@ pub fn ridx_make_single_ing(mut rx: EmiRecipeIndex, cat: EmiCatalog, entry_idx: 
 /// Pushes an `IngredientSlot` for a list of alternative entries (optionally tagged).
 pub fn ridx_make_list_ing(mut rx: EmiRecipeIndex, cat: EmiCatalog, atoms: [u32], tag_hash: u64, amount: i64, catalyst: bool, slot_idx: u8) -> IngredientSlot {
     if atoms.is_empty() {
-        return IngredientSlot { atom_off: 0u32, atom_len: 0u32, amount: 0i64, tag_hash: 0u64, remainder_entry: NONE_U32, chance_bps: 10000u16, catalyst: false, slot_idx: slot_idx }
+        return IngredientSlot { atom_off: 0u32, atom_len: 0u32, amount: 0i64, tag_hash: 0u64, remainder_entry: NONE_U32, chance_bps: 10000u16, catalyst: false, optional: false, slot_idx: slot_idx }
     }
     let off: u32 = rx.atom_pool.len().to_u32()
     for i in 0u64..atoms.len() { rx.atom_pool.push(atoms[i]) }
@@ -1467,6 +1684,7 @@ pub fn ridx_make_list_ing(mut rx: EmiRecipeIndex, cat: EmiCatalog, atoms: [u32],
         remainder_entry: rem
         chance_bps: if catalyst { 0u16 } else { 10000u16 }
         catalyst: catalyst
+        optional: false
         slot_idx: slot_idx
     }
 }
@@ -1522,6 +1740,7 @@ pub fn ridx_push_recipe(
         id: id.clone()
         id_hash: rh
         mrcp_id: mrcp_id
+        mrcp_id_hash: 0u64
         cat_idx: cat_idx
         kind: kind
         width: w
@@ -1535,6 +1754,8 @@ pub fn ridx_push_recipe(
         aux_u32: aux_u32
         aux_i32: aux_i32
         tag_hash: tag_hash
+        energy_cost: 0i64
+        energy_per_tick: false
         note: note.clone()
         owner_slot: owner_slot
     })
@@ -1564,6 +1785,9 @@ pub fn ridx_finalize(mut rx: EmiRecipeIndex, cat: EmiCatalog) {
     let cn: u64 = rx.categories.len()
     for ci in 0u64..cn {
         rx.by_cat.push(Vec.new<u32>())
+        if rx.categories[ci].icon_hash == 0u64 && !rx.categories[ci].workstations.is_empty() {
+            rx.categories[ci].icon_hash = rx.categories[ci].workstations[0u64]
+        }
         if rx.categories[ci].icon_entry == NONE_U32 && rx.categories[ci].icon_hash != 0u64 {
             rx.categories[ci].icon_entry = catalog_find(cat, rx.categories[ci].icon_hash)
         }

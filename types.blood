@@ -277,6 +277,14 @@ pub enum StackKind {
     Item
     /// Registered source fluid (amount in millibuckets).
     Fluid
+    /// Registered chemical, gas, infuse type, pigment, or slurry (amount in millibuckets).
+    Chemical
+}
+
+/// Returns `true` when `kind` stores amounts in millibuckets (`Fluid` or `Chemical`).
+@budget(max_heap_allocs: 0)
+pub fn stack_kind_is_volumetric(kind: StackKind) -> bool {
+    kind == .Fluid || kind == .Chemical
 }
 
 /// Which of the 4 screen edges a sidebar occupies (or `None`).
@@ -722,6 +730,8 @@ pub struct EmiCategory {
     pub id: str
     /// `xxh64(id)`.
     pub id_hash: u64
+    /// Optional localization key (resolved via `MLOC2` before falling back to `title`).
+    pub title_key: str
     /// Display title (localized or formatted).
     pub title: str
     /// Icon stack index into `EmiCatalog.entries` (or `NONE_U32`).
@@ -732,8 +742,14 @@ pub struct EmiCategory {
     pub order: i32
     /// Recipe sort mode within this category.
     pub sort: CategorySort
-    /// Workstation stack hashes (e.g. `crafting_table`, `furnace`).
+    /// Optional viewer layout hint (for example `"processing"` or `"fluid_processing"`).
+    pub layout: str
+    /// Display-only energy unit label (defaults to `"FE"` when omitted, up to 32 bytes).
+    pub energy_unit: str
+    /// Workstation stack hashes (e.g. `crafting_table`, `furnace`), ordered and deduplicated.
     pub workstations: Vec<u64>
+    /// Alternate recipe type hashes routed into this category.
+    pub aliases: Vec<u64>
     /// Owning `caller_slot` for `emi.api.v1` categories (`NONE_U32` for built-in).
     pub owner_slot: u32
 }
@@ -745,7 +761,7 @@ pub struct IngredientSlot {
     pub atom_off: u32
     /// Number of alternative `entry_idx` values in `atom_pool` (`0` = empty cell).
     pub atom_len: u32
-    /// Required amount (items, or mB for fluids).
+    /// Required amount (items, or verbatim mB for fluids and chemicals).
     pub amount: i64
     /// Tag hash when this slot represents a named tag (`0` otherwise).
     pub tag_hash: u64
@@ -755,6 +771,8 @@ pub struct IngredientSlot {
     pub chance_bps: u16
     /// `true` when this slot is a non-consumed catalyst (e.g. tool, water source).
     pub catalyst: bool
+    /// `true` when this slot is optional (`MRCP_SLOT_FLAG_OPTIONAL` or `"optional": true`).
+    pub optional: bool
     /// Grid/layout slot index (`0..8` for crafting, `0` = left / `1` = right for world interaction).
     pub slot_idx: u8
 }
@@ -778,6 +796,8 @@ pub struct EmiRecipe {
     pub id_hash: u64
     /// Optional `MRC2` `u32` recipe ID for `marrow:recipe_transfer` (`0` when absent).
     pub mrcp_id: u32
+    /// Optional 64-bit `recipe_id_hash` from compact `MRC2` (`0` when absent).
+    pub mrcp_id_hash: u64
     /// Index into `EmiRecipeIndex.categories`.
     pub cat_idx: u32
     /// Layout/behavior kind.
@@ -804,6 +824,10 @@ pub struct EmiRecipe {
     pub aux_i32: i32
     /// Optional tag hash (for `Tag` recipes) or extra identifier hash.
     pub tag_hash: u64
+    /// Energy cost for custom processing recipes (`0` when unset).
+    pub energy_cost: i64
+    /// `true` when `energy_cost` is per tick rather than total energy.
+    pub energy_per_tick: bool
     /// Optional label/info text (for `Info` recipes, `SmithingTrim` pattern, or custom note).
     pub note: str
     /// Owning `caller_slot` for `emi.api.v1` recipes (`NONE_U32` for built-in).
@@ -1123,6 +1147,56 @@ pub fn format_fluid_amount(mb: i64, unit: FluidUnit) -> str {
         .Millibuckets => "${mb} mB"
         .Droplets => "${mb * DROPLETS_PER_MB} d"
     }
+}
+
+/// Formats a chemical amount verbatim in millibuckets.
+pub fn format_chemical_amount(mb: i64) -> str {
+    "${mb} mB"
+}
+
+/// Normalizes a display-only category energy unit (up to 32 UTF-8 bytes, defaulting to `"FE"`).
+pub fn normalize_energy_unit(raw: str) -> str {
+    let t: str = raw.trim()
+    if t.is_empty() { return "FE" }
+    if t.len() <= 32u64 { return t }
+    let end: u64 = 32u64
+    while end > 0u64 && (t.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { "FE" } else { t[0u64..end].clone() }
+}
+
+/// Formats an energy badge label (`"<N> <unit>/t"` when `per_tick`, else `"<N> <unit>"`).
+/// Returns `""` when `energy_cost <= 0`. Defaults empty `unit` to `"FE"`.
+pub fn format_energy_badge(energy_cost: i64, per_tick: bool, unit: str) -> str {
+    if energy_cost <= 0i64 { return "" }
+    let u: str = normalize_energy_unit(unit)
+    if per_tick { "${energy_cost} ${u}/t" } else { "${energy_cost} ${u}" }
+}
+
+/// Formats a probability in basis points (`0..=10000`) as a compact percentage string.
+pub fn format_chance_bps(bps: u16) -> str {
+    let v: u32 = if bps > 10000u16 { 10000u32 } else { bps.to_u32() }
+    let pct: u32 = v / 100u32
+    let rem: u32 = v % 100u32
+    if rem == 0u32 { return "$pct%" }
+    if rem % 10u32 == 0u32 { return "$pct.${rem / 10u32}%" }
+    if rem < 10u32 { return "$pct.0$rem%" }
+    "$pct.$rem%"
+}
+
+/// Formats a `u64` as 16 lowercase hexadecimal ASCII digits.
+pub fn format_hex_u64(v: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let nib: u8 = ((v >> shift) & 0xFu64).to_u8()
+        let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.to_str() ?? ""
 }
 
 /// Formats a Roman numeral for enchantment levels `1..=10`.

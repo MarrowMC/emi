@@ -1,0 +1,451 @@
+namespace emi
+
+priv fn mt_make_catalog() -> EmiCatalog {
+    let cat: EmiCatalog = catalog_new()
+    let _ = catalog_upsert(mut cat, "minecraft:crafting_table", "minecraft:crafting_table", "Crafting Table", "", .Item, 64u16, 0u32, "", "", false, false)
+    let e_iron: u32 = catalog_upsert(mut cat, "minecraft:iron_ingot", "minecraft:iron_ingot", "Iron Ingot", "", .Item, 64u16, 0u32, "", "", false, false)
+    let e_copper: u32 = catalog_upsert(mut cat, "minecraft:copper_ingot", "minecraft:copper_ingot", "Copper Ingot", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:raw_iron", "minecraft:raw_iron", "Raw Iron", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:redstone", "minecraft:redstone", "Redstone Dust", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:bowl", "minecraft:bowl", "Bowl", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:bucket", "minecraft:bucket", "Bucket", "", .Item, 16u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:water_bucket", "minecraft:water_bucket", "Water Bucket", "", .Item, 1u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:crusher", "demo:crusher", "Crusher", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:crusher_mk2", "demo:crusher_mk2", "Crusher Mk2", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:infuser", "demo:infuser", "Infuser", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:iron_dust", "demo:iron_dust", "Iron Dust", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:slag", "demo:slag", "Slag", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:alloy", "demo:alloy", "Alloy", "", .Item, 64u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:lens", "demo:lens", "Catalyst Lens", "", .Item, 1u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:knife", "demo:knife", "Knife", "", .Item, 1u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "demo:stew", "demo:stew", "Stew", "", .Item, 16u16, 0u32, "", "", false, false)
+    let _ = catalog_upsert(mut cat, "minecraft:water", "minecraft:water", "Water", "", .Fluid, 1u16, 0u32, "", "", false, false)
+    let ti: u32 = catalog_ensure_tag(mut cat, "c:ingots/metal", marrow.TAG_KIND_ITEM)
+    cat.tags[ti.to_u64()].members.push(e_iron)
+    cat.tags[ti.to_u64()].members.push(e_copper)
+    cat
+}
+
+priv fn mt_pos_in_order(rx: EmiRecipeIndex, cat_id: str) -> u64 {
+    let ci: u32 = rx.cat_by_hash.lookup(prim.id_hash_full(cat_id)) ?? NONE_U32
+    assert ci != NONE_U32
+    for i in 0u64..rx.cat_order.len() {
+        if rx.cat_order[i] == ci { return i }
+    }
+    0xFFFF_FFFFu64
+}
+
+test "MRCC v1 categories, MLOC2 title_key, workstations, aliases, layout, and signed sort_order" {
+    let cat: EmiCatalog = mt_make_catalog()
+    let lc: datapack.LocaleCompiler = datapack.LocaleCompiler.new()
+    datapack.LocaleCompiler.add_entry(mut lc, "en_us", "category.demo.crushing", "Ore Crushing")
+    let mloc: Vec<u8> = datapack.LocaleCompiler.finish(move lc)
+    assert catalog_set_mloc2(mut cat, mloc.view_of())
+
+    let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+    let warns: Vec<str> = Vec.new<str>()
+
+    // 1. Negative sort_order, translated title_key, ordered workstations, alias, custom energy_unit.
+    let c_crush: datapack.RecipeCategoryDef = datapack.RecipeCategoryDef.new("demo:crushing", "category.demo.crushing")
+    c_crush.title = "Fallback Crushing"
+    c_crush.icon = "demo:crusher"
+    c_crush.layout = "processing"
+    c_crush.energy_unit = "J"
+    c_crush.sort_order = -250i32
+    c_crush.workstations.push(prim.id_hash_full("demo:crusher"))
+    c_crush.workstations.push(prim.id_hash_full("demo:crusher_mk2"))
+    c_crush.workstations.push(prim.id_hash_full("demo:crusher")) // duplicate ignored
+    c_crush.aliases.push(prim.id_hash_full("demo:legacy_crushing"))
+    assert datapack.RecipeCompiler.add_category(mut rc, c_crush)
+
+    // 2. Zero sort_order, untranslated title_key -> falls back to `title`, empty energy_unit -> "FE".
+    let c_inf: datapack.RecipeCategoryDef = datapack.RecipeCategoryDef.new("demo:infusing", "category.demo.missing")
+    c_inf.title = "Chemical Infusing"
+    c_inf.icon = "demo:infuser"
+    c_inf.layout = "fluid_processing"
+    c_inf.energy_unit = ""
+    c_inf.sort_order = 0i32
+    c_inf.workstations.push(prim.id_hash_full("demo:infuser"))
+    assert datapack.RecipeCompiler.add_category(mut rc, c_inf)
+
+    // 3. Positive sort_order, untranslated title_key and empty title -> readable id.
+    let c_late: datapack.RecipeCategoryDef = datapack.RecipeCategoryDef.new("demo:arc_refining", "category.demo.arc_refining")
+    c_late.sort_order = 120i32
+    c_late.energy_unit = "EU"
+    assert datapack.RecipeCompiler.add_category(mut rc, c_late)
+
+    // Recipe routed via alias into `demo:crushing`, per-tick energy.
+    let r1: [u8] = "{\"type\":\"demo:legacy_crushing\",\"duration_ticks\":80,\"energy_per_tick\":40,\"inputs\":[{\"item\":\"minecraft:raw_iron\",\"count\":1}],\"outputs\":[{\"item\":\"demo:iron_dust\",\"count\":2},{\"item\":\"demo:slag\",\"count\":1,\"chance\":0.25}]}"
+    assert datapack.RecipeCompiler.add_json(mut rc, "demo:crush_raw_iron", r1, [], [], mut warns)
+
+    // Recipe in `demo:infusing` with total energy, fluid (mB), chemical (mB), tag, catalyst, optional, alternatives.
+    let r2: [u8] = "{\"type\":\"demo:infusing\",\"duration_ticks\":100,\"energy\":2500,\"inputs\":[{\"tag\":\"c:ingots/metal\",\"count\":2},{\"fluid\":\"minecraft:water\",\"amount\":250},{\"chemical\":\"demo:oxygen\",\"amount\":500},{\"item\":\"demo:lens\",\"catalyst\":true},{\"item\":\"minecraft:redstone\",\"count\":1,\"optional\":true}],\"outputs\":[{\"item\":\"demo:alloy\",\"count\":1},{\"chemical\":\"demo:hydrogen\",\"amount\":1000,\"chance_bps\":5000}]}"
+    assert datapack.RecipeCompiler.add_json(mut rc, "demo:infuse_alloy", r2, [], [], mut warns)
+
+    // Recipe in `demo:arc_refining`.
+    let r3: [u8] = "{\"type\":\"demo:arc_refining\",\"duration_ticks\":40,\"energy\":800,\"inputs\":[{\"item\":\"demo:iron_dust\"}],\"outputs\":[{\"item\":\"minecraft:iron_ingot\"}]}"
+    assert datapack.RecipeCompiler.add_json(mut rc, "demo:refine_iron", r3, [], [], mut warns)
+
+    let blob: Vec<u8> = datapack.RecipeCompiler.finish(move rc)
+    let rx: EmiRecipeIndex = recipe_index_new()
+    ridx_register_vanilla_categories(mut rx, cat)
+    let added: u32 = ridx_load_mrcp(mut rx, mut cat, blob.view_of(), "clot", true)
+    assert added == 3u32
+    // Re-loading the same blob deduplicates via `recipe_id_hash`.
+    assert ridx_load_mrcp(mut rx, mut cat, blob.view_of(), "clot2", true) == 0u32
+    ridx_finalize(mut rx, cat)
+
+    // Must NOT collapse into `emi:processing`.
+    assert !rx.cat_by_hash.contains(prim.id_hash_full("emi:processing"))
+
+    // Verify `demo:crushing` metadata.
+    let ci_crush: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("demo:crushing")) ?? NONE_U32
+    assert ci_crush != NONE_U32
+    let cc: u64 = ci_crush.to_u64()
+    assert rx.categories[cc].title_key == "category.demo.crushing"
+    assert rx.categories[cc].title == "Ore Crushing"
+    assert rx.categories[cc].icon_hash == prim.id_hash_full("demo:crusher")
+    assert rx.categories[cc].icon_entry == catalog_find(cat, prim.id_hash_full("demo:crusher"))
+    assert rx.categories[cc].layout == "processing"
+    assert rx.categories[cc].energy_unit == "J"
+    assert rx.categories[cc].order == -250i32
+    assert rx.categories[cc].workstations.len() == 2u64
+    assert rx.categories[cc].workstations[0u64] == prim.id_hash_full("demo:crusher")
+    assert rx.categories[cc].workstations[1u64] == prim.id_hash_full("demo:crusher_mk2")
+    assert ridx_find_category(rx, prim.id_hash_full("demo:legacy_crushing")) == .Some(ci_crush)
+
+    // Verify `demo:infusing` fallback title and default `"FE"` energy unit.
+    let ci_inf: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("demo:infusing")) ?? NONE_U32
+    assert ci_inf != NONE_U32
+    assert rx.categories[ci_inf.to_u64()].title == "Chemical Infusing"
+    assert rx.categories[ci_inf.to_u64()].layout == "fluid_processing"
+    assert rx.categories[ci_inf.to_u64()].energy_unit == "FE"
+    assert rx.categories[ci_inf.to_u64()].order == 0i32
+
+    // Verify `demo:arc_refining` readable ID fallback.
+    let ci_late: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("demo:arc_refining")) ?? NONE_U32
+    assert ci_late != NONE_U32
+    assert rx.categories[ci_late.to_u64()].title == "Arc Refining"
+    assert rx.categories[ci_late.to_u64()].energy_unit == "EU"
+    assert rx.categories[ci_late.to_u64()].order == 120i32
+
+    // Signed sort_order: -250 < 0 < 120.
+    let p_crush: u64 = mt_pos_in_order(rx, "demo:crushing")
+    let p_inf: u64 = mt_pos_in_order(rx, "demo:infusing")
+    let p_late: u64 = mt_pos_in_order(rx, "demo:arc_refining")
+    assert p_crush < p_inf
+    assert p_inf < p_late
+
+    // Verify alias-routed recipe, per-tick energy, and `recipe_id_hash`.
+    let h_r1: u64 = prim.id_hash_full("demo:crush_raw_iron")
+    let ri1: u32 = rx.by_mrcp_id_hash.lookup(h_r1) ?? NONE_U32
+    assert ri1 != NONE_U32
+    assert rx.recipes[ri1.to_u64()].cat_idx == ci_crush
+    assert rx.recipes[ri1.to_u64()].mrcp_id_hash == h_r1
+    assert rx.recipes[ri1.to_u64()].aux_u32 == 80u32
+    assert rx.recipes[ri1.to_u64()].energy_cost == 40i64
+    assert rx.recipes[ri1.to_u64()].energy_per_tick
+    assert format_energy_badge(rx.recipes[ri1.to_u64()].energy_cost, rx.recipes[ri1.to_u64()].energy_per_tick, rx.categories[cc].energy_unit) == "40 J/t"
+    let o1_off: u64 = rx.recipes[ri1.to_u64()].out_off.to_u64()
+    assert rx.recipes[ri1.to_u64()].out_len == 2u16
+    assert rx.out_pool[o1_off].chance_bps == 10000u16
+    assert rx.out_pool[o1_off + 1u64].chance_bps == 2500u16
+
+    // Verify typed `Fluid` (2), `Chemical` (4), `Tag` (1), `catalyst`, `optional`, and verbatim `mB`.
+    let h_r2: u64 = prim.id_hash_full("demo:infuse_alloy")
+    let ri2: u32 = rx.by_mrcp_id_hash.lookup(h_r2) ?? NONE_U32
+    assert ri2 != NONE_U32
+    assert rx.recipes[ri2.to_u64()].cat_idx == ci_inf
+    assert rx.recipes[ri2.to_u64()].energy_cost == 2500i64
+    assert !rx.recipes[ri2.to_u64()].energy_per_tick
+    assert format_energy_badge(2500i64, false, rx.categories[ci_inf.to_u64()].energy_unit) == "2500 FE"
+    let i2_off: u64 = rx.recipes[ri2.to_u64()].in_off.to_u64()
+    let i2_len: u64 = rx.recipes[ri2.to_u64()].in_len.to_u64()
+    assert i2_len == 5u64
+    let saw_tag: bool = false
+    let saw_fluid: bool = false
+    let saw_chem: bool = false
+    let saw_cat: bool = false
+    let saw_opt: bool = false
+    for k in 0u64..i2_len {
+        let sl: IngredientSlot = rx.in_pool[i2_off + k]
+        let ei: u32 = rx.atom_pool[sl.atom_off.to_u64()]
+        if sl.tag_hash == prim.id_hash_full("c:ingots/metal") {
+            assert sl.atom_len == 2u32
+            assert sl.amount == 2i64
+            saw_tag = true
+        } else if cat.entries[ei.to_u64()].kind == .Fluid {
+            assert sl.amount == 250i64 // verbatim mB, not * 81
+            saw_fluid = true
+        } else if cat.entries[ei.to_u64()].kind == .Chemical {
+            assert cat.entries[ei.to_u64()].id == "demo:oxygen"
+            assert sl.amount == 500i64 // verbatim mB, not * 81
+            saw_chem = true
+        } else if sl.catalyst {
+            assert cat.entries[ei.to_u64()].id == "demo:lens"
+            assert sl.chance_bps == 0u16
+            saw_cat = true
+        } else if sl.optional {
+            assert cat.entries[ei.to_u64()].id == "minecraft:redstone"
+            saw_opt = true
+        }
+    }
+    assert saw_tag && saw_fluid && saw_chem && saw_cat && saw_opt
+
+    // Chemical output auto-seeded with verbatim mB and chance_q16 -> 5000 bps.
+    let o2_off: u64 = rx.recipes[ri2.to_u64()].out_off.to_u64()
+    assert rx.recipes[ri2.to_u64()].out_len == 2u16
+    let chem_out: OutputSlot = rx.out_pool[o2_off + 1u64]
+    assert cat.entries[chem_out.entry_idx.to_u64()].kind == .Chemical
+    assert cat.entries[chem_out.entry_idx.to_u64()].id == "demo:hydrogen"
+    assert chem_out.amount == 1000i64
+    assert chem_out.chance_bps == 5000u16
+
+    // Opening `RecipeScreen` by alias hash and rendering under `SimHost` records hotspots cleanly.
+    let rs: RecipeScreenState = recipe_screen_new()
+    assert recipe_screen_open(mut rs, cat, rx, NavEntry { kind: .Category, target_hash: prim.id_hash_full("demo:legacy_crushing"), resolve_key: 0u64, tab: 0u32, page: 0u32 })
+    assert rs.tabs.len() == 1u64 && rs.tabs[0u64].cat_idx == ci_crush
+
+    assert recipe_screen_open(mut rs, cat, rx, NavEntry { kind: .Category, target_hash: prim.id_hash_full("demo:infusing"), resolve_key: 0u64, tab: 0u32, page: 0u32 })
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    marrow.sim_record_draws(sim, false)
+    let cfg: EmiConfig = config_default()
+    let bom: BoMState = bom_state_new()
+    let scratch: Vec<u8> = Vec.new<u8>()
+    provide { marrow.SimHost(sim) } {
+        render_recipe_screen(mut rs, cfg, cat, rx, bom, .None, [], 480i32, 270i32, 0i32, 0i32, 500u64, false)
+        let hs_opt: bool = false
+        let hs_cat: bool = false
+        let hs_chem_mb: bool = false
+        let hs_ws: bool = false
+        for hi in 0u64..rs.hotspots.len() {
+            match rs.hotspots[hi].kind {
+                .Slot { entry_idx, meta_override: _, tag_hash: _, fluid_mb, recipe_idx: _, is_output, rem_entry: _, chance_bps, catalyst, optional } => {
+                    if optional { hs_opt = true }
+                    if catalyst { hs_cat = true }
+                    if is_output && cat.entries[entry_idx.to_u64()].kind == .Chemical && fluid_mb == 1000i64 && chance_bps == 5000u16 {
+                        hs_chem_mb = true
+                    }
+                }
+                .Workstation { cat_idx, entry_idx: _ } => {
+                    if cat_idx == ci_inf { hs_ws = true }
+                }
+                _ => {}
+            }
+        }
+        assert hs_opt && hs_cat && hs_chem_mb && hs_ws
+        let tip: PendingTooltip = tooltip_empty()
+        tooltip_set_stack(mut tip, chem_out.entry_idx, 0u64, 1000i64, ri2, true)
+        tip.chance_bps = 5000u16
+        tip.optional = true
+        render_pending_tooltip(tip, cat, rx, cfg, 100i32, 100i32, 480i32, 270i32, mut scratch)
+    }
+    marrow.sim_close(move sim)
+}
+
+test "MRC2 typed alternatives and chance_q16 edge cases" {
+    let cat: EmiCatalog = mt_make_catalog()
+    let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+    let warns: Vec<str> = Vec.new<str>()
+    let r: [u8] = "{\"type\":\"demo:sorting\",\"inputs\":[{\"alternatives\":[{\"item\":\"minecraft:iron_ingot\"},{\"item\":\"minecraft:copper_ingot\"}],\"count\":1}],\"outputs\":[{\"item\":\"demo:iron_dust\",\"count\":1,\"chance_bps\":25},{\"item\":\"demo:slag\",\"count\":1,\"chance_bps\":0}]}"
+    assert datapack.RecipeCompiler.add_json(mut rc, "demo:sort_metal", r, [], [], mut warns)
+    let blob: Vec<u8> = datapack.RecipeCompiler.finish(move rc)
+    let rx: EmiRecipeIndex = recipe_index_new()
+    assert ridx_load_mrcp(mut rx, mut cat, blob.view_of(), "clot", true) == 1u32
+    let ri: u32 = rx.by_mrcp_id_hash.lookup(prim.id_hash_full("demo:sort_metal")) ?? NONE_U32
+    assert ri != NONE_U32
+    let sl: IngredientSlot = rx.in_pool[rx.recipes[ri.to_u64()].in_off.to_u64()]
+    assert sl.atom_len == 2u32
+    let oo: u64 = rx.recipes[ri.to_u64()].out_off.to_u64()
+    assert rx.out_pool[oo].chance_bps == 25u16
+    assert rx.out_pool[oo + 1u64].chance_bps == 0u16
+    assert format_chance_bps(25u16) == "0.25%"
+    assert format_chance_bps(5u16) == "0.05%"
+    assert format_chance_bps(1250u16) == "12.5%"
+    assert format_chance_bps(5000u16) == "50%"
+    assert format_chance_bps(0u16) == "0%"
+    assert format_chemical_amount(750i64) == "750 mB"
+    assert normalize_energy_unit("") == "FE"
+    assert normalize_energy_unit("   ") == "FE"
+    assert normalize_energy_unit("012345678901234567890123456789012345").len() == 32u64
+}
+
+test "Legacy no-MRCC compact and signed MRCP blobs do not collapse distinct custom categories" {
+    let cat: EmiCatalog = mt_make_catalog()
+
+    // 1. Compact MRC2 without MRCC: derives category from payload `"type"`.
+    let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+    let warns: Vec<str> = Vec.new<str>()
+    let ra: [u8] = "{\"type\":\"demo:mill_a\",\"inputs\":[{\"item\":\"minecraft:raw_iron\"}],\"outputs\":[{\"item\":\"demo:iron_dust\"}]}"
+    let rb: [u8] = "{\"type\":\"demo:mill_b\",\"inputs\":[{\"item\":\"minecraft:iron_ingot\"}],\"outputs\":[{\"item\":\"demo:slag\"}]}"
+    assert datapack.RecipeCompiler.add_json(mut rc, "demo:a1", ra, [], [], mut warns)
+    assert datapack.RecipeCompiler.add_json(mut rc, "demo:b1", rb, [], [], mut warns)
+    let cblob: Vec<u8> = datapack.RecipeCompiler.finish(move rc)
+
+    let rx: EmiRecipeIndex = recipe_index_new()
+    assert ridx_load_mrcp(mut rx, mut cat, cblob.view_of(), "clot", true) == 2u32
+    assert rx.cat_by_hash.contains(prim.id_hash_full("demo:mill_a"))
+    assert rx.cat_by_hash.contains(prim.id_hash_full("demo:mill_b"))
+    assert !rx.cat_by_hash.contains(prim.id_hash_full("emi:processing"))
+
+    // 2. Signed MRCP (no MRCC, no JSON payload): distinct cat_hash stays separate; cat_hash == 0 -> emi:processing.
+    let mb: craft.MrcpBuilder = craft.MrcpBuilder.new()
+    let h_raw: u64 = prim.id_hash_full("minecraft:raw_iron")
+    let h_wb: u64 = prim.id_hash_full("minecraft:water_bucket")
+    let h_bk: u64 = prim.id_hash_full("minecraft:bucket")
+    let h_dust: u64 = prim.id_hash_full("demo:iron_dust")
+    let h_lens: u64 = prim.id_hash_full("demo:lens")
+    let ch1: u64 = prim.id_hash_full("legacy:alpha")
+    let ch2: u64 = prim.id_hash_full("legacy:beta")
+    let _ = craft.MrcpBuilder.add_recipe_raw(
+        mut mb, 10u32, craft.MRCP_TYPE_CUSTOM, craft.MRCP_MACHINE_PROCESSING, 60u32, 1200i64, 0i16, 500u32, ch1,
+        [
+            craft.MrcpIngredient { key_or_tag: h_wb, count: 1i64, is_tag: false, match_meta: false, reusable: false, slot_idx: 0u8, remaining_item: h_bk },
+            craft.MrcpIngredient { key_or_tag: h_lens, count: 1i64, is_tag: false, match_meta: false, reusable: true, slot_idx: 1u8, remaining_item: 0u64 },
+        ],
+        [craft.Output { key: h_dust, count: 3i64, chance_bps: 7500u16 }],
+        "legacy:r_alpha",
+    )
+    let _ = craft.MrcpBuilder.add_recipe_raw(
+        mut mb, 11u32, craft.MRCP_TYPE_PROCESSING, craft.MRCP_MACHINE_PROCESSING, 20u32, 0i64, 0i16, 0u32, ch2,
+        [craft.MrcpIngredient { key_or_tag: h_raw, count: 1i64, is_tag: false, match_meta: false, reusable: false, slot_idx: 0u8, remaining_item: 0u64 }],
+        [craft.Output.guaranteed(h_dust, 1i64)],
+        "legacy:r_beta",
+    )
+    let _ = craft.MrcpBuilder.add_recipe_raw(
+        mut mb, 12u32, craft.MRCP_TYPE_PROCESSING, craft.MRCP_MACHINE_PROCESSING, 10u32, 0i64, 0i16, 0u32, 0u64,
+        [craft.MrcpIngredient { key_or_tag: h_raw, count: 1i64, is_tag: false, match_meta: false, reusable: false, slot_idx: 0u8, remaining_item: 0u64 }],
+        [craft.Output.guaranteed(h_dust, 2i64)],
+        "legacy:r_untyped",
+    )
+    let sblob: Vec<u8> = craft.MrcpBuilder.finish(move mb)
+    assert ridx_load_mrcp(mut rx, mut cat, sblob.view_of(), "sig", true) == 3u32
+
+    let r_a: u32 = rx.by_id.lookup(prim.id_hash_full("legacy:r_alpha")) ?? NONE_U32
+    let r_b: u32 = rx.by_id.lookup(prim.id_hash_full("legacy:r_beta")) ?? NONE_U32
+    let r_u: u32 = rx.by_id.lookup(prim.id_hash_full("legacy:r_untyped")) ?? NONE_U32
+    assert r_a != NONE_U32 && r_b != NONE_U32 && r_u != NONE_U32
+    assert rx.recipes[r_a.to_u64()].cat_idx != rx.recipes[r_b.to_u64()].cat_idx
+    assert rx.categories[rx.recipes[r_u.to_u64()].cat_idx.to_u64()].id == "emi:processing"
+    assert rx.recipes[r_a.to_u64()].energy_cost == 1200i64
+    assert !rx.recipes[r_a.to_u64()].energy_per_tick
+    let ia_off: u64 = rx.recipes[r_a.to_u64()].in_off.to_u64()
+    assert rx.in_pool[ia_off].remainder_entry == catalog_find(cat, h_bk)
+    assert rx.in_pool[ia_off + 1u64].catalyst
+    assert rx.out_pool[rx.recipes[r_a.to_u64()].out_off.to_u64()].chance_bps == 7500u16
+}
+
+test "Direct EMID marrow_recipe_category and canonical + legacy marrow_recipe JSON loader" {
+    let cat: EmiCatalog = mt_make_catalog()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(EMID_MAGIC)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+
+    // Category JSON without explicit `id` (defaults to fallback_id).
+    let cat_js: [u8] = "{\"title\":\"Washer\",\"icon\":\"demo:infuser\",\"layout\":\"fluid_processing\",\"energy_unit\":\"RF\",\"sort_order\":-15,\"workstations\":[\"demo:infuser\",\"demo:crusher\",\"demo:infuser\"],\"aliases\":[\"demo:old_washing\"]}"
+    emid_encode_category_json(mut b, "demo:washing", cat_js)
+
+    // Canonical marrow_recipe JSON: duration_ticks beats cookingtime, energy_per_tick, fluid/chemical,
+    // tag with leading `#`, alternatives, catalyst via `chance_bps: 0`, optional, output chance_bps.
+    let canon: [u8] = "{\"type\":\"demo:old_washing\",\"duration_ticks\":50,\"cookingtime\":999,\"energy_per_tick\":30,\"inputs\":[{\"tag\":\"#c:ingots/metal\",\"count\":1},{\"fluid\":\"demo:brine\",\"amount\":1500},{\"chemical\":\"demo:chlorine\",\"amount\":200},{\"item\":\"demo:lens\",\"chance_bps\":0},{\"alternatives\":[{\"item\":\"minecraft:redstone\"},{\"item\":\"demo:slag\"}],\"optional\":true,\"chance\":0.5}],\"outputs\":[{\"item\":\"demo:alloy\",\"count\":2},{\"chemical\":\"demo:steam\",\"amount\":400,\"chance_bps\":3333}]}"
+    emid_encode_recipe_json(mut b, "demo:wash_metal", canon)
+
+    // Boolean `per_tick_usage` must be ignored; `energy_required` is total energy.
+    let bool_ptu: [u8] = "{\"type\":\"demo:washing\",\"per_tick_usage\":true,\"duration\":35,\"inputs\":[{\"item\":\"minecraft:raw_iron\"}],\"outputs\":[{\"item\":\"demo:iron_dust\"}]}"
+    emid_encode_recipe_json(mut b, "demo:wash_bool_ptu", bool_ptu)
+
+    // Numeric `per_tick_usage` sets per-tick energy.
+    let num_ptu: [u8] = "{\"type\":\"demo:washing\",\"per_tick_usage\":12,\"ticks\":25,\"inputs\":[{\"item\":\"minecraft:raw_iron\"}],\"outputs\":[{\"item\":\"demo:slag\"}]}"
+    emid_encode_recipe_json(mut b, "demo:wash_num_ptu", num_ptu)
+
+    // Legacy modded JSON (`ingredients`, `container`, `tool`, `result` array with nested `item` + `chance`, `cookingtime`, `energy_required`).
+    let leg: [u8] = "{\"type\":\"farmersdelight:cooking\",\"ingredients\":[{\"item\":\"minecraft:raw_iron\"}],\"container\":{\"item\":\"minecraft:bowl\"},\"tool\":{\"item\":\"demo:knife\"},\"result\":[{\"item\":{\"id\":\"demo:stew\",\"count\":1},\"chance\":0.5}],\"cookingtime\":200,\"energy_required\":600}"
+    emid_encode_recipe_json(mut b, "demo:legacy_stew", leg)
+
+    // Legacy `left_input`/`right_input` + top-level `catalyst`.
+    let lr: [u8] = "{\"type\":\"demo:combining\",\"left_input\":{\"item\":\"minecraft:iron_ingot\"},\"right_input\":{\"item\":\"minecraft:copper_ingot\"},\"catalyst\":{\"item\":\"demo:lens\"},\"output\":{\"item\":\"demo:alloy\",\"count\":1},\"energy\":900}"
+    emid_encode_recipe_json(mut b, "demo:legacy_combine", lr)
+
+    b.push_byte(0u8)
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+
+    let seeded: u32 = emid_seed_resources(mut cat, raw.view_of())
+    assert seeded == 3u32 // demo:brine, demo:chlorine, demo:steam
+
+    let rx: EmiRecipeIndex = recipe_index_new()
+    ridx_register_vanilla_categories(mut rx, cat)
+    let added: u32 = emid_apply_recipes(mut rx, cat, raw.view_of())
+    assert added == 5u32
+
+    // Verify category loaded via EMID and alias routing.
+    let ci_w: u32 = rx.cat_by_hash.lookup(prim.id_hash_full("demo:washing")) ?? NONE_U32
+    assert ci_w != NONE_U32
+    assert rx.categories[ci_w.to_u64()].title == "Washer"
+    assert rx.categories[ci_w.to_u64()].energy_unit == "RF"
+    assert rx.categories[ci_w.to_u64()].order == -15i32
+    assert rx.categories[ci_w.to_u64()].workstations.len() == 2u64
+
+    let rw: u32 = rx.by_id.lookup(prim.id_hash_full("demo:wash_metal")) ?? NONE_U32
+    assert rw != NONE_U32
+    assert rx.recipes[rw.to_u64()].cat_idx == ci_w
+    assert rx.recipes[rw.to_u64()].aux_u32 == 50u32
+    assert rx.recipes[rw.to_u64()].energy_cost == 30i64
+    assert rx.recipes[rw.to_u64()].energy_per_tick
+    let io: u64 = rx.recipes[rw.to_u64()].in_off.to_u64()
+    assert rx.recipes[rw.to_u64()].in_len == 5u16
+    assert rx.in_pool[io].tag_hash == prim.id_hash_full("c:ingots/metal")
+    assert rx.in_pool[io + 1u64].amount == 1500i64
+    assert cat.entries[rx.atom_pool[rx.in_pool[io + 1u64].atom_off.to_u64()].to_u64()].kind == .Fluid
+    assert rx.in_pool[io + 2u64].amount == 200i64
+    assert cat.entries[rx.atom_pool[rx.in_pool[io + 2u64].atom_off.to_u64()].to_u64()].kind == .Chemical
+    assert rx.in_pool[io + 3u64].catalyst && rx.in_pool[io + 3u64].chance_bps == 0u16
+    assert rx.in_pool[io + 4u64].optional && rx.in_pool[io + 4u64].atom_len == 2u32 && rx.in_pool[io + 4u64].chance_bps == 5000u16
+    let oo: u64 = rx.recipes[rw.to_u64()].out_off.to_u64()
+    assert rx.out_pool[oo].amount == 2i64
+    assert rx.out_pool[oo + 1u64].amount == 400i64
+    assert rx.out_pool[oo + 1u64].chance_bps == 3333u16
+
+    // Boolean vs numeric `per_tick_usage`.
+    let rbp: u32 = rx.by_id.lookup(prim.id_hash_full("demo:wash_bool_ptu")) ?? NONE_U32
+    assert rx.recipes[rbp.to_u64()].energy_cost == 0i64 && !rx.recipes[rbp.to_u64()].energy_per_tick
+    assert rx.recipes[rbp.to_u64()].aux_u32 == 35u32
+    let rnp: u32 = rx.by_id.lookup(prim.id_hash_full("demo:wash_num_ptu")) ?? NONE_U32
+    assert rx.recipes[rnp.to_u64()].energy_cost == 12i64 && rx.recipes[rnp.to_u64()].energy_per_tick
+    assert rx.recipes[rnp.to_u64()].aux_u32 == 25u32
+
+    // Legacy `farmersdelight:cooking` works without hardcoded category branch.
+    let rl: u32 = rx.by_id.lookup(prim.id_hash_full("demo:legacy_stew")) ?? NONE_U32
+    assert rl != NONE_U32
+    assert rx.recipes[rl.to_u64()].aux_u32 == 200u32
+    assert rx.recipes[rl.to_u64()].energy_cost == 600i64 && !rx.recipes[rl.to_u64()].energy_per_tick
+    let lio: u64 = rx.recipes[rl.to_u64()].in_off.to_u64()
+    assert rx.recipes[rl.to_u64()].in_len == 3u16
+    assert rx.in_pool[lio + 2u64].catalyst // `tool`
+    assert rx.out_pool[rx.recipes[rl.to_u64()].out_off.to_u64()].chance_bps == 5000u16
+    let ci_fd: u32 = rx.recipes[rl.to_u64()].cat_idx
+    assert rx.categories[ci_fd.to_u64()].title == "Cooking"
+    assert rx.categories[ci_fd.to_u64()].workstations.is_empty()
+
+    // Applying `marrow_recipe_category` JSON later enriches the existing category in place.
+    let fd_cat: [u8] = "{\"title\":\"Cooking Pot\",\"icon\":\"demo:infuser\",\"sort_order\":-500,\"workstations\":[\"demo:infuser\"]}"
+    assert ridx_apply_category_json(mut rx, cat, "farmersdelight:cooking", fd_cat) == ci_fd
+    assert rx.categories[ci_fd.to_u64()].title == "Cooking Pot"
+    assert rx.categories[ci_fd.to_u64()].order == -500i32
+    assert rx.categories[ci_fd.to_u64()].workstations.len() == 1u64
+
+    // Legacy `left_input`/`right_input` + top-level `catalyst`.
+    let rlr: u32 = rx.by_id.lookup(prim.id_hash_full("demo:legacy_combine")) ?? NONE_U32
+    assert rlr != NONE_U32
+    assert rx.recipes[rlr.to_u64()].in_len == 3u16
+    assert rx.in_pool[rx.recipes[rlr.to_u64()].in_off.to_u64() + 2u64].catalyst
+    assert rx.recipes[rlr.to_u64()].energy_cost == 900i64 && !rx.recipes[rlr.to_u64()].energy_per_tick
+
+    // Loading a compiled MRC2 copy of `demo:wash_metal` deduplicates against EMID via `recipe_id_hash`.
+    let rc: datapack.RecipeCompiler = datapack.RecipeCompiler.new(wire.MC_26_4_1)
+    let warns: Vec<str> = Vec.new<str>()
+    assert datapack.RecipeCompiler.add_json(mut rc, "demo:wash_metal", canon, [], [], mut warns)
+    let mblob: Vec<u8> = datapack.RecipeCompiler.finish(move rc)
+    assert ridx_load_mrcp(mut rx, mut cat, mblob.view_of(), "clot", true) == 0u32
+    assert rx.recipes[rw.to_u64()].mrcp_id_hash == prim.id_hash_full("demo:wash_metal")
+}

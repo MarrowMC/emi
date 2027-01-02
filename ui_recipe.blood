@@ -35,7 +35,7 @@ pub enum RsHitKind {
     /// Back button.
     Back
     /// Recipe ingredient or output slot.
-    Slot { entry_idx: u32, meta_override: u32, tag_hash: u64, fluid_mb: i64, recipe_idx: u32, is_output: bool, rem_entry: u32, chance_bps: u16, catalyst: bool }
+    Slot { entry_idx: u32, meta_override: u32, tag_hash: u64, fluid_mb: i64, recipe_idx: u32, is_output: bool, rem_entry: u32, chance_bps: u16, catalyst: bool, optional: bool }
     /// Workstation icon (`cat_idx`, `entry_idx`).
     Workstation { cat_idx: u32, entry_idx: u32 }
     /// `+` Fill button for `recipe_idx`.
@@ -157,7 +157,7 @@ pub fn recipe_screen_open(mut rs: RecipeScreenState, cat: EmiCatalog, rx: EmiRec
             }
         }
         .Category => {
-            if rx.cat_by_hash.lookup(nav.target_hash) is .Some(ci) {
+            if ridx_find_category(rx, nav.target_hash) is .Some(ci) {
                 let cu: u64 = ci.to_u64()
                 if cu < cn && cu < rx.by_cat.len() {
                     for k in 0u64..rx.by_cat[cu].len() { buckets[cu].push(rx.by_cat[cu][k]) }
@@ -227,7 +227,7 @@ pub fn recipe_card_height(kind: RecipeKind) -> i32 {
         .Tag => 136i32
         .Ingredient => 112i32
         .Resolution => 112i32
-        .Custom => 58i32
+        .Custom => 62i32
     }
 }
 
@@ -459,13 +459,16 @@ priv fn ur_draw_in_slot_meta(
     } else {
         draw_stack_decorated(cat, ei, x + 1i32, y + 1i32, sl.amount, sl.tag_hash != 0u64, sl.catalyst, has_rem, sl.chance_bps, false)
     }
+    if sl.optional {
+        draw_optional_slot_badge(x + 1i32, y + 1i32)
+    }
     if missing && !rs.hide_buttons_for_capture { fill_rect(x + 1i32, y + 1i32, 16i32, 16i32, COL_MISSING) }
     let sr: IRect = irect(x, y, 18i32, 18i32)
     if !rs.hide_buttons_for_capture && irect_contains(sr, mx, my) { fill_rect(x + 1i32, y + 1i32, 16i32, 16i32, COL_HOVER) }
-    let fmb: i64 = if cat.entries[ei.to_u64()].kind == .Fluid { sl.amount } else { 0i64 }
+    let fmb: i64 = if stack_kind_is_volumetric(cat.entries[ei.to_u64()].kind) { sl.amount } else { 0i64 }
     rs.hotspots.push(RsHotspot {
         rect: sr
-        kind: .Slot { entry_idx: ei, meta_override: meta_override, tag_hash: sl.tag_hash, fluid_mb: fmb, recipe_idx: ri, is_output: false, rem_entry: sl.remainder_entry, chance_bps: sl.chance_bps, catalyst: sl.catalyst }
+        kind: .Slot { entry_idx: ei, meta_override: meta_override, tag_hash: sl.tag_hash, fluid_mb: fmb, recipe_idx: ri, is_output: false, rem_entry: sl.remainder_entry, chance_bps: sl.chance_bps, catalyst: sl.catalyst, optional: sl.optional }
     })
 }
 
@@ -493,13 +496,17 @@ priv fn ur_draw_out_slot_meta(
         }
     } else {
         draw_stack_decorated(cat, os.entry_idx, x + pad, y + pad, os.amount, false, false, false, os.chance_bps, false)
+        if os.chance_bps == 0u16 {
+            fill_rect(x + pad + 13i32, y + pad, 3i32, 3i32, 0x0000_00AAu32)
+            fill_rect(x + pad + 14i32, y + pad, 2i32, 2i32, COL_EMI_PINK)
+        }
     }
     let sr: IRect = irect(x, y, sz, sz)
     if !rs.hide_buttons_for_capture && irect_contains(sr, mx, my) { fill_rect(x + 1i32, y + 1i32, sz - 2i32, sz - 2i32, COL_HOVER) }
-    let fmb: i64 = if os.entry_idx.to_u64() < cat.entries.len() && cat.entries[os.entry_idx.to_u64()].kind == .Fluid { os.amount } else { 0i64 }
+    let fmb: i64 = if os.entry_idx.to_u64() < cat.entries.len() && stack_kind_is_volumetric(cat.entries[os.entry_idx.to_u64()].kind) { os.amount } else { 0i64 }
     rs.hotspots.push(RsHotspot {
         rect: sr
-        kind: .Slot { entry_idx: os.entry_idx, meta_override: meta_override, tag_hash: 0u64, fluid_mb: fmb, recipe_idx: ri, is_output: true, rem_entry: NONE_U32, chance_bps: os.chance_bps, catalyst: false }
+        kind: .Slot { entry_idx: os.entry_idx, meta_override: meta_override, tag_hash: 0u64, fluid_mb: fmb, recipe_idx: ri, is_output: true, rem_entry: NONE_U32, chance_bps: os.chance_bps, catalyst: false, optional: false }
     })
 }
 
@@ -797,7 +804,7 @@ priv fn ur_render_card(
                 if rs.resolve_tag != 0u64 {
                     rs.hotspots.push(RsHotspot { rect: sr, kind: .ResolvePick { entry_idx: ei } })
                 } else {
-                    rs.hotspots.push(RsHotspot { rect: sr, kind: .Slot { entry_idx: ei, meta_override: 0u32, tag_hash: 0u64, fluid_mb: 0i64, recipe_idx: ri, is_output: false, rem_entry: NONE_U32, chance_bps: 10000u16, catalyst: false } })
+                    rs.hotspots.push(RsHotspot { rect: sr, kind: .Slot { entry_idx: ei, meta_override: 0u32, tag_hash: 0u64, fluid_mb: 0i64, recipe_idx: ri, is_output: false, rem_entry: NONE_U32, chance_bps: 10000u16, catalyst: false, optional: false } })
                 }
             }
             if tpages > 1u32 {
@@ -824,11 +831,20 @@ priv fn ur_render_card(
             ty += 10i32
         }
     } else {
-        // Custom / modded processing (e.g. `farmersdelight:cooking` 3x2, `farmersdelight:cutting`, `emi.api.v1`).
+        // Custom / modded processing (`MRCC`, `marrow_recipe`, and `emi.api.v1`).
         let gx: i32 = x0 + 4i32
-        let icols: i32 = if il <= 2u64 { 2i32 } else { 3i32 }
+        let e_cost: i64 = rx.recipes[ru].energy_cost
+        let e_pt: bool = rx.recipes[ru].energy_per_tick
+        let ci_u: u64 = rx.recipes[ru].cat_idx.to_u64()
+        let e_unit: str = if ci_u < rx.categories.len() { rx.categories[ci_u].energy_unit.clone() } else { "FE" }
+        let has_energy: bool = e_cost > 0i64
+        let has_dur: bool = rx.recipes[ru].aux_u32 > 0u32
+        let has_note: bool = !rx.recipes[ru].note.is_empty()
+        let footer_h: i32 = if has_energy || has_dur || has_note { 13i32 } else { 0i32 }
+        let body_h: i32 = cr.h - footer_h
+        let icols: i32 = if il <= 1u64 { 1i32 } else if il <= 2u64 { 2i32 } else { 3i32 }
         let irows: i32 = if il <= icols.to_u64() { 1i32 } else { 2i32 }
-        let gy: i32 = cr.y + (cr.h - irows * 18i32) / 2i32
+        let gy: i32 = cr.y + (body_h - irows * 18i32) / 2i32
         for ii in 0u64..il {
             if ii >= 6u64 { break }
             let c: i32 = ii.to_i32() % icols
@@ -836,21 +852,31 @@ priv fn ur_render_card(
             ur_draw_in_slot(mut rs, cat, rx, rx.in_pool[io + ii], gx + c * 18i32, gy + r * 18i32, ri, cycle, false, mx, my)
         }
         let ax: i32 = gx + icols * 18i32 + 8i32
-        let ay: i32 = cr.y + (cr.h - 15i32) / 2i32
-        draw_arrow(ax, ay, prog, rx.recipes[ru].aux_u32 > 0u32)
+        let ay: i32 = cr.y + (body_h - 15i32) / 2i32
+        draw_arrow(ax, ay, prog, has_dur)
         let ox: i32 = ax + 28i32
         let orows: i32 = if ol <= 2u64 { 1i32 } else { 2i32 }
-        let oy: i32 = cr.y + (cr.h - orows * 18i32) / 2i32
+        let oy: i32 = cr.y + (body_h - orows * 18i32) / 2i32
         for oi in 0u64..ol {
             if oi >= 4u64 { break }
             let c: i32 = oi.to_i32() % 2i32
             let r: i32 = oi.to_i32() / 2i32
             ur_draw_out_slot(mut rs, cat, rx.out_pool[oo + oi], ox + c * 18i32, oy + r * 18i32, false, ri, mx, my)
         }
-        if rx.recipes[ru].aux_u32 > 0u32 {
-            draw_text("${format_x1000(rx.recipes[ru].aux_u32 * 50u32)}s", ax, gy + 29i32, 1.0f32, COL_INK_DARK_MUTED, false)
-        } else if !rx.recipes[ru].note.is_empty() {
-            draw_text(rx.recipes[ru].note, gx, cr.y + cr.h - 11i32, 1.0f32, COL_INK_DARK_MUTED, false)
+        let fy: i32 = cr.y + cr.h - 12i32
+        if has_energy {
+            draw_energy_badge(gx, fy, format_energy_badge(e_cost, e_pt, e_unit))
+        }
+        if has_dur {
+            let dt: u32 = rx.recipes[ru].aux_u32
+            let dlbl: str = if dt > 80_000_000u32 { "${dt / 20u32}s" } else { "${format_x1000(dt * 50u32)}s" }
+            if has_energy {
+                draw_text_right(dlbl, cr.x + cr.w - 18i32, fy + 1i32, 1.0f32, COL_INK_DARK_MUTED, false)
+            } else {
+                draw_text_centered(dlbl, ax + 11i32, fy + 1i32, 1.0f32, COL_INK_DARK_MUTED, false)
+            }
+        } else if has_note && !has_energy {
+            draw_text(rx.recipes[ru].note, gx, fy + 1i32, 1.0f32, COL_INK_DARK_MUTED, false)
         }
     }
 }

@@ -9,6 +9,7 @@ Package {
         Dep { name: "resource", caps: [] },
         Dep { name: "content", caps: [] },
         Dep { name: "craft", caps: [] },
+        Dep { name: "datapack", caps: [] },
         Dep { name: "net", caps: [] },
         Dep { name: "marrow", caps: [] }
     ]

@@ -36,6 +36,8 @@ pub struct PendingTooltip {
     pub chance_bps: u16
     /// `true` when hovering a non-consumed catalyst.
     pub catalyst: bool
+    /// `true` when hovering an optional ingredient slot.
+    pub optional: bool
     /// Extra custom lines appended after (or instead of) the stack tooltip.
     pub lines: Vec<TipLine>
 }
@@ -53,6 +55,7 @@ pub fn tooltip_empty() -> PendingTooltip {
         remainder_entry: NONE_U32
         chance_bps: 10000u16
         catalyst: false
+        optional: false
         lines: Vec.new<TipLine>()
     }
 }
@@ -69,6 +72,7 @@ pub fn tooltip_clear(mut tip: PendingTooltip) {
     tip.remainder_entry = NONE_U32
     tip.chance_bps = 10000u16
     tip.catalyst = false
+    tip.optional = false
     tip.lines.clear()
 }
 
@@ -438,6 +442,19 @@ pub fn draw_entry_icon(
         }
         return
     }
+    if cat.entries[u].kind == .Chemical {
+        // Crisp pixel-art chemical/gas cell with 1px inner frame and stepped bubble highlights.
+        let ct: u32 = cat.entries[u].fluid_tint
+        fill_rect(x, y, size, size, ct)
+        draw_border(x, y, size, size, 0x0000_0055u32)
+        if size >= 8i32 {
+            fill_rect(x + 1i32, y + 1i32, size - 2i32, 1i32, 0xFFFF_FF55u32)
+            fill_rect(x + 3i32, y + 4i32, 2i32, 2i32, 0xFFFF_FF66u32)
+            fill_rect(x + size - 6i32, y + size - 6i32, 3i32, 3i32, 0xFFFF_FF44u32)
+            fill_rect(x + size - 5i32, y + 3i32, 2i32, 2i32, 0x0000_0033u32)
+        }
+        return
+    }
     let mid: u32 = cat.entries[u].meta_id
     let key: u64 = if mid != 0u32 && mid != marrow.META_ID_INVALID {
         pack_item_meta_key(cat.entries[u].base_hash, mid)
@@ -505,11 +522,34 @@ pub fn draw_stack_decorated(
         fill_rect(x + 13i32, y, 3i32, 3i32, 0x0000_00AAu32)
         fill_rect(x + 14i32, y, 2i32, 2i32, COL_EMI_PINK)
     }
-    let is_fl: bool = cat.entries[entry_idx.to_u64()].kind == .Fluid
-    if !is_fl && (amount > 1i64 || (show_one && amount == 1i64)) {
+    let is_vol: bool = stack_kind_is_volumetric(cat.entries[entry_idx.to_u64()].kind)
+    if !is_vol && (amount > 1i64 || (show_one && amount == 1i64)) {
         let lbl: str = format_compact_count(amount)
         draw_text_right(lbl, x + 17i32, y + 9i32, 1.0f32, COL_WHITE, true)
     }
+}
+
+/// Draws a crisp 3x3 bottom-left pixel badge marking an optional ingredient slot.
+@budget(max_heap_allocs: 0)
+pub fn draw_optional_slot_badge(x: i32, y: i32) needs { marrow.Ui } {
+    fill_rect(x, y + 13i32, 3i32, 3i32, 0x0000_00AAu32)
+    fill_rect(x, y + 14i32, 2i32, 2i32, 0xC8D4_E8FFu32)
+}
+
+/// Draws a sharp-cornered Minecraft pixel-art energy badge (`[bolt] <N> <unit>[/t]`).
+pub fn draw_energy_badge(x: i32, y: i32, label: str) needs { marrow.Ui } {
+    if label.is_empty() { return }
+    let tw: i32 = text_width(label, 1.0f32)
+    let bw: i32 = tw + 9i32
+    let bh: i32 = 10i32
+    fill_rect(x, y, bw, bh, 0xA8A8_A8FFu32)
+    draw_border(x, y, bw, bh, 0x5555_55FFu32)
+    // Tiny 3x6 stepped pixel lightning bolt (amber with dark pixel edge).
+    fill_rect(x + 3i32, y + 2i32, 2i32, 2i32, 0xC87A_00FFu32)
+    fill_rect(x + 2i32, y + 4i32, 3i32, 1i32, 0xFFD0_38FFu32)
+    fill_rect(x + 2i32, y + 5i32, 2i32, 2i32, 0xC87A_00FFu32)
+    fill_rect(x + 2i32, y + 7i32, 1i32, 1i32, 0x8A4B_00FFu32)
+    draw_text(label, x + 7i32, y + 1i32, 1.0f32, COL_INK_DARK, false)
 }
 
 /// Renders `tip` in `UiLayer.Tooltip` (call only inside `HOOK_HUD_2D`).
@@ -564,6 +604,12 @@ pub fn render_pending_tooltip(
         }
         if cat.entries[u].kind == .Fluid && tip.fluid_mb > 0i64 {
             lines.push(TipLine { text: format_fluid_amount(tip.fluid_mb, cfg.fluid_unit), rgba: 0xAAAA_AAFFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+        } else if cat.entries[u].kind == .Chemical {
+            if tip.fluid_mb > 0i64 {
+                lines.push(TipLine { text: "${format_chemical_amount(tip.fluid_mb)} (Chemical)", rgba: 0xAAAA_AAFFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+            } else {
+                lines.push(TipLine { text: "Chemical", rgba: 0xAAAA_AAFFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+            }
         }
         if tip.tag_hash != 0u64 {
             let tl: str = catalog_tag_label(cat, tip.tag_hash)
@@ -572,13 +618,13 @@ pub fn render_pending_tooltip(
                 lines.push(TipLine { text: "Accepts $tl ($mc)", rgba: 0x55FF_AAFFu32, flags: marrow.GLYPH_FLAG_SHADOW })
             }
         }
+        if tip.optional {
+            lines.push(TipLine { text: "Optional", rgba: 0xC8D4_E8FFu32, flags: marrow.GLYPH_FLAG_SHADOW })
+        }
         if tip.catalyst {
             lines.push(TipLine { text: "Catalyst (not consumed)", rgba: COL_WARN, flags: marrow.GLYPH_FLAG_SHADOW })
-        } else if tip.chance_bps > 0u16 && tip.chance_bps < 10000u16 {
-            let pct: u32 = tip.chance_bps.to_u32() / 100u32
-            let rem: u32 = tip.chance_bps.to_u32() % 100u32
-            let cs: str = if rem == 0u32 { "Chance: $pct%" } else { "Chance: $pct.${rem / 10u32}%" }
-            lines.push(TipLine { text: cs, rgba: COL_EMI_PINK, flags: marrow.GLYPH_FLAG_SHADOW })
+        } else if tip.chance_bps < 10000u16 && (tip.chance_bps > 0u16 || tip.is_output) {
+            lines.push(TipLine { text: "Chance: ${format_chance_bps(tip.chance_bps)}", rgba: COL_EMI_PINK, flags: marrow.GLYPH_FLAG_SHADOW })
         }
         if tip.remainder_entry != NONE_U32 && tip.remainder_entry != tip.entry_idx && tip.remainder_entry.to_u64() < cat.entries.len() {
             lines.push(TipLine { text: "Leaves: ${cat.entries[tip.remainder_entry.to_u64()].name}", rgba: COL_CYAN, flags: marrow.GLYPH_FLAG_SHADOW })

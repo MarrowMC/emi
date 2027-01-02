@@ -838,6 +838,10 @@ priv fn lb_hydrate_catalog_and_recipes(mut st: ClientState) needs { marrow.Core,
         if lb_read_clot_section(content.SECT_CONTENT_DEFS.to_u8()) is .Some(mcnt) {
             let _ = catalog_load_mcnt_extras(mut st.cat, mcnt.view_of())
         }
+        // Load compiled MLOC2 translations from section 13 (used for MRCC category title_key).
+        if lb_read_clot_section(content.SECT_LOCALIZATION.to_u8()) is .Some(mloc) {
+            let _ = catalog_set_mloc2(mut st.cat, mloc.view_of())
+        }
         // Load registered potion IDs from `Data.registry_ids("minecraft:potion")`.
         let ph: u64 = prim.id_hash_full("minecraft:potion")
         let probe: [u8; 1] = [0u8; 1]
@@ -876,9 +880,10 @@ priv fn lb_hydrate_catalog_and_recipes(mut st: ClientState) needs { marrow.Core,
     if !st.client_data_loaded {
         lb_load_client_overlays(mut st)
     }
-    // Apply EMID meta (fuel/compost overrides + enchantments) and expand subtypes.
+    // Apply EMID meta (fuel/compost overrides + enchantments), seed fluid/chemical stacks, and expand subtypes.
     if !st.emid_blob.is_empty() {
         let _ = emid_apply_catalog_meta(mut st.cat, st.emid_blob.view_of())
+        let _ = emid_seed_resources(mut st.cat, st.emid_blob.view_of())
     }
     catalog_expand_subtypes(mut st.cat)
     let _ = catalog_intern_subtypes(mut st.cat)
@@ -919,18 +924,29 @@ priv fn lb_hydrate_catalog_and_recipes(mut st: ClientState) needs { marrow.Core,
     catalog_rebuild_index(mut st.cat, st.cfg.index_source, st.cfg.edit_mode, st.persist)
 
     // Rebuild recipe index.
+    let entries_before_rx: u64 = st.cat.entries.len()
     st.rx = recipe_index_new()
     ridx_register_vanilla_categories(mut st.rx, st.cat)
+    let mrc2_bytes: Option<Vec<u8>> = if !mrc2_hex.is_empty() { decode_hex(mrc2_hex) } else { .None }
+    let clot_mrc2: Option<Vec<u8>> = lb_read_clot_section(content.SECT_RECIPE_GRAPH.to_u8())
+    // Pre-register MRCC v1 categories and aliases so EMID recipes route into their canonical tabs.
+    if mrc2_bytes is .Some(rb) {
+        let _ = ridx_load_mrcp_categories(mut st.rx, st.cat, rb.view_of())
+    }
+    if clot_mrc2 is .Some(crb) {
+        let _ = ridx_load_mrcp_categories(mut st.rx, st.cat, crb.view_of())
+    }
     let has_emid: bool = !st.emid_blob.is_empty()
     let emid_n: u32 = if has_emid { emid_apply_recipes(mut st.rx, st.cat, st.emid_blob.view_of()) } else { 0u32 }
-    // Load MRC2 (attaches `mrcp_id` for `marrow:recipe_transfer`, and adds recipes if EMID hasn't arrived yet).
-    if !mrc2_hex.is_empty() {
-        if decode_hex(mrc2_hex) is .Some(rb) {
-            let _ = ridx_load_mrcp(mut st.rx, st.cat, rb.view_of(), "mrc2", !has_emid || emid_n == 0u32)
-        }
+    // Load MRC2 (attaches `mrcp_id` / `mrcp_id_hash` for `marrow:recipe_transfer`, and adds recipes if EMID hasn't arrived yet).
+    if mrc2_bytes is .Some(rb) {
+        let _ = ridx_load_mrcp(mut st.rx, mut st.cat, rb.view_of(), "mrc2", !has_emid || emid_n == 0u32)
     }
-    if lb_read_clot_section(content.SECT_RECIPE_GRAPH.to_u8()) is .Some(crb) {
-        let _ = ridx_load_mrcp(mut st.rx, st.cat, crb.view_of(), "clot", true)
+    if clot_mrc2 is .Some(crb) {
+        let _ = ridx_load_mrcp(mut st.rx, mut st.cat, crb.view_of(), "clot", true)
+    }
+    if st.cat.entries.len() != entries_before_rx {
+        catalog_rebuild_index(mut st.cat, st.cfg.index_source, st.cfg.edit_mode, st.persist)
     }
     // Client `assets/emi/recipe/additions/*.json`.
     let adds: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_CLIENT, "recipe/additions", ".json")
@@ -1528,7 +1544,7 @@ priv fn lb_hovered_stack(st: ClientState, mx: i32, my: i32, vw: i32, vh: i32) ->
     }
     if st.mode == .Recipe {
         match recipe_screen_hit(st.rs, mx, my) {
-            .Slot { entry_idx, meta_override: _, tag_hash, fluid_mb: _, recipe_idx, is_output, rem_entry: _, chance_bps: _, catalyst: _ } => {
+            .Slot { entry_idx, meta_override: _, tag_hash, fluid_mb: _, recipe_idx, is_output, rem_entry: _, chance_bps: _, catalyst: _, optional: _ } => {
                 return (entry_idx, tag_hash, recipe_idx, is_output)
             }
             .Workstation { cat_idx: _, entry_idx } => return (entry_idx, 0u64, NONE_U32, false)
@@ -1712,12 +1728,13 @@ priv fn lb_build_hover_tooltip(mut st: ClientState, vw: i32, vh: i32, mx: i32, m
                     return
                 }
             }
-            .Slot { entry_idx, meta_override, tag_hash, fluid_mb, recipe_idx, is_output, rem_entry, chance_bps, catalyst } => {
+            .Slot { entry_idx, meta_override, tag_hash, fluid_mb, recipe_idx, is_output, rem_entry, chance_bps, catalyst, optional } => {
                 tooltip_set_stack(mut st.tip, entry_idx, tag_hash, fluid_mb, recipe_idx, is_output)
                 st.tip.meta_override = meta_override
                 st.tip.remainder_entry = rem_entry
                 st.tip.chance_bps = chance_bps
                 st.tip.catalyst = catalyst
+                st.tip.optional = optional
                 return
             }
             .ResolvePick { entry_idx } => {
@@ -1790,7 +1807,7 @@ priv fn lb_build_hover_tooltip(mut st: ClientState, vw: i32, vh: i32, mx: i32, m
             tooltip_push(mut st.tip, "Click to cycle sidebar page", COL_INK_MUTED, 0u8)
         }
         .Slot { side: _, kind, list_idx: _, entry_idx, recipe_idx, is_synth } => {
-            tooltip_set_stack(mut st.tip, entry_idx, 0u64, if entry_idx.to_u64() < st.cat.entries.len() && st.cat.entries[entry_idx.to_u64()].kind == .Fluid { FLUID_BUCKET_MB } else { 0i64 }, recipe_idx, false)
+            tooltip_set_stack(mut st.tip, entry_idx, 0u64, if entry_idx.to_u64() < st.cat.entries.len() && stack_kind_is_volumetric(st.cat.entries[entry_idx.to_u64()].kind) { FLUID_BUCKET_MB } else { 0i64 }, recipe_idx, false)
             if is_synth { tooltip_push(mut st.tip, "Recipe Tree step (click to fill)", COL_CYAN, 0u8) }
             else if kind == .Craftables && st.cfg.help_level != .None {
                 tooltip_push(mut st.tip, "LMB: fill | Shift+LMB: max", COL_OK, 0u8)
@@ -2109,7 +2126,7 @@ priv fn lb_handle_mouse_press(mut st: ClientState, mx: i32, my: i32, button: i32
                 lb_play_click()
                 return true
             }
-            .Slot { entry_idx, meta_override: _, tag_hash, fluid_mb: _, recipe_idx, is_output, rem_entry: _, chance_bps: _, catalyst: _ } => {
+            .Slot { entry_idx, meta_override: _, tag_hash, fluid_mb: _, recipe_idx, is_output, rem_entry: _, chance_bps: _, catalyst: _, optional: _ } => {
                 if is_output && bind_matches_mouse(st.cfg.binds[BIND_DEFAULT_STACK], button, mods) {
                     let _ = bom_toggle_default(mut st.bom, mut st.persist, st.cat, st.rx, recipe_idx)
                     bom_recalculate(mut st.bom, st.cat, st.rx, st.inv_counts)

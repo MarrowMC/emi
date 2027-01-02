@@ -13,8 +13,31 @@ priv const EMID_REC_RECIPE: u8 = 4u8
 priv const EMID_REC_TRANSFORM: u8 = 5u8
 /// Live `WorldRead.item_craft_props` record (fuel, compost, remainder, repairable).
 pub const EMID_REC_CRAFT_PROPS: u8 = 6u8
+/// Declarative `data/*/marrow_recipe_category/*.json` metadata record.
+pub const EMID_REC_CATEGORY: u8 = 7u8
 /// `EMID` v1 header flag (offset 6): live `WorldRead.item_craft_props` snapshot is authoritative.
 pub const EMID_FLAG_LIVE_PROPS: u16 = 1u16
+
+// `EMID_REC_RECIPE` flags byte bits.
+priv const EMID_RFLAG_SUPPORTS_TREE: u8 = 1u8
+priv const EMID_RFLAG_SPECIAL: u8 = 2u8
+priv const EMID_RFLAG_HAS_ENERGY: u8 = 4u8
+
+// `EMID_REC_RECIPE` per-input flags byte bits.
+priv const EMID_IFLAG_CATALYST: u8 = 1u8
+priv const EMID_IFLAG_OPTIONAL: u8 = 2u8
+priv const EMID_IFLAG_HAS_CHANCE: u8 = 4u8
+
+priv const RL_MAX_AMOUNT: i64 = 1_000_000_000i64
+priv const RL_MAX_DURATION: i64 = 1_000_000_000i64
+
+priv struct RlEncIn {
+    pub slot: u8
+    pub flags: u8
+    pub amount: i64
+    pub chance_bps: u16
+    pub spec: str
+}
 
 // Compact EMID recipe kind codes.
 priv const ERK_SHAPED: u8 = 0u8
@@ -268,6 +291,15 @@ pub fn emid_build_server_snapshot() -> Vec<u8> needs { marrow.Data, marrow.World
         rl_encode_block_transformer(mut b, tool, raw.view_of())
     }
 
+    // 3b. All `data/*/marrow_recipe_category/*.json` (emitted before recipes so aliases resolve).
+    let mcats: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "marrow_recipe_category", ".json")
+    for i in 0u64..mcats.len() {
+        if b.len() + 4096u64 >= EMID_MAX_BYTES { break }
+        let .Some(raw) = data_read_one(marrow.DATA_DOMAIN_SERVER, mcats[i].0, mcats[i].1 - 1u32, 65_536u64) else { continue }
+        let cid: str = resource_id_to_entry_id(mcats[i].0, "marrow_recipe_category")
+        emid_encode_category_json(mut b, cid, raw.view_of())
+    }
+
     // 4. All `data/*/recipe/*.json` (vanilla 26.4.1 + modded + brewing + smithing_trim + marrow:custom_crafting).
     let recs: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "recipe", ".json")
     for i in 0u64..recs.len() {
@@ -277,7 +309,7 @@ pub fn emid_build_server_snapshot() -> Vec<u8> needs { marrow.Data, marrow.World
         emid_encode_recipe_json(mut b, rid, raw.view_of())
     }
 
-    // 5. All `data/*/marrow_recipe/*.json` (e.g. `farmersdelight:cooking` & `farmersdelight:cutting`).
+    // 5. All `data/*/marrow_recipe/*.json` (canonical and legacy modded processing recipes).
     let mrecs: Vec<(str, u32)> = data_list_all(marrow.DATA_DOMAIN_SERVER, "marrow_recipe", ".json")
     for i in 0u64..mrecs.len() {
         if b.len() + 4096u64 >= EMID_MAX_BYTES { break }
@@ -379,13 +411,21 @@ priv fn rl_extract_bt_dst(doc: JDoc, then_n: u32) -> str {
     ""
 }
 
-/// Encodes a 26.4.1 (or 1.21-style `{item}`/`{tag}`) JSON ingredient node into a compact `|`-joined spec.
+priv fn rl_norm_tag_spec(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let body: str = if raw.starts_with("#") { raw[1u64..raw.len()].clone() } else { raw.clone() }
+    if body.is_empty() { return "" }
+    "#${normalize_id(body)}"
+}
+
+/// Encodes a 26.4.1, canonical `marrow_recipe`, or legacy `{item}`/`{tag}`/`{fluid}`/`{chemical}`
+/// JSON ingredient node into a compact `|`-joined spec.
 priv fn rl_encode_ing_spec(doc: JDoc, node: u32) -> str {
     let k: JKind = j_kind(doc, node)
     if k == .Str {
         let s: str = j_str(doc, node)
         if s.is_empty() { return "" }
-        if s.starts_with("#") { return "#${normalize_id(s[1u64..s.len()].clone())}" }
+        if s.starts_with("#") { return rl_norm_tag_spec(s) }
         return normalize_id(s)
     }
     if k == .Obj {
@@ -400,13 +440,29 @@ priv fn rl_encode_ing_spec(doc: JDoc, node: u32) -> str {
                     return "${normalize_id(it)}/$pp"
                 }
             }
-            if it.starts_with("#") { return "#${normalize_id(it[1u64..it.len()].clone())}" }
+            if it.starts_with("#") { return rl_norm_tag_spec(it) }
             return normalize_id(it)
         }
         let tg: str = j_get_str(doc, node, "tag")
-        if !tg.is_empty() { return "#${normalize_id(tg)}" }
+        if !tg.is_empty() { return rl_norm_tag_spec(tg) }
+        let fl: str = j_get_str(doc, node, "fluid")
+        if !fl.is_empty() { return "fluid:${normalize_id(fl)}" }
+        let ch: str = j_get_str(doc, node, "chemical")
+        if !ch.is_empty() { return "chemical:${normalize_id(ch)}" }
+        let alts: u32 = j_get(doc, node, "alternatives")
+        if j_kind(doc, alts) == .Arr {
+            return rl_encode_ing_spec(doc, alts)
+        }
+        let inner_ing: u32 = j_get(doc, node, "ingredient")
+        if inner_ing != NONE_U32 {
+            let s: str = rl_encode_ing_spec(doc, inner_ing)
+            if !s.is_empty() { return s }
+        }
         let id: str = j_get_str(doc, node, "id")
-        if !id.is_empty() { return normalize_id(id) }
+        if !id.is_empty() {
+            if id.starts_with("#") { return rl_norm_tag_spec(id) }
+            return normalize_id(id)
+        }
         return ""
     }
     if k == .Arr {
@@ -425,19 +481,61 @@ priv fn rl_encode_ing_spec(doc: JDoc, node: u32) -> str {
     ""
 }
 
+priv fn rl_parse_chance_bps(doc: JDoc, node: u32, default_bps: u16) -> (u16, bool) {
+    if j_kind(doc, node) != .Obj { return (default_bps, false) }
+    let bps_n: u32 = j_get(doc, node, "chance_bps")
+    if j_kind(doc, bps_n) == .Num {
+        return (clamp_i64(j_i64(doc, bps_n, default_bps.to_i64()), 0i64, 10000i64).to_u16(), true)
+    }
+    let ch_n: u32 = j_get(doc, node, "chance")
+    if j_kind(doc, ch_n) == .Num {
+        let ch_x: i64 = j_x1000(doc, ch_n, 1000i64)
+        return (clamp_i64(ch_x * 10i64, 0i64, 10000i64).to_u16(), true)
+    }
+    (default_bps, false)
+}
+
+priv fn rl_parse_amount(doc: JDoc, node: u32, fallback: i64) -> i64 {
+    if j_kind(doc, node) != .Obj { return fallback }
+    let cn: u32 = j_get(doc, node, "count")
+    if j_kind(doc, cn) == .Num {
+        return clamp_i64(j_i64(doc, cn, fallback), 1i64, RL_MAX_AMOUNT)
+    }
+    let an: u32 = j_get(doc, node, "amount")
+    if j_kind(doc, an) == .Num {
+        return clamp_i64(j_i64(doc, an, fallback), 1i64, RL_MAX_AMOUNT)
+    }
+    fallback
+}
+
 priv fn rl_parse_result(doc: JDoc, node: u32) -> (str, i64, u16) {
     let k: JKind = j_kind(doc, node)
     if k == .Str {
         let s: str = j_str(doc, node)
         if s.is_empty() { return ("", 0i64, 10000u16) }
+        if s.starts_with("#") { return (rl_norm_tag_spec(s), 1i64, 10000u16) }
         return (normalize_id(s), 1i64, 10000u16)
     }
     if k != .Obj { return ("", 0i64, 10000u16) }
-    // Handle `{ "item": { "id": ..., "count": ... }, "chance": 0.5 }` (farmersdelight:cutting).
+    // Handle nested `{ "item": { "id": ..., "count": ... }, "chance": 0.5 }` alongside canonical outputs.
     let inner_it: u32 = j_get(doc, node, "item")
-    let ch_x: i64 = if j_get(doc, node, "chance") != NONE_U32 { j_x1000(doc, j_get(doc, node, "chance"), 1000i64) } else { 1000i64 }
-    let ch_bps: u16 = clamp_i64(ch_x * 10i64, 1i64, 10000i64).to_u16()
+    let (ch_bps, _): (u16, bool) = rl_parse_chance_bps(doc, node, 10000u16)
     let target: u32 = if j_kind(doc, inner_it) == .Obj { inner_it } else { node }
+    let fl: str = j_get_str(doc, target, "fluid")
+    if !fl.is_empty() {
+        let amt: i64 = rl_parse_amount(doc, target, rl_parse_amount(doc, node, 1i64))
+        return ("fluid:${normalize_id(fl)}", amt, ch_bps)
+    }
+    let ch: str = j_get_str(doc, target, "chemical")
+    if !ch.is_empty() {
+        let amt: i64 = rl_parse_amount(doc, target, rl_parse_amount(doc, node, 1i64))
+        return ("chemical:${normalize_id(ch)}", amt, ch_bps)
+    }
+    let tg: str = j_get_str(doc, target, "tag")
+    if !tg.is_empty() {
+        let amt: i64 = rl_parse_amount(doc, target, rl_parse_amount(doc, node, 1i64))
+        return (rl_norm_tag_spec(tg), amt, ch_bps)
+    }
     let id: str = j_get_str(doc, target, "id")
     if id.is_empty() { id = j_get_str(doc, target, "item") }
     if id.is_empty() { return ("", 0i64, 10000u16) }
@@ -459,8 +557,143 @@ priv fn rl_parse_result(doc: JDoc, node: u32) -> (str, i64, u16) {
             }
         }
     }
-    let cnt: i64 = clamp_i64(j_get_i64(doc, target, "count", 1i64), 1i64, 99i64)
+    let cnt: i64 = rl_parse_amount(doc, target, rl_parse_amount(doc, node, 1i64))
     (move id, cnt, ch_bps)
+}
+
+priv fn rl_push_custom_input(doc: JDoc, node: u32, force_catalyst: bool, mut ins: Vec<RlEncIn>) {
+    if ins.len() >= 16u64 || node == NONE_U32 { return }
+    let spec: str = rl_encode_ing_spec(doc, node)
+    if spec.is_empty() { return }
+    let amt: i64 = rl_parse_amount(doc, node, 1i64)
+    let is_opt: bool = j_kind(doc, node) == .Obj && j_get_bool(doc, node, "optional", false)
+    let (ch_bps, has_ch): (u16, bool) = rl_parse_chance_bps(doc, node, 10000u16)
+    let is_cat: bool = force_catalyst
+        || (j_kind(doc, node) == .Obj && j_get_bool(doc, node, "catalyst", false))
+        || (has_ch && ch_bps == 0u16)
+    let fl: u8 = (if is_cat { EMID_IFLAG_CATALYST } else { 0u8 })
+        | (if is_opt { EMID_IFLAG_OPTIONAL } else { 0u8 })
+        | (if !is_cat && has_ch && ch_bps < 10000u16 { EMID_IFLAG_HAS_CHANCE } else { 0u8 })
+    ins.push(RlEncIn {
+        slot: ins.len().to_u8()
+        flags: fl
+        amount: amt
+        chance_bps: if is_cat { 0u16 } else { ch_bps }
+        spec: move spec
+    })
+}
+
+priv fn rl_push_custom_input_field(doc: JDoc, key: str, as_list: bool, force_catalyst: bool, mut ins: Vec<RlEncIn>) {
+    let n: u32 = j_get(doc, 0u32, key)
+    if n == NONE_U32 { return }
+    if as_list && j_kind(doc, n) == .Arr {
+        for i in 0u32..j_len(doc, n) {
+            if ins.len() >= 16u64 { break }
+            rl_push_custom_input(doc, j_at(doc, n, i), force_catalyst, mut ins)
+        }
+    } else {
+        rl_push_custom_input(doc, n, force_catalyst, mut ins)
+    }
+}
+
+priv fn rl_push_custom_output_field(doc: JDoc, key: str, mut outs: Vec<(str, i64, u16)>) {
+    let n: u32 = j_get(doc, 0u32, key)
+    if n == NONE_U32 { return }
+    if j_kind(doc, n) == .Arr {
+        for i in 0u32..j_len(doc, n) {
+            if outs.len() >= 8u64 { break }
+            let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_at(doc, n, i))
+            if !oid.is_empty() { outs.push((move oid, ocnt, och)) }
+        }
+    } else if outs.len() < 8u64 {
+        let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, n)
+        if !oid.is_empty() { outs.push((move oid, ocnt, och)) }
+    }
+}
+
+priv fn rl_parse_duration_ticks(doc: JDoc) -> u32 {
+    let keys: [str; 5] = ["duration_ticks", "cookingtime", "duration", "ticks", "time"]
+    for i in 0u64..5u64 {
+        let n: u32 = j_get(doc, 0u32, keys[i])
+        if j_kind(doc, n) == .Num {
+            return clamp_i64(j_i64(doc, n, 0i64), 0i64, RL_MAX_DURATION).to_u32()
+        }
+    }
+    0u32
+}
+
+priv fn rl_parse_energy(doc: JDoc) -> (i64, bool) {
+    let e_n: u32 = j_get(doc, 0u32, "energy")
+    if j_kind(doc, e_n) == .Num {
+        return (clamp_i64(j_i64(doc, e_n, 0i64), 0i64, 1_000_000_000_000i64), false)
+    }
+    let ept_n: u32 = j_get(doc, 0u32, "energy_per_tick")
+    if j_kind(doc, ept_n) == .Num {
+        let v: i64 = clamp_i64(j_i64(doc, ept_n, 0i64), 0i64, 1_000_000_000_000i64)
+        return (v, v > 0i64)
+    }
+    let er_n: u32 = j_get(doc, 0u32, "energy_required")
+    if j_kind(doc, er_n) == .Num {
+        return (clamp_i64(j_i64(doc, er_n, 0i64), 0i64, 1_000_000_000_000i64), false)
+    }
+    // Ignore boolean `per_tick_usage` flags (used for chemical input rate, not energy).
+    let ptu_n: u32 = j_get(doc, 0u32, "per_tick_usage")
+    if j_kind(doc, ptu_n) == .Num {
+        let v: i64 = clamp_i64(j_i64(doc, ptu_n, 0i64), 0i64, 1_000_000_000_000i64)
+        return (v, v > 0i64)
+    }
+    (0i64, false)
+}
+
+priv fn rl_write_rec_ex(
+    mut b: std.bytes.Bytes,
+    rid: str,
+    cat_id: str,
+    erk: u8,
+    w: u8,
+    h: u8,
+    flags0: u8,
+    aux_u32: u32,
+    aux_i32: i32,
+    note: str,
+    ins: [RlEncIn],
+    outs: [(str, i64, u16)],
+    energy_cost: i64,
+    energy_per_tick: bool,
+) {
+    if ins.len() > 16u64 || outs.len() > 8u64 { return }
+    let has_e: bool = energy_cost > 0i64
+    let flags: u8 = if has_e { flags0 | EMID_RFLAG_HAS_ENERGY } else { flags0 }
+    b.push_byte(EMID_REC_RECIPE)
+    b.push_byte(erk)
+    b.push_byte(w)
+    b.push_byte(h)
+    b.push_byte(flags)
+    b.push_u32_le(aux_u32)
+    b.push_u32_le(aux_i32.to_u32())
+    emid_push_str(mut b, rid)
+    emid_push_str(mut b, cat_id)
+    emid_push_str(mut b, note)
+    b.push_byte(ins.len().to_u8())
+    for i in 0u64..ins.len() {
+        b.push_byte(ins[i].slot)
+        b.push_byte(ins[i].flags)
+        b.push_u32_le(clamp_i64(ins[i].amount, 1i64, RL_MAX_AMOUNT).to_u32())
+        emid_push_str(mut b, ins[i].spec)
+        if (ins[i].flags & EMID_IFLAG_HAS_CHANCE) != 0u8 {
+            b.push_u16_le(ins[i].chance_bps)
+        }
+    }
+    b.push_byte(outs.len().to_u8())
+    for i in 0u64..outs.len() {
+        emid_push_str(mut b, outs[i].0)
+        b.push_u32_le(clamp_i64(outs[i].1, 1i64, RL_MAX_AMOUNT).to_u32())
+        b.push_u16_le(outs[i].2)
+    }
+    if has_e {
+        b.push_u64_le(energy_cost.to_u64())
+        b.push_byte(if energy_per_tick { 1u8 } else { 0u8 })
+    }
 }
 
 priv fn rl_write_rec(
@@ -491,16 +724,104 @@ priv fn rl_write_rec(
     b.push_byte(ins.len().to_u8())
     for i in 0u64..ins.len() {
         b.push_byte(ins[i].0) // slot_idx
-        b.push_byte(ins[i].1) // catalyst (0/1)
-        b.push_u32_le(clamp_i64(ins[i].2, 1i64, 1_000_000i64).to_u32())
+        b.push_byte(ins[i].1) // EMID_IFLAG_*
+        b.push_u32_le(clamp_i64(ins[i].2, 1i64, RL_MAX_AMOUNT).to_u32())
         emid_push_str(mut b, ins[i].3)
     }
     b.push_byte(outs.len().to_u8())
     for i in 0u64..outs.len() {
         emid_push_str(mut b, outs[i].0)
-        b.push_u32_le(clamp_i64(outs[i].1, 1i64, 1_000_000i64).to_u32())
+        b.push_u32_le(clamp_i64(outs[i].1, 1i64, RL_MAX_AMOUNT).to_u32())
         b.push_u16_le(outs[i].2)
     }
+}
+
+/// Parses one `data/*/marrow_recipe_category/*.json` document and appends an `EMID_REC_CATEGORY` record.
+pub fn emid_encode_category_json(mut b: std.bytes.Bytes, fallback_id: str, raw: [u8]) {
+    let .Some(doc) = json_parse(raw) else { return }
+    if j_kind(doc, 0u32) != .Obj { return }
+    let id0: str = j_get_str(doc, 0u32, "id")
+    let id: str = normalize_id(if id0.is_empty() { fallback_id } else { id0 })
+    if id.is_empty() || id.len() > 256u64 { return }
+    let title_key: str = j_get_str(doc, 0u32, "title_key")
+    let title: str = j_get_str(doc, 0u32, "title")
+    let icon0: str = j_get_str(doc, 0u32, "icon")
+    let icon: str = if icon0.is_empty() { "" } else { normalize_id(icon0) }
+    let layout: str = j_get_str(doc, 0u32, "layout")
+    let eu_raw: str = j_get_str(doc, 0u32, "energy_unit")
+    let eu: str = if eu_raw.trim().is_empty() { "" } else { normalize_energy_unit(eu_raw) }
+    let so_i64: i64 = clamp_i64(j_get_i64(doc, 0u32, "sort_order", 0i64), -2147483648i64, 2147483647i64)
+    let so: i32 = so_i64.to_i32()
+    let ws: Vec<u64> = Vec.new<u64>()
+    let ws_n: u32 = j_get(doc, 0u32, "workstations")
+    if j_kind(doc, ws_n) == .Arr {
+        for i in 0u32..j_len(doc, ws_n) {
+            if ws.len() >= 256u64 { break }
+            let s: str = j_str(doc, j_at(doc, ws_n, i))
+            if s.is_empty() { continue }
+            let wh: u64 = prim.id_hash_full(normalize_id(s))
+            if wh != 0u64 && !ws.contains(wh) { ws.push(wh) }
+        }
+    }
+    let self_h: u64 = prim.id_hash_full(id)
+    let al: Vec<u64> = Vec.new<u64>()
+    let al_n: u32 = j_get(doc, 0u32, "aliases")
+    if j_kind(doc, al_n) == .Arr {
+        for i in 0u32..j_len(doc, al_n) {
+            if al.len() >= 64u64 { break }
+            let s: str = j_str(doc, j_at(doc, al_n, i))
+            if s.is_empty() { continue }
+            let ah: u64 = prim.id_hash_full(normalize_id(s))
+            if ah != 0u64 && ah != self_h && !al.contains(ah) { al.push(ah) }
+        }
+    }
+    b.push_byte(EMID_REC_CATEGORY)
+    b.push_u32_le(so.to_u32())
+    emid_push_str(mut b, id)
+    emid_push_str(mut b, title_key)
+    emid_push_str(mut b, title)
+    emid_push_str(mut b, icon)
+    emid_push_str(mut b, layout)
+    emid_push_str(mut b, eu)
+    b.push_u16_le(ws.len().to_u16())
+    for i in 0u64..ws.len() { b.push_u64_le(ws[i]) }
+    b.push_u16_le(al.len().to_u16())
+    for i in 0u64..al.len() { b.push_u64_le(al[i]) }
+}
+
+/// Applies one `data/*/marrow_recipe_category/*.json` document directly into `rx`.
+/// Returns the registered `cat_idx`, or `NONE_U32` when `raw` is invalid.
+pub fn ridx_apply_category_json(mut rx: EmiRecipeIndex, cat: EmiCatalog, fallback_id: str, raw: [u8]) -> u32 {
+    let .Some(doc) = json_parse(raw) else { return NONE_U32 }
+    if j_kind(doc, 0u32) != .Obj { return NONE_U32 }
+    let id0: str = j_get_str(doc, 0u32, "id")
+    let id: str = normalize_id(if id0.is_empty() { fallback_id } else { id0 })
+    if id.is_empty() || id.len() > 256u64 { return NONE_U32 }
+    let title_key: str = j_get_str(doc, 0u32, "title_key")
+    let title: str = j_get_str(doc, 0u32, "title")
+    let icon: str = j_get_str(doc, 0u32, "icon")
+    let layout: str = j_get_str(doc, 0u32, "layout")
+    let eu: str = j_get_str(doc, 0u32, "energy_unit")
+    let so: i32 = clamp_i64(j_get_i64(doc, 0u32, "sort_order", 0i64), -2147483648i64, 2147483647i64).to_i32()
+    let ci: u32 = ridx_upsert_category_meta(mut rx, cat, id, title_key, title, icon, 0u64, so, layout, eu, NONE_U32)
+    if ci == NONE_U32 { return NONE_U32 }
+    let ws_n: u32 = j_get(doc, 0u32, "workstations")
+    if j_kind(doc, ws_n) == .Arr {
+        for i in 0u32..j_len(doc, ws_n) {
+            if i >= 256u32 { break }
+            let s: str = j_str(doc, j_at(doc, ws_n, i))
+            if !s.is_empty() { ridx_add_workstation(mut rx, ci, s) }
+        }
+    }
+    let al_n: u32 = j_get(doc, 0u32, "aliases")
+    if j_kind(doc, al_n) == .Arr {
+        for i in 0u32..j_len(doc, al_n) {
+            if i >= 64u32 { break }
+            let s: str = j_str(doc, j_at(doc, al_n, i))
+            if !s.is_empty() { ridx_add_category_alias_hash(mut rx, ci, prim.id_hash_full(normalize_id(s))) }
+        }
+    }
+    ci
 }
 
 /// Parses one recipe JSON (`data/*/recipe/*.json` or `marrow_recipe/*.json`) and appends to `b`.
@@ -680,45 +1001,44 @@ pub fn emid_encode_recipe_json(mut b: std.bytes.Bytes, rid: str, raw: [u8]) {
             [(0u8, 0u8, 1i64, inp), (1u8, 0u8, 1i64, rea)], [(oid, ocnt, och)])
         return
     }
-    // Generic modded processing recipe (`farmersdelight:cooking`, `farmersdelight:cutting`, etc.).
+    // Generic modded processing recipe (canonical `marrow_recipe` schema plus legacy fields).
     if !ty.starts_with("minecraft:") && ty != "marrow:custom_crafting" {
-        let ins: Vec<(u8, u8, i64, str)> = Vec.new<(u8, u8, i64, str)>()
-        let arr: u32 = j_get(doc, 0u32, "ingredients")
-        if j_kind(doc, arr) == .Arr {
-            for i in 0u32..j_len(doc, arr) {
-                if ins.len() >= 12u64 { break }
-                let spec: str = rl_encode_ing_spec(doc, j_at(doc, arr, i))
-                if !spec.is_empty() { ins.push((ins.len().to_u8(), 0u8, 1i64, move spec)) }
-            }
-        } else {
-            let one: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "ingredient"))
-            if !one.is_empty() { ins.push((0u8, 0u8, 1i64, move one)) }
-        }
-        let cont: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "container"))
-        if !cont.is_empty() && ins.len() < 14u64 {
-            ins.push((ins.len().to_u8(), 0u8, 1i64, move cont))
-        }
-        let tool: str = rl_encode_ing_spec(doc, j_get(doc, 0u32, "tool"))
-        if !tool.is_empty() && ins.len() < 15u64 {
-            ins.push((ins.len().to_u8(), 1u8, 1i64, move tool))
-        }
+        let ins: Vec<RlEncIn> = Vec.new<RlEncIn>()
+        rl_push_custom_input_field(doc, "inputs", true, false, mut ins)
+        rl_push_custom_input_field(doc, "ingredients", true, false, mut ins)
+        rl_push_custom_input_field(doc, "ingredient", false, false, mut ins)
+        rl_push_custom_input_field(doc, "input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "item_input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "main_input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "extra_input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "secondary_input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "left_input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "right_input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "fluid_input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "chemical_input", false, false, mut ins)
+        rl_push_custom_input_field(doc, "container", false, false, mut ins)
+        rl_push_custom_input_field(doc, "tool", false, true, mut ins)
+        rl_push_custom_input_field(doc, "catalyst", false, true, mut ins)
+
         let outs: Vec<(str, i64, u16)> = Vec.new<(str, i64, u16)>()
-        let rn: u32 = j_get(doc, 0u32, "result")
-        if j_kind(doc, rn) == .Arr {
-            for i in 0u32..j_len(doc, rn) {
-                if outs.len() >= 6u64 { break }
-                let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, j_at(doc, rn, i))
-                if !oid.is_empty() { outs.push((move oid, ocnt, och)) }
-            }
-        } else {
-            let (oid, ocnt, och): (str, i64, u16) = rl_parse_result(doc, rn)
-            if !oid.is_empty() { outs.push((move oid, ocnt, och)) }
-        }
+        rl_push_custom_output_field(doc, "outputs", mut outs)
+        rl_push_custom_output_field(doc, "result", mut outs)
+        rl_push_custom_output_field(doc, "results", mut outs)
+        rl_push_custom_output_field(doc, "output", mut outs)
+        rl_push_custom_output_field(doc, "item_output", mut outs)
+        rl_push_custom_output_field(doc, "main_output", mut outs)
+        rl_push_custom_output_field(doc, "secondary_output", mut outs)
+        rl_push_custom_output_field(doc, "fluid_output", mut outs)
+        rl_push_custom_output_field(doc, "chemical_output", mut outs)
+        rl_push_custom_output_field(doc, "left_output", mut outs)
+        rl_push_custom_output_field(doc, "right_output", mut outs)
+
         if ins.is_empty() || outs.is_empty() { return }
-        let ticks: u32 = clamp_i64(j_get_i64(doc, 0u32, "cookingtime", 0i64), 0i64, 72000i64).to_u32()
+        let ticks: u32 = rl_parse_duration_ticks(doc)
+        let (e_cost, e_pt): (i64, bool) = rl_parse_energy(doc)
         let xp_n: u32 = j_get(doc, 0u32, "experience")
-        let xp: i32 = if xp_n != NONE_U32 { clamp_i64(j_x1000(doc, xp_n, 0i64), 0i64, 1_000_000i64).to_i32() } else { 0i32 }
-        rl_write_rec(mut b, rid, ty, ERK_CUSTOM, 0u8, 0u8, 1u8, ticks, xp, "", ins.view_of(), outs.view_of())
+        let xp: i32 = if j_kind(doc, xp_n) == .Num { clamp_i64(j_x1000(doc, xp_n, 0i64), 0i64, 1_000_000i64).to_i32() } else { 0i32 }
+        rl_write_rec_ex(mut b, rid, ty, ERK_CUSTOM, 0u8, 0u8, EMID_RFLAG_SUPPORTS_TREE, ticks, xp, "", ins.view_of(), outs.view_of(), e_cost, e_pt)
     }
 }
 
@@ -828,28 +1148,155 @@ pub fn resolve_ing_spec(cat: EmiCatalog, spec: str, allow_block_tag: bool) -> (V
                 }
             }
         } else {
-            let ei: u32 = catalog_find(cat, prim.id_hash_full(p))
+            let clean: str = parse_emi_stack_spec(p)
+            let ei: u32 = catalog_find(cat, prim.id_hash_full(clean))
             if ei != NONE_U32 && !atoms.contains(ei) { atoms.push(ei) }
         }
     }
     (move atoms, single_tag)
 }
 
+priv fn rl_seed_prefixed_spec(mut cat: EmiCatalog, spec: str) -> u32 {
+    if !spec.contains("fluid:") && !spec.contains("chemical:") { return 0u32 }
+    let added: u32 = 0u32
+    let parts: Vec<str> = spec.split("|")
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].clone()
+        if p.starts_with("fluid:") {
+            let id: str = normalize_id(p[6u64..p.len()].clone())
+            let h: u64 = prim.id_hash_full(id)
+            if !id.is_empty() && catalog_find(cat, h) == NONE_U32 {
+                if catalog_ensure_volumetric(mut cat, h, id, .Fluid) != NONE_U32 { added += 1u32 }
+            }
+        } else if p.starts_with("chemical:") {
+            let id: str = normalize_id(p[9u64..p.len()].clone())
+            let h: u64 = prim.id_hash_full(id)
+            if !id.is_empty() && catalog_find(cat, h) == NONE_U32 {
+                if catalog_ensure_volumetric(mut cat, h, id, .Chemical) != NONE_U32 { added += 1u32 }
+            }
+        }
+    }
+    added
+}
+
+/// Seeds any `fluid:` or `chemical:` entries referenced by `EMID_REC_RECIPE` records into `cat`
+/// when absent from `VCAT`. Returns the number of newly added catalog entries.
+pub fn emid_seed_resources(mut cat: EmiCatalog, raw: [u8]) -> u32 {
+    if raw.len() < 8u64 || wire.get_u32_le(raw, 0u64) != EMID_MAGIC || wire.get_u16_le(raw, 4u64) != 1u16 {
+        return 0u32
+    }
+    let pos: u64 = 8u64
+    let added: u32 = 0u32
+    while pos < raw.len() {
+        let tag: u8 = raw[pos]
+        pos += 1u64
+        if tag == EMID_REC_END { break }
+        if tag == EMID_REC_FUEL_BUCKET {
+            if pos + 5u64 > raw.len() { break }
+            pos += 5u64
+        } else if tag == EMID_REC_COMPOST_BUCKET {
+            if pos + 3u64 > raw.len() { break }
+            pos += 3u64
+        } else if tag == EMID_REC_ENCHANT {
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            if pos + 2u64 > raw.len() { break }
+            pos += 2u64
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+        } else if tag == EMID_REC_CRAFT_PROPS {
+            if pos + 37u64 > raw.len() { break }
+            let rn: u64 = raw[pos + 36u64].to_u64()
+            pos += 37u64
+            if rn > 32u64 || pos + rn * 8u64 > raw.len() { break }
+            pos += rn * 8u64
+        } else if tag == EMID_REC_TRANSFORM {
+            if pos >= raw.len() { break }
+            pos += 1u64
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+        } else if tag == EMID_REC_CATEGORY {
+            if pos + 4u64 > raw.len() { break }
+            pos += 4u64
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            if pos + 2u64 > raw.len() { break }
+            let wn: u64 = wire.get_u16_le(raw, pos).to_u64()
+            pos += 2u64
+            if wn > 256u64 || pos + wn * 8u64 > raw.len() { break }
+            pos += wn * 8u64
+            if pos + 2u64 > raw.len() { break }
+            let an: u64 = wire.get_u16_le(raw, pos).to_u64()
+            pos += 2u64
+            if an > 64u64 || pos + an * 8u64 > raw.len() { break }
+            pos += an * 8u64
+        } else if tag == EMID_REC_RECIPE {
+            if pos + 12u64 > raw.len() { break }
+            let fl: u8 = raw[pos + 3u64]
+            pos += 12u64
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            let .Some(_) = emid_read_str(raw, mut pos) else { break }
+            if pos >= raw.len() { break }
+            let in_n: u64 = raw[pos].to_u64()
+            pos += 1u64
+            let ok: bool = true
+            for _ in 0u64..in_n {
+                if pos + 6u64 > raw.len() {
+                    ok = false
+                    break
+                }
+                let ifl: u8 = raw[pos + 1u64]
+                pos += 6u64
+                let .Some(spec) = emid_read_str(raw, mut pos) else {
+                    ok = false
+                    break
+                }
+                if (ifl & EMID_IFLAG_HAS_CHANCE) != 0u8 {
+                    if pos + 2u64 > raw.len() {
+                        ok = false
+                        break
+                    }
+                    pos += 2u64
+                }
+                added += rl_seed_prefixed_spec(mut cat, spec)
+            }
+            if !ok || pos >= raw.len() { break }
+            let out_n: u64 = raw[pos].to_u64()
+            pos += 1u64
+            for _ in 0u64..out_n {
+                let .Some(oid) = emid_read_str(raw, mut pos) else {
+                    ok = false
+                    break
+                }
+                if pos + 6u64 > raw.len() {
+                    ok = false
+                    break
+                }
+                pos += 6u64
+                added += rl_seed_prefixed_spec(mut cat, oid)
+            }
+            if !ok { break }
+            if (fl & EMID_RFLAG_HAS_ENERGY) != 0u8 {
+                if pos + 9u64 > raw.len() { break }
+                pos += 9u64
+            }
+        } else {
+            break
+        }
+    }
+    added
+}
+
 priv fn rl_ensure_custom_cat(mut rx: EmiRecipeIndex, cat: EmiCatalog, cat_id: str) -> u32 {
-    let h: u64 = prim.id_hash_full(cat_id)
-    if rx.cat_by_hash.lookup(h) is .Some(i) { return i }
-    if cat_id == "farmersdelight:cooking" {
-        let ci: u32 = ridx_add_category(mut rx, cat, cat_id, "Cooking Pot", "farmersdelight:cooking_pot", -500i32, .None, NONE_U32)
-        ridx_add_workstation(mut rx, ci, "farmersdelight:cooking_pot")
-        return ci
-    }
-    if cat_id == "farmersdelight:cutting" {
-        let ci: u32 = ridx_add_category(mut rx, cat, cat_id, "Cutting Board", "farmersdelight:cutting_board", -490i32, .None, NONE_U32)
-        ridx_add_workstation(mut rx, ci, "farmersdelight:cutting_board")
-        return ci
-    }
-    let (_, path): (str, str) = split_id(cat_id)
-    ridx_add_category(mut rx, cat, cat_id, title_case_path(path), "minecraft:crafting_table", 0i32, .None, NONE_U32)
+    let norm: str = normalize_id(cat_id)
+    let h: u64 = prim.id_hash_full(norm)
+    if ridx_find_category(rx, h) is .Some(i) { return i }
+    let (_, path): (str, str) = split_id(norm)
+    ridx_add_category(mut rx, cat, norm, title_case_path(path), "minecraft:crafting_table", 0i32, .None, NONE_U32)
 }
 
 /// Second pass of `EMID` decoding: inserts all recipes and `block_transformer` world interactions.
@@ -912,6 +1359,35 @@ pub fn emid_apply_recipes(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8]) ->
             if ridx_push_recipe(mut rx, cat, rid, c_world, .WorldInteraction, 0u8, 0u8, true, false, [li, ri_sl], [r_out], 0u32, 1i32, 0u64, "", NONE_U32) != NONE_U32 {
                 added += 1u32
             }
+        } else if tag == EMID_REC_CATEGORY {
+            if pos + 4u64 > raw.len() { break }
+            let so: i32 = wire.get_i32_le(raw, pos)
+            pos += 4u64
+            let .Some(cid) = emid_read_str(raw, mut pos) else { break }
+            let .Some(tkey) = emid_read_str(raw, mut pos) else { break }
+            let .Some(title) = emid_read_str(raw, mut pos) else { break }
+            let .Some(icon) = emid_read_str(raw, mut pos) else { break }
+            let .Some(layout) = emid_read_str(raw, mut pos) else { break }
+            let .Some(eu) = emid_read_str(raw, mut pos) else { break }
+            if pos + 2u64 > raw.len() { break }
+            let wn: u64 = wire.get_u16_le(raw, pos).to_u64()
+            pos += 2u64
+            if wn > 256u64 || pos + wn * 8u64 > raw.len() { break }
+            let ci: u32 = ridx_upsert_category_meta(mut rx, cat, cid, tkey, title, icon, 0u64, so, layout, eu, NONE_U32)
+            for wi in 0u64..wn {
+                let wh: u64 = wire.get_u64_le(raw, pos + wi * 8u64)
+                if ci != NONE_U32 { ridx_add_workstation_hash(mut rx, ci, wh) }
+            }
+            pos += wn * 8u64
+            if pos + 2u64 > raw.len() { break }
+            let an: u64 = wire.get_u16_le(raw, pos).to_u64()
+            pos += 2u64
+            if an > 64u64 || pos + an * 8u64 > raw.len() { break }
+            for ai in 0u64..an {
+                let ah: u64 = wire.get_u64_le(raw, pos + ai * 8u64)
+                if ci != NONE_U32 { ridx_add_category_alias_hash(mut rx, ci, ah) }
+            }
+            pos += an * 8u64
         } else if tag == EMID_REC_RECIPE {
             if pos + 12u64 > raw.len() { break }
             let erk: u8 = raw[pos]
@@ -929,42 +1405,80 @@ pub fn emid_apply_recipes(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8]) ->
             pos += 1u64
             let ins: Vec<IngredientSlot> = Vec.with_capacity<IngredientSlot>(in_n)
             let bad: bool = false
+            let trunc: bool = false
             for _ in 0u64..in_n {
                 if pos + 6u64 > raw.len() {
-                    bad = true
+                    trunc = true
                     break
                 }
                 let sidx: u8 = raw[pos]
-                let is_c: bool = raw[pos + 1u64] != 0u8
+                let ifl: u8 = raw[pos + 1u64]
+                let is_c: bool = (ifl & EMID_IFLAG_CATALYST) != 0u8
+                let is_opt: bool = (ifl & EMID_IFLAG_OPTIONAL) != 0u8
                 let amt: i64 = wire.get_u32_le(raw, pos + 2u64).to_i64()
                 pos += 6u64
                 let .Some(spec) = emid_read_str(raw, mut pos) else {
-                    bad = true
+                    trunc = true
                     break
                 }
+                let in_ch: u16 = if is_c { 0u16 } else { 10000u16 }
+                if (ifl & EMID_IFLAG_HAS_CHANCE) != 0u8 {
+                    if pos + 2u64 > raw.len() {
+                        trunc = true
+                        break
+                    }
+                    in_ch = wire.get_u16_le(raw, pos)
+                    if in_ch > 10000u16 { in_ch = 10000u16 }
+                    pos += 2u64
+                }
                 let (atoms, th): (Vec<u32>, u64) = resolve_ing_spec(cat, spec, false)
-                if atoms.is_empty() { bad = true }
-                else { ins.push(ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, amt, is_c, sidx)) }
+                if atoms.is_empty() {
+                    if !is_opt { bad = true }
+                } else {
+                    let sl: IngredientSlot = ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, amt, is_c, sidx)
+                    sl.optional = is_opt
+                    sl.chance_bps = in_ch
+                    ins.push(sl)
+                }
             }
-            if pos >= raw.len() { break }
+            if trunc || pos >= raw.len() { break }
             let out_n: u64 = raw[pos].to_u64()
             pos += 1u64
             let outs: Vec<OutputSlot> = Vec.with_capacity<OutputSlot>(out_n)
             for _ in 0u64..out_n {
                 let .Some(oid) = emid_read_str(raw, mut pos) else {
-                    bad = true
+                    trunc = true
                     break
                 }
                 if pos + 6u64 > raw.len() {
-                    bad = true
+                    trunc = true
                     break
                 }
                 let amt: i64 = wire.get_u32_le(raw, pos).to_i64()
-                let ch: u16 = wire.get_u16_le(raw, pos + 4u64)
+                let ch0: u16 = wire.get_u16_le(raw, pos + 4u64)
+                let ch: u16 = if ch0 > 10000u16 { 10000u16 } else { ch0 }
                 pos += 6u64
-                let oe: u32 = catalog_find(cat, prim.id_hash_full(oid))
+                let clean_oid: str = parse_emi_stack_spec(oid)
+                let oe: u32 = if clean_oid.starts_with("#") {
+                    let th: u64 = prim.id_hash_full(clean_oid[1u64..clean_oid.len()].clone())
+                    if cat.tag_by_hash.lookup(th) is .Some(ti) {
+                        if !cat.tags[ti.to_u64()].members.is_empty() { cat.tags[ti.to_u64()].members[0u64] } else { NONE_U32 }
+                    } else { NONE_U32 }
+                } else {
+                    catalog_find(cat, prim.id_hash_full(clean_oid))
+                }
                 if oe == NONE_U32 { bad = true }
                 else { outs.push(OutputSlot { entry_idx: oe, amount: amt, chance_bps: ch }) }
+            }
+            if trunc { break }
+            let e_cost: i64 = 0i64
+            let e_pt: bool = false
+            if (fl & EMID_RFLAG_HAS_ENERGY) != 0u8 {
+                if pos + 9u64 > raw.len() { break }
+                let eu64: u64 = wire.get_u64_le(raw, pos)
+                e_cost = if eu64 > 0x7FFF_FFFF_FFFF_FFFFu64 { 0x7FFF_FFFF_FFFF_FFFFi64 } else { eu64.to_i64() }
+                e_pt = e_cost > 0i64 && raw[pos + 8u64] != 0u8
+                pos += 9u64
             }
             if bad || ins.is_empty() || outs.is_empty() { continue }
             let kind: RecipeKind = if erk == ERK_SHAPED { .CraftingShaped }
@@ -979,9 +1493,12 @@ pub fn emid_apply_recipes(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8]) ->
                 else if erk == ERK_BREWING { .Brewing }
                 else { .Custom }
             let cat_idx: u32 = rl_ensure_custom_cat(mut rx, cat, cid)
-            let sup_tree: bool = (fl & 1u8) != 0u8
-            let is_spec: bool = (fl & 2u8) != 0u8
-            if ridx_push_recipe(mut rx, cat, rid, cat_idx, kind, w, h, sup_tree, is_spec, ins.view_of(), outs.view_of(), aux_u, aux_i, 0u64, note, NONE_U32) != NONE_U32 {
+            let sup_tree: bool = (fl & EMID_RFLAG_SUPPORTS_TREE) != 0u8
+            let is_spec: bool = (fl & EMID_RFLAG_SPECIAL) != 0u8
+            let nri: u32 = ridx_push_recipe(mut rx, cat, rid, cat_idx, kind, w, h, sup_tree, is_spec, ins.view_of(), outs.view_of(), aux_u, aux_i, 0u64, note, NONE_U32)
+            if nri != NONE_U32 {
+                rx.recipes[nri.to_u64()].energy_cost = e_cost
+                rx.recipes[nri.to_u64()].energy_per_tick = e_pt
                 added += 1u32
             }
         } else {
@@ -991,34 +1508,200 @@ pub fn emid_apply_recipes(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8]) ->
     added
 }
 
-/// Loads `MRC2` v2 recipes (from `ui.vanilla_recipes_mrc2_hex` or `.clot` section 11).
-/// Also records `mrcp_id` for `marrow:recipe_transfer` (Tom's Simple Storage).
-pub fn ridx_load_mrcp(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8], prefix: str, add_missing: bool) -> u32 {
+priv fn rl_utf8_or_empty(raw: [u8]) -> str {
+    if raw.is_empty() { return "" }
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+priv fn rl_load_mrcc_from_view(mut rx: EmiRecipeIndex, cat: EmiCatalog, view: craft.MrcpView, raw: [u8]) -> u32 {
+    let cc: u32 = craft.MrcpView.category_count(view)
+    if cc == 0u32 { return 0u32 }
+    let loaded: u32 = 0u32
+    for i in 0u32..cc {
+        let .Some(mc) = craft.MrcpView.category_at(view, raw, i) else { continue }
+        let id: str = rl_utf8_or_empty(craft.MrcpView.category_id_bytes(view, raw, i))
+        if id.is_empty() { continue }
+        let title_key: str = rl_utf8_or_empty(craft.MrcpView.category_title_key_bytes(view, raw, i))
+        let title: str = rl_utf8_or_empty(craft.MrcpView.category_title_bytes(view, raw, i))
+        let icon: str = rl_utf8_or_empty(craft.MrcpView.category_icon_bytes(view, raw, i))
+        let layout: str = rl_utf8_or_empty(craft.MrcpView.category_layout_bytes(view, raw, i))
+        let eu: str = rl_utf8_or_empty(craft.MrcpView.category_energy_unit_bytes(view, raw, i))
+        let ci: u32 = ridx_upsert_category_meta(mut rx, cat, id, title_key, title, icon, mc.icon_hash, mc.sort_order, layout, eu, NONE_U32)
+        if ci == NONE_U32 { continue }
+        if mc.type_hash != 0u64 && !rx.cat_by_hash.contains(mc.type_hash) {
+            rx.cat_by_hash.insert(mc.type_hash, ci)
+        }
+        for wi in 0u16..mc.workstation_count {
+            if craft.MrcpView.category_workstation_at(view, raw, i, wi) is .Some(wh) {
+                ridx_add_workstation_hash(mut rx, ci, wh)
+            }
+        }
+        for ai in 0u16..mc.alias_count {
+            if craft.MrcpView.category_alias_at(view, raw, i, ai) is .Some(ah) {
+                ridx_add_category_alias_hash(mut rx, ci, ah)
+            }
+        }
+        loaded += 1u32
+    }
+    loaded
+}
+
+/// Loads `MRCC` v1 category, workstation, and alias metadata from an `MRC2` blob into `rx`.
+/// Returns the number of `MRCC` category records applied (`0` on legacy/signed blobs without `MRCC`).
+pub fn ridx_load_mrcp_categories(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8]) -> u32 {
     if raw.is_empty() { return 0u32 }
     let .Ok(view) = craft.MrcpView.open_any(raw) else { return 0u32 }
+    rl_load_mrcc_from_view(mut rx, cat, view, raw)
+}
+
+priv fn rl_extract_payload_type(payload: [u8]) -> str {
+    if payload.is_empty() || payload.len() > 65_536u64 { return "" }
+    let .Some(doc) = json_parse(payload) else { return "" }
+    if j_kind(doc, 0u32) != .Obj { return "" }
+    let ty: str = j_get_str(doc, 0u32, "type")
+    if ty.is_empty() { "" } else { normalize_id(ty) }
+}
+
+priv fn rl_find_payload_id_for_hash(payload: [u8], target_hash: u64) -> str {
+    if target_hash == 0u64 || payload.is_empty() || payload.len() > 65_536u64 { return "" }
+    let .Some(doc) = json_parse(payload) else { return "" }
+    for i in 0u64..doc.strings.len() {
+        let s: str = doc.strings[i].clone()
+        if s.is_empty() || s.len() > 256u64 { continue }
+        let norm: str = normalize_id(s)
+        if is_valid_id(norm) && prim.id_hash_full(norm) == target_hash {
+            return norm
+        }
+    }
+    ""
+}
+
+priv fn rl_resolve_or_seed_volumetric(mut cat: EmiCatalog, key: u64, kind: StackKind, payload: [u8]) -> u32 {
+    if key == 0u64 { return NONE_U32 }
+    let existing: u32 = catalog_find(cat, key)
+    if existing != NONE_U32 { return existing }
+    let hint: str = rl_find_payload_id_for_hash(payload, key)
+    catalog_ensure_volumetric(mut cat, key, hint, kind)
+}
+
+priv fn rl_resolve_mrcp_custom_cat(
+    mut rx: EmiRecipeIndex,
+    cat: EmiCatalog,
+    view: craft.MrcpView,
+    raw: [u8],
+    cat_hash: u64,
+    payload: [u8],
+) -> u32 {
+    if cat_hash != 0u64 {
+        if craft.MrcpView.find_category_or_alias(view, raw, cat_hash) is .Some(mci) {
+            let cid: str = rl_utf8_or_empty(craft.MrcpView.category_id_bytes(view, raw, mci))
+            if !cid.is_empty() {
+                if ridx_find_category(rx, prim.id_hash_full(normalize_id(cid))) is .Some(ci) {
+                    return ci
+                }
+            }
+        }
+        if ridx_find_category(rx, cat_hash) is .Some(ci) {
+            return ci
+        }
+    }
+    // Legacy no-MRCC blob: prefer `"type"` from preserved compact JSON payload when present.
+    let pty: str = rl_extract_payload_type(payload)
+    if !pty.is_empty() {
+        let ci: u32 = rl_ensure_custom_cat(mut rx, cat, pty)
+        if cat_hash != 0u64 {
+            ridx_add_category_alias_hash(mut rx, ci, cat_hash)
+        }
+        return ci
+    }
+    // Distinct per-`cat_hash` fallback so unrelated custom recipe types never collapse together.
+    if cat_hash != 0u64 {
+        let hex: str = format_hex_u64(cat_hash)
+        let short_hex: str = hex[0u64..8u64].clone()
+        let cid: str = "emi:custom/$hex"
+        let ci: u32 = ridx_add_category(mut rx, cat, cid, "Processing $short_hex", "minecraft:crafting_table", 0i32, .None, NONE_U32)
+        ridx_add_category_alias_hash(mut rx, ci, cat_hash)
+        return ci
+    }
+    rl_ensure_custom_cat(mut rx, cat, "emi:processing")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rl_typed_output_chance_bps(os: craft.MrcpTypedOutput, is_compact: bool) -> u16 {
+    if is_compact {
+        if os.chance_q16 == 65535u16 { return 10000u16 }
+        if os.chance_q16 == 0u16 { return 0u16 }
+        return if os.chance_bps > 10000u16 { 10000u16 } else { os.chance_bps }
+    }
+    if os.chance_bps == 0u16 { 10000u16 }
+    else if os.chance_bps > 10000u16 { 10000u16 }
+    else { os.chance_bps }
+}
+
+/// Loads `MRCC` v1 categories and typed `MRC2` v2 recipes (from `ui.vanilla_recipes_mrc2_hex`
+/// or `.clot` section 11). Preserves `Fluid`/`Chemical` amounts verbatim in `mB`, records
+/// `mrcp_id` and `recipe_id_hash` for deduplication and `marrow:recipe_transfer`, and seeds
+/// missing `Fluid`/`Chemical` entries into `cat`.
+pub fn ridx_load_mrcp(mut rx: EmiRecipeIndex, mut cat: EmiCatalog, raw: [u8], prefix: str, add_missing: bool) -> u32 {
+    if raw.is_empty() { return 0u32 }
+    let .Ok(view) = craft.MrcpView.open_any(raw) else { return 0u32 }
+    let _ = rl_load_mrcc_from_view(mut rx, cat, view, raw)
+    let is_compact: bool = craft.MrcpView.is_compact(view)
     let rc: u32 = craft.MrcpView.recipe_count(view)
     let added: u32 = 0u32
     for ri in 0u32..rc {
         let .Some(rec) = craft.MrcpView.recipe_at(view, raw, ri) else { continue }
         if rec.out_len == 0u16 || rec.in_len == 0u16 { continue }
-        let nb: [u8] = craft.MrcpView.recipe_name_bytes(view, raw, ri)
-        let rname: str = if !nb.is_empty() { std.text.from_utf8_slice(nb) ?? "" } else { "" }
-        if !rname.is_empty() {
-            let rh: u64 = prim.id_hash_full(rname)
-            rx.mrcp_ids.insert(rh, rec.id)
-            if rx.by_id.lookup(rh) is .Some(existing) {
-                rx.recipes[existing.to_u64()].mrcp_id = rec.id
+        let rname: str = rl_utf8_or_empty(craft.MrcpView.recipe_name_bytes(view, raw, ri))
+        let rid_h_opt: Option<u64> = craft.MrcpView.recipe_id_hash(view, raw, ri)
+        let rid_h: u64 = rid_h_opt ?? (if !rname.is_empty() { prim.id_hash_full(rname) } else { 0u64 })
+        let e_cost: i64 = if rec.energy_cost > 0i64 { rec.energy_cost } else { 0i64 }
+        let e_pt: bool = e_cost > 0i64 && craft.MrcpView.recipe_is_energy_per_tick(view, raw, ri)
+        if rid_h != 0u64 {
+            rx.mrcp_ids.insert(rid_h, rec.id)
+            let ex_opt: Option<u32> = match rx.by_id.lookup(rid_h) {
+                .Some(i) => .Some(i)
+                .None => rx.by_mrcp_id_hash.lookup(rid_h)
+            }
+            if ex_opt is .Some(existing) {
+                let eu: u64 = existing.to_u64()
+                rx.recipes[eu].mrcp_id = rec.id
+                if rid_h_opt is .Some(ch) {
+                    rx.recipes[eu].mrcp_id_hash = ch
+                    rx.by_mrcp_id_hash.insert(ch, existing)
+                }
+                if rx.recipes[eu].energy_cost == 0i64 && e_cost > 0i64 {
+                    rx.recipes[eu].energy_cost = e_cost
+                    rx.recipes[eu].energy_per_tick = e_pt
+                }
                 continue
             }
         }
-        // Match existing recipe by (kind, primary output, in_len) to attach `mrcp_id` when compact MRC2 omits name.
-        let .Some(out0) = craft.MrcpView.output_at(view, raw, rec.out_off) else { continue }
-        let oe0: u32 = catalog_find(cat, out0.key)
-        if oe0 == NONE_U32 { continue }
+        if !rname.is_empty() {
+            let rh: u64 = prim.id_hash_full(rname)
+            if rh != rid_h {
+                rx.mrcp_ids.insert(rh, rec.id)
+                if rx.by_id.lookup(rh) is .Some(existing) {
+                    rx.recipes[existing.to_u64()].mrcp_id = rec.id
+                    continue
+                }
+            }
+        }
+        let .Some(out0) = craft.MrcpView.output_typed_at(view, raw, rec.out_off) else { continue }
         if !add_missing { continue }
-        let rid: str = if !rname.is_empty() { rname } else { "$prefix:${rec.id}" }
+        let payload: [u8] = craft.MrcpView.recipe_payload_bytes(view, raw, ri)
+        if out0.kind == .Item || out0.kind == .Custom {
+            if catalog_find(cat, out0.key) == NONE_U32 { continue }
+        }
+        let rid: str = if !rname.is_empty() {
+            rname
+        } else if rid_h != 0u64 {
+            "$prefix:${format_hex_u64(rid_h)}"
+        } else {
+            "$prefix:${rec.id}"
+        }
         if rx.by_id.contains(prim.id_hash_full(rid)) { continue }
-        let (cid, kind): (str, RecipeKind) = if rec.recipe_type == craft.MRCP_TYPE_SHAPED { ("minecraft:crafting", .CraftingShaped) }
+        let (vanilla_cid, kind): (str, RecipeKind) = if rec.recipe_type == craft.MRCP_TYPE_SHAPED { ("minecraft:crafting", .CraftingShaped) }
             else if rec.recipe_type == craft.MRCP_TYPE_SHAPELESS { ("minecraft:crafting", .CraftingShapeless) }
             else if rec.recipe_type == craft.MRCP_TYPE_SMELTING { ("minecraft:smelting", .Smelting) }
             else if rec.recipe_type == craft.MRCP_TYPE_BLASTING { ("minecraft:blasting", .Blasting) }
@@ -1027,7 +1710,7 @@ pub fn ridx_load_mrcp(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8], prefix
             else if rec.recipe_type == craft.MRCP_TYPE_STONECUTTING { ("minecraft:stonecutting", .Stonecutting) }
             else if rec.recipe_type == craft.MRCP_TYPE_SMITHING { ("minecraft:smithing", .SmithingTransform) }
             else if rec.recipe_type == craft.MRCP_TYPE_BREWING { ("minecraft:brewing", .Brewing) }
-            else { ("emi:processing", .Custom) }
+            else { ("", .Custom) }
         let ins: Vec<IngredientSlot> = Vec.new<IngredientSlot>()
         let w: u8 = 0u8
         let h: u8 = 0u8
@@ -1061,38 +1744,108 @@ pub fn ridx_load_mrcp(mut rx: EmiRecipeIndex, cat: EmiCatalog, raw: [u8], prefix
             }
         } else {
             for ii in 0u32..rec.in_len.to_u32() {
-                let .Some(ing) = craft.MrcpView.ingredient_at(view, raw, rec.in_off + ii) else { continue }
-                if ing.key_or_tag == 0u64 { continue }
+                let slot_rec: u32 = rec.in_off + ii
+                let alt_cnt: u16 = craft.MrcpView.ingredient_alt_count(view, raw, slot_rec)
+                if alt_cnt == 0u16 { continue }
                 let atoms: Vec<u32> = Vec.new<u32>()
                 let th: u64 = 0u64
-                if ing.is_tag {
-                    th = ing.key_or_tag
-                    if cat.tag_by_hash.lookup(th) is .Some(ti) {
-                        for mi in 0u64..cat.tags[ti.to_u64()].members.len() { atoms.push(cat.tags[ti.to_u64()].members[mi]) }
+                let amt: i64 = 0i64
+                let is_cat: bool = false
+                let is_opt: bool = false
+                let raw_sidx: u8 = craft.MRCP_SLOT_ANY
+                let rem_h: u64 = 0u64
+                for ai in 0u16..alt_cnt {
+                    let .Some(ing) = craft.MrcpView.ingredient_alt_typed_at(view, raw, slot_rec, ai) else { continue }
+                    if ing.key_or_tag == 0u64 { continue }
+                    if amt <= 0i64 && ing.count > 0i64 { amt = ing.count }
+                    if ing.is_catalyst { is_cat = true }
+                    if ing.is_optional { is_opt = true }
+                    if raw_sidx == craft.MRCP_SLOT_ANY && ing.slot_idx != craft.MRCP_SLOT_ANY {
+                        raw_sidx = ing.slot_idx
                     }
-                } else {
-                    let ei: u32 = catalog_find(cat, ing.key_or_tag)
-                    if ei != NONE_U32 { atoms.push(ei) }
+                    if rem_h == 0u64 && ing.remaining_item != 0u64 { rem_h = ing.remaining_item }
+                    match ing.kind {
+                        .Tag => {
+                            if alt_cnt == 1u16 { th = ing.key_or_tag }
+                            if cat.tag_by_hash.lookup(ing.key_or_tag) is .Some(ti) {
+                                for mi in 0u64..cat.tags[ti.to_u64()].members.len() {
+                                    let me: u32 = cat.tags[ti.to_u64()].members[mi]
+                                    if !atoms.contains(me) { atoms.push(me) }
+                                }
+                            }
+                        }
+                        .Fluid => {
+                            let ei: u32 = rl_resolve_or_seed_volumetric(mut cat, ing.key_or_tag, .Fluid, payload)
+                            if ei != NONE_U32 && !atoms.contains(ei) { atoms.push(ei) }
+                        }
+                        .Chemical => {
+                            let ei: u32 = rl_resolve_or_seed_volumetric(mut cat, ing.key_or_tag, .Chemical, payload)
+                            if ei != NONE_U32 && !atoms.contains(ei) { atoms.push(ei) }
+                        }
+                        .Item => {
+                            let ei: u32 = catalog_find(cat, ing.key_or_tag)
+                            if ei != NONE_U32 && !atoms.contains(ei) { atoms.push(ei) }
+                        }
+                        .Custom => {
+                            let ei: u32 = catalog_find(cat, ing.key_or_tag)
+                            if ei != NONE_U32 && !atoms.contains(ei) { atoms.push(ei) }
+                        }
+                    }
                 }
                 if !atoms.is_empty() {
-                    let sidx: u8 = if ing.slot_idx == craft.MRCP_SLOT_ANY { ii.to_u8() } else { ing.slot_idx }
-                    ins.push(ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, ing.count, ing.reusable, sidx))
+                    let sidx: u8 = if raw_sidx == craft.MRCP_SLOT_ANY { ii.to_u8() } else { raw_sidx }
+                    let sl: IngredientSlot = ridx_make_list_ing(mut rx, cat, atoms.view_of(), th, amt, is_cat, sidx)
+                    sl.optional = is_opt
+                    if !is_cat && rem_h != 0u64 && sl.remainder_entry == NONE_U32 {
+                        sl.remainder_entry = catalog_find(cat, rem_h)
+                    }
+                    ins.push(sl)
                 }
             }
         }
         let outs: Vec<OutputSlot> = Vec.new<OutputSlot>()
         for oi in 0u32..rec.out_len.to_u32() {
-            let .Some(os) = craft.MrcpView.output_at(view, raw, rec.out_off + oi) else { continue }
-            let oe: u32 = catalog_find(cat, os.key)
-            if oe != NONE_U32 && os.count > 0i64 {
-                outs.push(OutputSlot { entry_idx: oe, amount: os.count, chance_bps: if os.chance_bps == 0u16 { 10000u16 } else { os.chance_bps } })
+            let .Some(os) = craft.MrcpView.output_typed_at(view, raw, rec.out_off + oi) else { continue }
+            if os.count <= 0i64 || os.key == 0u64 { continue }
+            let oe: u32 = match os.kind {
+                .Fluid => rl_resolve_or_seed_volumetric(mut cat, os.key, .Fluid, payload)
+                .Chemical => rl_resolve_or_seed_volumetric(mut cat, os.key, .Chemical, payload)
+                .Tag => {
+                    if cat.tag_by_hash.lookup(os.key) is .Some(ti) {
+                        if !cat.tags[ti.to_u64()].members.is_empty() { cat.tags[ti.to_u64()].members[0u64] } else { NONE_U32 }
+                    } else { NONE_U32 }
+                }
+                .Item => catalog_find(cat, os.key)
+                .Custom => catalog_find(cat, os.key)
+            }
+            if oe != NONE_U32 {
+                outs.push(OutputSlot {
+                    entry_idx: oe
+                    amount: os.count
+                    chance_bps: rl_typed_output_chance_bps(os, is_compact)
+                })
             }
         }
         if ins.is_empty() || outs.is_empty() { continue }
-        let cat_idx: u32 = rl_ensure_custom_cat(mut rx, cat, cid)
-        let nri: u32 = ridx_push_recipe(mut rx, cat, rid, cat_idx, kind, w, h, true, false, ins.view_of(), outs.view_of(), rec.duration_ticks, rec.experience_x1000.to_i32(), 0u64, "", NONE_U32)
+        let cat_idx: u32 = if kind == .Custom {
+            rl_resolve_mrcp_custom_cat(mut rx, cat, view, raw, rec.cat_hash, payload)
+        } else {
+            rl_ensure_custom_cat(mut rx, cat, vanilla_cid)
+        }
+        let xp_i32: i32 = if rec.experience_x1000 > 0x7FFF_FFFFu32 { 0x7FFF_FFFFi32 } else { rec.experience_x1000.to_i32() }
+        let nri: u32 = ridx_push_recipe(mut rx, cat, rid, cat_idx, kind, w, h, true, false, ins.view_of(), outs.view_of(), rec.duration_ticks, xp_i32, 0u64, "", NONE_U32)
         if nri != NONE_U32 {
-            rx.recipes[nri.to_u64()].mrcp_id = rec.id
+            let nu: u64 = nri.to_u64()
+            rx.recipes[nu].mrcp_id = rec.id
+            rx.recipes[nu].energy_cost = e_cost
+            rx.recipes[nu].energy_per_tick = e_pt
+            if rid_h_opt is .Some(ch) {
+                rx.recipes[nu].mrcp_id_hash = ch
+                if ch != 0u64 {
+                    rx.by_mrcp_id_hash.insert(ch, nri)
+                    if !rx.by_id.contains(ch) { rx.by_id.insert(ch, nri) }
+                }
+            }
             added += 1u32
         }
     }
